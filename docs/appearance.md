@@ -151,7 +151,8 @@ state colours, and where a theme needs them, code colours. The glass,
 Sakura's blossoms and Clearwater's lines and warps are the only
 rules in the file that are not values; Genesis's are in `sortie.css`.
 `apps/desktop/tests/theme-contrast.test.ts` measures every text pair the window draws in
-each theme and mode at 4.5:1, and the edge of a control at 3:1. Each block
+each theme and mode at 4.5:1, the edge of a control at 3:1, and the edge of a field with the
+focus at 3:1 against its edge at rest. Each block
 names `.theme-swatch` beside the root, which is how a miniature wears its own
 theme inside a window wearing another; `apps/desktop/tests/theme-swatch.test.tsx` holds
 every theme to that.

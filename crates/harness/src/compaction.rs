@@ -1046,10 +1046,10 @@ fn without_images(message: &Message) -> Message {
         content: message
             .content
             .iter()
-            .filter(|part| !matches!(part, Content::Other))
+            .filter(|part| !matches!(part, Content::Other | Content::InputFile { .. }))
             .map(|part| match part {
                 Content::InputImage { .. } => Content::input_text("[image omitted]"),
-                other => other.clone(),
+                other => other.without_attached_pdf(),
             })
             .collect(),
         phase: message.phase.clone(),
@@ -1678,6 +1678,24 @@ mod tests {
             text.contains("[image omitted]") && !text.contains("base64"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn compaction_drops_a_pdf_and_keeps_the_line_naming_its_file() {
+        let line = "Attached file: /tmp/a.pdf";
+        let head = [Item::user(vec![
+            Content::input_text("read this"),
+            Content::attached_pdf_text(line, "/tmp/a.pdf".into()),
+        ])];
+        for compacted in [clear_tools(&head, 0), trim(&head)] {
+            let Item::Message(message) = compacted.last().unwrap() else {
+                panic!("user message must survive compaction");
+            };
+            assert_eq!(
+                message.content,
+                vec![Content::input_text("read this"), Content::input_text(line)]
+            );
+        }
     }
 
     #[test]

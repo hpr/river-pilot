@@ -82,6 +82,7 @@ public struct ToolSummary: Hashable, Sendable {
             let command = preview(a["command"]).split(whereSeparator: \.isWhitespace).joined(separator: " ")
             let description = str("description").trimmingCharacters(in: .whitespacesAndNewlines)
             return ([description, String(command.prefix(90)), "Command"].first { !$0.isEmpty } ?? "", "")
+        case "exec": return (tense("Running JavaScript", "Ran JavaScript"), str("description"))
         case "search": return (tense("Searching", "Searched"), str("query"))
         case "open_page": return (tense("Reading", "Read"), str("url"))
         case "web_search": return (tense("Searching the web for", "Searched the web for"), str("query"))

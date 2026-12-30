@@ -1310,15 +1310,11 @@ export function Settings({
                   </SettingsGroup>
                 )}
                 <SettingsGroup title="Code Mode">
-                  {check(
-                    ['codeMode'],
-                    config.codeMode,
-                    'Enable Code Mode by default for new threads',
-                  )}
+                  {check(['codeMode'], config.codeMode, 'Use Code Mode in new threads')}
                   <p className="muted">
-                    Gives threads a minimal top-level toolset plus a sandboxed JavaScript{' '}
-                    <code>exec</code> subprocess to compose tools and keep bulk data out of context.
-                    You can also toggle Code Mode per thread in the thread menu.
+                    The agent writes short JavaScript programs to use most of its tools, instead of
+                    calling each one directly. Threads you already have don’t change; you can switch
+                    one from its menu.
                   </p>
                 </SettingsGroup>
                 <SettingsGroup title="Sidebar">

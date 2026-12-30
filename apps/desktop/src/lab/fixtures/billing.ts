@@ -84,6 +84,8 @@ const account = (
   hasBillingHistory: true,
   billingControlsEnabled: true,
   supportUrl: 'https://example.com/support',
+  // The service always sends one, and nothing is set up while it is unknown.
+  spendLimit: limit(100, 25),
   ...change,
 });
 
@@ -384,6 +386,26 @@ export const billingBoards: Record<string, BillingState[]> = {
           pausedReason: 'authentication_required',
           consecutiveFailures: 1,
         }),
+      }),
+    },
+    {
+      title: 'Turning it off was refused, or never sent',
+      billing: account(18.4, {
+        autoReload: reload(),
+        stillOn: {
+          certain: true,
+          reason: 'Couldn’t reach billing. Check your connection, then try again.',
+        },
+      }),
+    },
+    {
+      title: 'Turning it off got no answer',
+      billing: account(18.4, {
+        autoReload: reload(),
+        stillOn: {
+          certain: false,
+          reason: 'Billing is briefly unavailable. Try again in a few minutes.',
+        },
       }),
     },
     {

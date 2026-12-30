@@ -3470,11 +3470,7 @@ pub(crate) fn sanitize_external_team_history(
                 Role::User => {
                     let id = msg.id.as_deref()?;
                     let raw_text = allowed_user_texts.get(id)?.clone();
-                    msg.content = vec![Content::InputText {
-                        text: raw_text,
-                        prompt_cache_breakpoint: None,
-                        attached_video: None,
-                    }];
+                    msg.content = vec![Content::input_text(raw_text)];
                     msg.phase = None;
                     msg.native_step = None;
                     Some(Item::Message(msg))

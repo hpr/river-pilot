@@ -1,6 +1,7 @@
 package ai.river.pilot.kit
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -43,6 +44,27 @@ class RelayClientTest {
             assertFailsWith<RelayError.InsecureURL> { client(opener, "ws://relay.test/client") }
             assertFailsWith<RelayError.InsecureURL> { client(opener, "https://relay.test/client") }
             assertFailsWith<RelayError.InsecureURL> { client(opener, "ws://127.0.0.1:8787/client") }
+        }
+
+    @Test
+    fun requiresSingleThreadedDispatcher() =
+        runTest {
+            val opener = ScriptedOpener()
+            for (bad in listOf(Dispatchers.Default, Dispatchers.IO, Dispatchers.Unconfined)) {
+                assertFailsWith<IllegalArgumentException> {
+                    RelayClient("wss://relay.test/client", opener, bad, timing)
+                }
+            }
+            for (
+                good in
+                listOf(
+                    Dispatchers.Default.limitedParallelism(1),
+                    Dispatchers.IO.limitedParallelism(1),
+                    StandardTestDispatcher(testScheduler),
+                )
+            ) {
+                RelayClient("wss://relay.test/client", opener, good, timing).close()
+            }
         }
 
     @Test

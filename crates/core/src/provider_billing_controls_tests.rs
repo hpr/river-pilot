@@ -404,6 +404,25 @@ async fn automatic_reload_left_on_stays_in_reach_with_nothing_else_to_show() -> 
 }
 
 #[tokio::test]
+async fn a_monthly_limit_left_out_is_unknown_and_not_none() -> Result<()> {
+    let hosted = Fixture::new().await?;
+    let mut changed = account();
+    changed["spend_limit"]["monthly_limit_micro_usd"] = Value::Null;
+    hosted.service.lock().unwrap().account = changed.clone();
+    let limit = hosted.read().await["spendLimit"].clone();
+    assert_eq!(limit["monthlyLimitMicroUsd"], Value::Null);
+    assert_eq!(
+        limit["monthSpentMicroUsd"],
+        account()["spend_limit"]["month_spent_micro_usd"]
+    );
+    let limit = changed["spend_limit"].as_object_mut().unwrap();
+    limit.remove("monthly_limit_micro_usd");
+    hosted.service.lock().unwrap().account = changed;
+    assert!(hosted.read().await.get("spendLimit").is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn automatic_reload_that_is_on_can_be_turned_off_whatever_else_is_unreadable() -> Result<()> {
     let hosted = Fixture::new().await?;
     let mut on = account();
@@ -585,9 +604,18 @@ async fn turning_on_names_what_was_agreed_to_and_nothing_stops_turning_off() -> 
         call_in(&hosted.core, &presets, RELOAD, "hosted", &unsent).await?,
         json!({ "refused": "Couldn’t reach billing. Check your connection, then try again." })
     );
+    // The same goes for turning it off, which is then known to be on still.
+    let mut unsent_off = json!({ "enabled": false });
+    unsent_off["signIn"] = unsent["signIn"].clone();
+    assert_eq!(
+        call_in(&hosted.core, &presets, RELOAD, "hosted", &unsent_off).await?,
+        json!({ "refused": "Couldn’t reach billing. Check your connection, then try again." })
+    );
     hosted.answer(StatusCode::NOT_FOUND, json!("nothing here"));
-    let refused = hosted.call(RELOAD, on(true)).await?;
-    assert!(refused["refused"].is_string(), "{refused}");
+    for change in [on(true), json!({ "enabled": false })] {
+        let refused = hosted.call(RELOAD, change).await?;
+        assert!(refused["refused"].is_string(), "{refused}");
+    }
     // The service fails with its own code even when saving the change is what failed.
     let unavailable = json!({ "error": { "code": "unavailable", "message": "try again" } });
     for (status, answer) in [
@@ -596,7 +624,10 @@ async fn turning_on_names_what_was_agreed_to_and_nothing_stops_turning_off() -> 
         (StatusCode::SERVICE_UNAVAILABLE, unavailable),
     ] {
         hosted.answer(status, answer);
-        assert!(hosted.call(RELOAD, on(true)).await.is_err(), "{status}");
+        for change in [on(true), json!({ "enabled": false })] {
+            let answered = hosted.call(RELOAD, change).await;
+            assert!(answered.is_err(), "{status}");
+        }
     }
 
     // Cut off once it was sent, before any answer or in the middle of one.
@@ -794,10 +825,10 @@ async fn puts_a_refusal_in_the_readers_words() -> Result<()> {
             StatusCode::FORBIDDEN,
             json!({ "error": { "code": code, "message": message, "retryable": false } }),
         );
-        for (method, params) in [(RELOAD, off.clone()), (SETUP, json!({}))] {
-            let refused = hosted.call(method, params).await.unwrap_err();
-            assert_eq!(refused.to_string(), shown, "{method}");
-        }
+        let refused = hosted.call(RELOAD, off.clone()).await?;
+        assert_eq!(refused, json!({ "refused": shown }));
+        let refused = hosted.call(SETUP, json!({})).await.unwrap_err();
+        assert_eq!(refused.to_string(), shown);
     }
     hosted.answer(StatusCode::BAD_GATEWAY, json!("upstream"));
     assert_eq!(

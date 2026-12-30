@@ -1186,6 +1186,13 @@ export interface ProviderLimitsList {
   transient?: Record<string, number>;
 }
 
+/** That turning automatic reload off failed, for as long as it is or may be on. */
+export interface StillOn {
+  /** Whether it is on for certain. After no answer it may have been turned off all the same. */
+  certain: boolean;
+  reason: string;
+}
+
 export interface BillingPlanView {
   planId: string;
   displayName: string;
@@ -1312,6 +1319,7 @@ export interface ProviderBillingSnapshot {
    * find out, or could not be, or shows no change yet, so that it may still be taken.
    */
   reloadUnsure?: 'checking' | 'unread' | 'pending';
+  stillOn?: StillOn;
   /** The window's own: which reading of the account this is. */
   reading?: number;
   /** The window's own: a refund request turned automatic reload off since it was read. */

@@ -194,7 +194,7 @@ class DocsScreenTest {
             RelayClient(
                 url = "wss://fixture.invalid/client",
                 opener = { socket },
-                dispatcher = Dispatchers.Default,
+                dispatcher = Dispatchers.Default.limitedParallelism(1),
             )
         return track(AppModel(app, relayClient = relay)).also { it.chooseOrderingHost(hostId) }
     }

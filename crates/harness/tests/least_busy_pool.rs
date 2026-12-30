@@ -8,7 +8,7 @@ use std::{
 
 use river_pilot_harness::{
     AuthScheme, Credential, Endpoint, HttpClient, ResponsesClient, RetryPolicy,
-    responses::{Request, SHARED_CLIENTS, shared_in_flight},
+    responses::{Request, SHARED_CLIENTS, shared_checkouts, shared_in_flight},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -161,11 +161,8 @@ async fn least_busy_pool_invariants_and_drop_guards() {
 async fn single_agent_reuses_one_warm_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let accepted_srv = accepted.clone();
     let server = tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
-            accepted_srv.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 while let Some(headers) = read_http_request(&mut socket).await {
                     let resp = if headers.starts_with("GET ") {
@@ -189,9 +186,14 @@ async fn single_agent_reuses_one_warm_connection() {
         }
     });
 
-    // Sequential requests from one client and across many fresh clients reuse
-    // slot 0's single warm connection (models() drains the full body before
-    // returning so the keep-alive socket returns deterministically across OSes).
+    // Sequential requests from one client and across many fresh clients must
+    // deterministically pin to slot 0 (`shared_checkouts`). Over HTTP/1.1,
+    // `hyper-util` returns a drained keep-alive socket to slot 0's idle pool
+    // asynchronously on a detached `on_idle` task with no completion signal, so
+    // TCP accept counts are scheduler-dependent on a multi-threaded runtime and
+    // are not asserted here (HTTP keep-alive reuse is covered separately by
+    // `responses::tests::wire_clients_share_pooled_connections`).
+    let checkouts_before = shared_checkouts();
     let single = make_client(addr, no_retry_policy());
     for _ in 0..6 {
         assert_eq!(single.models().await.unwrap().len(), 1);
@@ -202,7 +204,6 @@ async fn single_agent_reuses_one_warm_connection() {
         assert_eq!(fresh.models().await.unwrap().len(), 1);
         assert_eq!(shared_in_flight(), ZERO);
     }
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
     let (tx, _rx) = mpsc::channel(16);
     assert_eq!(
@@ -215,6 +216,10 @@ async fn single_agent_reuses_one_warm_connection() {
         1
     );
     assert_eq!(shared_in_flight(), ZERO);
+    let checkouts_after = shared_checkouts();
+    let checkouts_delta: [usize; SHARED_CLIENTS] =
+        std::array::from_fn(|idx| checkouts_after[idx] - checkouts_before[idx]);
+    assert_eq!(checkouts_delta, [13, 0, 0, 0, 0, 0, 0, 0]);
     server.abort();
 }
 

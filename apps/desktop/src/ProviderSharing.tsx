@@ -74,10 +74,8 @@ export function SharingSwitch({ offer, later }: { offer: SharingOffer; later?():
         />
         <span>{offer.offered ? offer.title : `Share data with ${offer.name}`}</span>
       </label>
-      {/* It is about sharing that is off, so it goes as the switch turns on. */}
-      {!checked && !offer.enabled && offer.notice && (
-        <p className="muted sharing-notice">{offer.notice}</p>
-      )}
+      {/* It is about the state before, so it goes while a choice is saved. */}
+      {saving === null && offer.notice && <p className="muted sharing-notice">{offer.notice}</p>}
       {intro && expandedText ? (
         <details>
           <summary>Learn more about what’s shared</summary>

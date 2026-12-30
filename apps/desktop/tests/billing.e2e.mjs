@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { $, browser } from '@wdio/globals';
 import { after, before, describe, it } from 'mocha';
+import { contrast } from './contrast.mjs';
 import { resizeWindow } from './pane-width.mjs';
 
 const act = (action) =>
@@ -338,17 +339,6 @@ describe('Billing controls', () => {
           }),
         [card, wallet],
       );
-    const luminance = (color) => {
-      const [red, green, blue] = color.match(/\d+/g).map((part) => {
-        const value = part / 255;
-        return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
-      });
-      return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
-    };
-    const contrast = (one, other) => {
-      const [dark, light] = [luminance(one), luminance(other)].toSorted((a, b) => a - b);
-      return (light + 0.05) / (dark + 0.05);
-    };
     await browser.execute(() => document.activeElement?.blur());
     const rest = await edges();
     assert.equal(rest[0].box, rest[0].button, 'the box has the edge of the buttons beside it');

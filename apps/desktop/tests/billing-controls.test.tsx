@@ -104,6 +104,9 @@ const neverBought = {
   overagePaused: false,
 };
 const BLOCKED = { enforced: true, allowed: false };
+/** What a failed turning off says first. */
+const STILL_ON = 'Couldn’t turn off automatic reload, so it’s still on.';
+const MAYBE_ON = 'Automatic reload may still be on.';
 const NOT_SOLD = 'Buying credits is only available in the United States for now.';
 
 const READS = ['provider_billing', 'refresh_provider_billing'];
@@ -113,7 +116,7 @@ let root: Root;
 /** What the service says now, and the changes it was sent. */
 let service: ProviderBillingSnapshot;
 let refuse: string | null;
-/** Whether what `refuse` says is no answer to turning automatic reload on, not a refusal. */
+/** Whether what `refuse` says is no answer to a change of automatic reload, not a refusal. */
 let noAnswer: boolean;
 /** The revision the next changes are answered with, or none, as an older daemon answers. */
 let answered: number | null;
@@ -142,7 +145,11 @@ const button = (name: string) =>
   [...host.querySelectorAll('button')].find(
     (item) => (item.getAttribute('aria-label') ?? item.textContent) === name,
   );
-const press = (name: string) => act(async () => button(name)!.click());
+const press = (name: string) =>
+  act(async () => {
+    expect(button(name)!.disabled, `${name} cannot be pressed`).toBe(false);
+    button(name)!.click();
+  });
 const reloadSwitch = () =>
   section('Automatic reload')?.querySelector<HTMLInputElement>('.check input');
 const field = (label: string) => {
@@ -184,7 +191,7 @@ beforeEach(() => {
   held.change = held.read = null;
   vi.mocked(backend).mockReset();
   vi.mocked(openWebUrl).mockClear();
-  vi.mocked(backend).mockImplementation(async (method, params) => {
+  vi.mocked(backend).mockImplementation(async (method) => {
     if (READS.includes(method)) {
       const asked = method === 'refresh_provider_billing';
       if (asked && older) throw new Error(`Unknown backend operation: ${method}`);
@@ -200,8 +207,8 @@ beforeEach(() => {
     }
     const revision = answered;
     await held.change;
-    const turnsOn = (params as { enabled?: boolean } | undefined)?.enabled === true;
-    if (refuse && turnsOn && !noAnswer) return { refused: refuse };
+    const turns = method === 'provider_billing_set_auto_reload';
+    if (refuse && turns && !noAnswer) return { refused: refuse };
     if (refuse) throw new Error(refuse);
     return method === 'provider_billing_auto_reload_setup'
       ? { url: 'https://checkout.example.com/setup/1' }
@@ -490,9 +497,171 @@ describe('monthly spend limit', () => {
     expect(changes()).toEqual([sent(usd(50)), sent(usd(50)), sent(null)]);
   });
 
+  it('saves only a limit that was typed, and follows one lowered elsewhere until then', async () => {
+    await show({ spendLimit: limit(100) });
+    await press('Edit monthly spend limit');
+    expect(field('Monthly limit').value).toBe('100');
+    expect(button('Save limit')!.disabled).toBe(true);
+    service = account({ spendLimit: limit(20) });
+    await reread();
+    expect(field('Monthly limit').value).toBe('20');
+    expect(button('Save limit')!.disabled).toBe(true);
+    await type('Monthly limit', '50');
+    service = account({ spendLimit: limit(30) });
+    await reread();
+    expect(field('Monthly limit').value).toBe('50');
+    await press('Save limit');
+    expect(changes().at(-1)![1]).toMatchObject({ monthlyLimitMicroUsd: usd(50) });
+  });
+
+  it('forgets what was typed once its form is closed', async () => {
+    await show({ spendLimit: limit(100) });
+    await press('Edit monthly spend limit');
+    await type('Monthly limit', '50');
+    await press('Cancel');
+    await press('Edit monthly spend limit');
+    expect(field('Monthly limit').value).toBe('100');
+  });
+
+  it('keeps the limit that is set in view while another is typed', async () => {
+    await show({ spendLimit: limit(100) });
+    await press('Edit monthly spend limit');
+    await type('Monthly limit', '50');
+    expect(section('Monthly spend limit')!.textContent).toContain('$100/month');
+    service = account({ spendLimit: limit(30) });
+    await reread();
+    expect(section('Monthly spend limit')!.textContent).toContain('$30/month');
+    expect(field('Monthly limit').value).toBe('50');
+  });
+
+  it('closes its form once the account has the limit whose answer was lost', async () => {
+    await show({ spendLimit: limit(100) });
+    await press('Edit monthly spend limit');
+    await type('Monthly limit', '50');
+    refuse = 'Billing didn’t answer. Try again in a few minutes.';
+    await press('Save limit');
+    expect(alert()).toBe(refuse);
+    service = account({ spendLimit: limit(50) });
+    await reread();
+    expect(section('Change the limit')).toBeNull();
+    expect(alert()).toBeUndefined();
+    expect(section('Monthly spend limit')!.textContent).toContain('$50/month');
+  });
+
+  it('closes its form once the account has no limit, where the answer to that was lost', async () => {
+    await show({ spendLimit: limit(100) });
+    await press('Edit monthly spend limit');
+    refuse = 'Billing didn’t answer. Try again in a few minutes.';
+    await press('Remove limit');
+    expect(alert()).toBe(refuse);
+    service = account({ spendLimit: limit(null) });
+    await reread();
+    expect(section('Change the limit')).toBeNull();
+    expect(alert()).toBeUndefined();
+    expect(button('Set limit…')).toBeDefined();
+  });
+
+  it('goes by what was sent last, where two answers were lost', async () => {
+    await show({ spendLimit: limit(100) });
+    await press('Edit monthly spend limit');
+    await type('Monthly limit', '50');
+    refuse = 'Billing didn’t answer. Try again in a few minutes.';
+    await press('Save limit');
+    await press('Remove limit');
+    service = account({ spendLimit: limit(50) });
+    await reread();
+    expect(section('Change the limit')).not.toBeNull();
+    expect(alert()).toBe(refuse);
+  });
+
+  it('stays open while another change is on its way, though the first went through', async () => {
+    await show({ spendLimit: limit(100) });
+    await press('Edit monthly spend limit');
+    await type('Monthly limit', '50');
+    refuse = 'Billing didn’t answer. Try again in a few minutes.';
+    await press('Save limit');
+    const removed = hold('change');
+    await press('Remove limit');
+    service = account({ spendLimit: limit(50) });
+    await reread();
+    expect(section('Change the limit')).not.toBeNull();
+    await removed();
+    expect(alert()).toBe(refuse);
+    // The removal went through as well.
+    service = account({ spendLimit: limit(null) });
+    await reread();
+    expect(section('Change the limit')).toBeNull();
+    expect(alert()).toBeUndefined();
+  });
+
+  it.each(['by itself', 'on Cancel'])(
+    'leaves what is said of automatic reload when its form closes %s',
+    async (how) => {
+      await show({ spendLimit: limit(100), autoReload: reloadOn() });
+      await press('Edit monthly spend limit');
+      await type('Monthly limit', '50');
+      refuse = 'The limit got no answer.';
+      await press('Save limit');
+      refuse = 'It could not be turned off.';
+      await act(async () => reloadSwitch()!.click());
+      expect(alert()).toBe(`${STILL_ON} ${refuse}`);
+      if (how === 'on Cancel') await press('Cancel');
+      else {
+        service = account({ spendLimit: limit(50), autoReload: reloadOn() });
+        await reread();
+      }
+      expect(section('Change the limit')).toBeNull();
+      expect(alert()).toBe(`${STILL_ON} ${refuse}`);
+      expect(reloadSwitch()!.checked).toBe(true);
+    },
+  );
+
+  it('leaves what is said of a refund when its form is cancelled', async () => {
+    await show({ spendLimit: limit(100) });
+    await press('Request a refund');
+    refuse = 'The refund was refused.';
+    await press('Send request');
+    await press('Edit monthly spend limit');
+    const cancel = [...section('Change the limit')!.querySelectorAll('button')].at(-1)!;
+    expect(cancel.textContent).toBe('Cancel');
+    await act(async () => cancel.click());
+    expect(section('Change the limit')).toBeNull();
+    expect(section('Prepaid credits')!.textContent).toContain(refuse);
+  });
+
+  it('opens again after a lost answer was cancelled and the limit went through', async () => {
+    await show({ spendLimit: limit(100) });
+    await press('Edit monthly spend limit');
+    await type('Monthly limit', '50');
+    refuse = 'Billing didn’t answer. Try again in a few minutes.';
+    await press('Save limit');
+    await press('Cancel');
+    service = account({ spendLimit: limit(50) });
+    await reread();
+    await press('Edit monthly spend limit');
+    expect(field('Monthly limit').value).toBe('50');
+  });
+
+  it('stays open where another limit is typed after a lost answer', async () => {
+    await show({ spendLimit: limit(100) });
+    await press('Edit monthly spend limit');
+    await type('Monthly limit', '50');
+    refuse = 'Billing didn’t answer. Try again in a few minutes.';
+    await press('Save limit');
+    await type('Monthly limit', '5');
+    service = account({ spendLimit: limit(50) });
+    await reread();
+    // On the way to 500, it is what was sent.
+    await type('Monthly limit', '50');
+    expect(field('Monthly limit').value).toBe('50');
+    await type('Monthly limit', '500');
+    expect(button('Save limit')!.disabled).toBe(false);
+  });
+
   it('holds its form while it saves, and forgets a refusal once cancelled', async () => {
     await show();
     await press('Edit monthly spend limit');
+    await type('Monthly limit', '50');
     const release = hold('change');
     refuse = 'Billing is briefly unavailable. Try again in a few minutes.';
     await press('Save limit');
@@ -507,6 +676,7 @@ describe('monthly spend limit', () => {
   it('lets go of its form as soon as the service refuses, and reads the account', async () => {
     await show();
     await press('Edit monthly spend limit');
+    await type('Monthly limit', '50');
     refuse = 'Billing is briefly unavailable. Try again in a few minutes.';
     service = account({ spendLimit: limit(100, 40) });
     const release = hold('read');
@@ -521,6 +691,7 @@ describe('monthly spend limit', () => {
     await show();
     await press('Add credits…');
     await press('Edit monthly spend limit');
+    await type('Monthly limit', '50');
     const release = hold('change');
     await press('Save limit');
     for (const name of ['Buy', '$25', 'Manage billing…'])
@@ -758,7 +929,7 @@ describe('automatic reload', () => {
     for (const item of form.querySelectorAll('input, button'))
       expect(item.matches(':disabled'), item.textContent!).toBe(true);
     expect(button('Turning on…')).toBeDefined();
-    await press('Turning on…');
+    await act(async () => button('Turning on…')!.click());
     expect(reloadSwitch()!.disabled).toBe(true);
     await release();
     expect(changes()).toEqual([sent({})]);
@@ -809,7 +980,7 @@ describe('automatic reload', () => {
     // Turning it off fails as well.
     await press('Turn off');
     expect(changes().at(-1)![1]).toEqual(off);
-    expect(alert()).toBe(refuse);
+    expect(alert()).toBe(`${MAYBE_ON} ${refuse}`);
     expect(host.querySelector('fieldset')).toBeNull();
     expect(notices()).toEqual(['Automatic reload may be on']);
     expect(button('Turn off')!.disabled).toBe(false);
@@ -1165,6 +1336,7 @@ describe('automatic reload', () => {
     await show({ autoReload: reloadOn() });
     await press('Edit automatic reload');
     const edited = hold('change');
+    await type('When balance is below', '5');
     await press('Save changes');
     held.change = null;
     skipped = true;
@@ -1273,6 +1445,7 @@ describe('automatic reload', () => {
       await press('Edit automatic reload');
       const edited = hold('change');
       answered = 42;
+      await type('When balance is below', '5');
       await press('Save changes');
       held.change = null;
       answered = 43;
@@ -1385,6 +1558,7 @@ describe('automatic reload', () => {
       const off = await offAnsweredLater(43);
       answered = 42;
       skipped = true;
+      await type('When balance is below', '5');
       await press('Save changes');
       expect(reloadSwitch()!.checked).toBe(true);
       await off();
@@ -1395,6 +1569,7 @@ describe('automatic reload', () => {
       const off = await offAnsweredLater(42);
       answered = 43;
       skipped = true;
+      await type('When balance is below', '5');
       await press('Save changes');
       await off();
       expect(isOn()).toEqual([true, false]);
@@ -1440,6 +1615,7 @@ describe('automatic reload', () => {
       const off = await offAnsweredLater(43);
       refuse = 'Billing is briefly unavailable.';
       noAnswer = skipped = true;
+      await type('When balance is below', '5');
       await press('Save changes');
       refuse = null;
       await off();
@@ -1690,17 +1866,335 @@ describe('automatic reload', () => {
     expect(changes()).toEqual([]);
   });
 
+  describe('that could not be turned off says so', () => {
+    const REASON = 'The service said no.';
+    const FAILED = `${STILL_ON} ${REASON}`;
+    const said = () =>
+      [...section('Automatic reload')!.querySelectorAll('[role="alert"]')].map(
+        (item) => item.textContent,
+      );
+    async function failToTurnOff() {
+      refuse = REASON;
+      await act(async () => reloadSwitch()!.click());
+      expect(said()).toEqual([FAILED]);
+      refuse = null;
+    }
+
+    it('though a limit sent before it is refused after it', async () => {
+      await show({ spendLimit: limit(100), autoReload: reloadOn() });
+      await press('Edit monthly spend limit');
+      await type('Monthly limit', '50');
+      const saved = hold('change');
+      await press('Save limit');
+      held.change = null;
+      await failToTurnOff();
+      refuse = 'The limit was refused.';
+      await saved();
+      expect(section('Monthly spend limit')!.textContent).toContain(refuse);
+      expect(said()).toEqual([FAILED]);
+    });
+
+    it('though a limit is saved after it', async () => {
+      await show({ spendLimit: limit(100), autoReload: reloadOn() });
+      await failToTurnOff();
+      await press('Edit monthly spend limit');
+      await type('Monthly limit', '50');
+      service = account({ spendLimit: limit(50), autoReload: reloadOn() });
+      await press('Save limit');
+      expect(section('Change the limit')).toBeNull();
+      expect(said()).toEqual([FAILED]);
+    });
+
+    it('though it is edited after it, refused, cancelled or taken', async () => {
+      await show({ autoReload: reloadOn() });
+      await failToTurnOff();
+      await press('Edit automatic reload');
+      await type('Add', '30');
+      refuse = 'The edit was refused.';
+      await press('Save changes');
+      expect(said()).toEqual([FAILED, refuse]);
+      await press('Cancel');
+      expect(said()).toEqual([FAILED]);
+      refuse = null;
+      await press('Edit automatic reload');
+      await type('Add', '30');
+      service = account({ autoReload: reloadOn({ reloadAmountMicroUsd: usd(30), revision: 42 }) });
+      await press('Save changes');
+      expect(section('Set up automatic reload')).toBeNull();
+      expect(said()).toEqual([FAILED]);
+    });
+
+    it('without calling it on where no answer came, though it is on when read', async () => {
+      await show({ autoReload: reloadOn() });
+      noAnswer = true;
+      refuse = 'Billing didn’t answer.';
+      await act(async () => reloadSwitch()!.click());
+      expect(said()).toEqual([`${MAYBE_ON} ${refuse}`]);
+      await reread();
+      expect(said()).toEqual([`${MAYBE_ON} ${refuse}`]);
+    });
+
+    it('without calling it on where that was not known before', async () => {
+      await show();
+      await act(async () => reloadSwitch()!.click());
+      noAnswer = true;
+      refuse = 'Billing didn’t answer.';
+      await press('Turn on');
+      noAnswer = false;
+      refuse = REASON;
+      await press('Turn off');
+      expect(said()).toContain(`${MAYBE_ON} ${REASON}`);
+    });
+
+    const reopen = async () => {
+      await act(async () => root.render(null));
+      await act(async () => root.render(<Card />));
+    };
+
+    it('though Settings is closed and opened again, read or not', async () => {
+      await show({ autoReload: reloadOn() });
+      await failToTurnOff();
+      await reopen();
+      expect(said()).toEqual([FAILED]);
+      skipped = true;
+      await reopen();
+      expect(said()).toEqual([FAILED]);
+    });
+
+    it.each([false, true])(
+      'though it fails while Settings is closed, and is not read after (%s)',
+      async (unread) => {
+        await show({ autoReload: reloadOn() });
+        refuse = REASON;
+        const off = hold('change');
+        await act(async () => reloadSwitch()!.click());
+        await act(async () => root.render(null));
+        await off();
+        skipped = unread;
+        await act(async () => root.render(<Card />));
+        expect(said()).toEqual([FAILED]);
+      },
+    );
+
+    it('to nobody who signs in after', async () => {
+      await show({ autoReload: reloadOn() });
+      await failToTurnOff();
+      service = account({ signIn: 8, autoReload: reloadOn() });
+      await reopen();
+      expect(said()).toEqual([]);
+    });
+
+    it('again when it fails again, and not while that is on its way', async () => {
+      await show({ autoReload: reloadOn() });
+      await failToTurnOff();
+      refuse = REASON;
+      const off = hold('change');
+      await act(async () => reloadSwitch()!.click());
+      expect(said()).toEqual([]);
+      await off();
+      expect(said()).toEqual([FAILED]);
+    });
+
+    it('until the account has it off, also while the controls are closed', async () => {
+      await show({ autoReload: reloadOn() });
+      await failToTurnOff();
+      const off = reloadOn({ enabled: false, revision: 42 });
+      service = account({ billingControlsEnabled: false, autoReload: off });
+      await reread();
+      service = account({ autoReload: reloadOn({ revision: 43 }) });
+      await reread();
+      expect(reloadSwitch()!.checked).toBe(true);
+      expect(said()).toEqual([]);
+    });
+
+    it('though an older try, answered after it, had worked', async () => {
+      await show({ autoReload: reloadOn() });
+      answered = 42;
+      const first = hold('change');
+      await act(async () => reloadSwitch()!.click());
+      await reopen();
+      service = account({ autoReload: reloadOn({ revision: 43 }) });
+      await reread();
+      held.change = null;
+      refuse = REASON;
+      await act(async () => reloadSwitch()!.click());
+      // The older one may still turn it off.
+      expect(said()).toEqual([`${MAYBE_ON} ${REASON}`]);
+      refuse = null;
+      await first();
+      expect(reloadSwitch()!.checked).toBe(true);
+      expect(said()).toEqual([FAILED]);
+    });
+
+    it('though an edit sent after it was taken before it failed', async () => {
+      await show({ autoReload: reloadOn() });
+      const off = hold('change');
+      await act(async () => reloadSwitch()!.click());
+      await reopen();
+      held.change = null;
+      answered = 42;
+      await press('Edit automatic reload');
+      await type('Add', '30');
+      service = account({ autoReload: reloadOn({ reloadAmountMicroUsd: usd(30), revision: 42 }) });
+      await press('Save changes');
+      expect(said()).toEqual([]);
+      refuse = REASON;
+      await off();
+      expect(said()).toEqual([FAILED]);
+    });
+
+    it('though a read from before it, which found it off, arrives after it failed', async () => {
+      await show({ autoReload: reloadOn() });
+      const arrive = hold('read');
+      service = account({ autoReload: reloadOn({ enabled: false, revision: 42 }) });
+      await reread0();
+      held.read = null;
+      service = account({ autoReload: reloadOn({ revision: 43 }) });
+      await failToTurnOff();
+      await arrive();
+      expect(reloadSwitch()!.checked).toBe(true);
+      expect(said()).toEqual([FAILED]);
+    });
+
+    it('not once an older try is answered and it shows as off, though that cannot be read', async () => {
+      await show({ autoReload: reloadOn() });
+      answered = 42;
+      const first = hold('change');
+      await act(async () => reloadSwitch()!.click());
+      await reopen();
+      held.change = null;
+      refuse = REASON;
+      await act(async () => reloadSwitch()!.click());
+      expect(said()).toEqual([`${MAYBE_ON} ${REASON}`]);
+      refuse = null;
+      skipped = true;
+      await first();
+      expect(reloadSwitch()!.checked).toBe(false);
+      expect(said()).toEqual([]);
+    });
+
+    it('without calling it on while another try is on its way, though nothing is read', async () => {
+      await show({ autoReload: reloadOn() });
+      await failToTurnOff();
+      hold('change');
+      await act(async () => reloadSwitch()!.click());
+      skipped = true;
+      await reopen();
+      expect(said()).toEqual([`${MAYBE_ON} ${REASON}`]);
+    });
+
+    it('without calling it on where a try before it got no answer', async () => {
+      await show({ autoReload: reloadOn() });
+      noAnswer = true;
+      refuse = 'Billing didn’t answer.';
+      await act(async () => reloadSwitch()!.click());
+      noAnswer = false;
+      refuse = REASON;
+      await act(async () => reloadSwitch()!.click());
+      expect(said()).toEqual([`${MAYBE_ON} ${REASON}`]);
+    });
+
+    it('not when a later one worked, and it was turned on again since', async () => {
+      await show({ autoReload: reloadOn() });
+      const first = hold('change');
+      await act(async () => reloadSwitch()!.click());
+      await reopen();
+      held.change = null;
+      service = account({ autoReload: reloadOn({ enabled: false, revision: 42 }) });
+      await act(async () => reloadSwitch()!.click());
+      service = account({ autoReload: reloadOn({ revision: 43 }) });
+      await reread();
+      refuse = REASON;
+      await first();
+      expect(reloadSwitch()!.checked).toBe(true);
+      expect(said()).toEqual([]);
+    });
+
+    it('not where the account had it off before the answer was lost', async () => {
+      await show({ autoReload: reloadOn() });
+      const off = hold('change');
+      await act(async () => reloadSwitch()!.click());
+      service = account({ autoReload: reloadOn({ enabled: false, revision: 42 }) });
+      await reread();
+      noAnswer = skipped = true;
+      refuse = 'Billing didn’t answer.';
+      await off();
+      expect(reloadSwitch()!.checked).toBe(false);
+      expect(said()).toEqual([]);
+    });
+
+    it('until a refund request turns it off', async () => {
+      await show({ autoReload: reloadOn() });
+      await failToTurnOff();
+      skipped = true;
+      await press('Request a refund');
+      await press('Send request');
+      expect(reloadSwitch()!.checked).toBe(false);
+      expect(said()).toEqual([]);
+      // Nobody read that before it was turned on again elsewhere.
+      skipped = false;
+      service = account({ autoReload: reloadOn({ revision: 43 }) });
+      await reread();
+      expect(reloadSwitch()!.checked).toBe(true);
+      expect(said()).toEqual([]);
+    });
+
+    it('until it is turned off', async () => {
+      await show({ autoReload: reloadOn() });
+      await failToTurnOff();
+      refuse = 'It failed again.';
+      await act(async () => reloadSwitch()!.click());
+      expect(said()).toEqual([`${STILL_ON} ${refuse}`]);
+      refuse = null;
+      // Its answer is enough: the account cannot be read.
+      skipped = true;
+      await act(async () => reloadSwitch()!.click());
+      expect(reloadSwitch()!.checked).toBe(false);
+      expect(said()).toEqual([]);
+    });
+
+    it('until it is turned off, though it was turned on again elsewhere since', async () => {
+      await show({ autoReload: reloadOn() });
+      await failToTurnOff();
+      answered = 42;
+      const off = hold('change');
+      await act(async () => reloadSwitch()!.click());
+      service = account({ autoReload: reloadOn({ revision: 43 }) });
+      await reread();
+      await off();
+      expect(reloadSwitch()!.checked).toBe(true);
+      expect(said()).toEqual([]);
+    });
+
+    it('until the account has it off, and not once it is on again', async () => {
+      await show({ autoReload: reloadOn() });
+      await failToTurnOff();
+      service = account({ autoReload: null });
+      await reread();
+      service = account({ autoReload: reloadOn() });
+      await reread();
+      expect(said()).toEqual([FAILED]);
+      service = account({ autoReload: reloadOn({ enabled: false, revision: 42 }) });
+      await reread();
+      expect(said()).toEqual([]);
+      service = account({ autoReload: reloadOn({ revision: 43 }) });
+      await reread();
+      expect(said()).toEqual([]);
+    });
+  });
+
   it('can be turned off, and tried again, as soon as anything else is refused', async () => {
     await show({ autoReload: reloadOn() });
     await press('Edit automatic reload');
     refuse = 'Billing is briefly unavailable. Try again in a few minutes.';
     hold('read');
+    await type('When balance is below', '5');
     await press('Save changes');
     expect(alert()).toBe(refuse);
     expect(host.querySelector<HTMLFieldSetElement>('fieldset')!.disabled).toBe(false);
     expect(reloadSwitch()!.disabled).toBe(false);
     await act(async () => reloadSwitch()!.click());
-    expect(alert()).toBe(refuse);
+    expect(alert()).toBe(`${STILL_ON} ${refuse}`);
     expect([reloadSwitch()!.checked, reloadSwitch()!.disabled]).toEqual([true, false]);
   });
 
@@ -1721,6 +2215,7 @@ describe('automatic reload', () => {
   it('leaves the limit form locked while it is turned off beside it', async () => {
     await show({ autoReload: reloadOn() });
     await press('Edit monthly spend limit');
+    await type('Monthly limit', '50');
     const saved = hold('change');
     await press('Save limit');
     const turned = hold('change');
@@ -1911,6 +2406,84 @@ describe('automatic reload', () => {
     elsewhere.remove();
   });
 
+  const before = (amount: number, below = 10) =>
+    reload({ thresholdMicroUsd: usd(below), reloadAmountMicroUsd: usd(amount) });
+  const within = (least: number, most: number): BillingAutoReload['limits'] => ({
+    minThresholdMicroUsd: usd(1),
+    minReloadMicroUsd: usd(least),
+    maxReloadMicroUsd: usd(most),
+  });
+  const amounts = () =>
+    ['When balance is below', 'Add', 'Monthly spend limit'].map((label) => field(label).value);
+  it.each<[string, Partial<ProviderBillingSnapshot>, string[]]>([
+    ['a limit below the usual reload', { spendLimit: limit(20) }, ['10', '20', '20']],
+    [
+      'a limit lowered since below the last reload',
+      { spendLimit: limit(20), autoReload: before(50) },
+      ['10', '20', '20'],
+    ],
+    [
+      'a last reload above the usual limit, and none set',
+      { spendLimit: limit(null), autoReload: before(150) },
+      ['10', '150', '150'],
+    ],
+    [
+      'a last reload above what is taken now',
+      {
+        spendLimit: limit(1000),
+        autoReload: { ...before(400, 300), limits: within(10, 200) },
+      },
+      ['200', '200', '1000'],
+    ],
+    [
+      'a smallest reload above the usual one',
+      {
+        spendLimit: limit(null),
+        autoReload: reload({ limits: within(50, 500) }),
+      },
+      ['10', '50', '100'],
+    ],
+  ])('opens with amounts that can be agreed to, with %s', async (_case, change, shown) => {
+    await show(change);
+    await act(async () => reloadSwitch()!.click());
+    const form = section('Set up automatic reload')!;
+    expect(form.querySelector('[role="alert"]')?.textContent).toBeUndefined();
+    expect(form.querySelector('[aria-invalid]')).toBeNull();
+    expect(amounts()).toEqual(shown);
+    expect(button('Turn on')!.disabled).toBe(false);
+  });
+
+  it.each([
+    ['smaller', within(50, 500), 'Enter a reload from $50 to $500.'],
+    ['larger', within(10, 20), 'Enter a reload from $10 to $20.'],
+  ])('shows a reload that is on as it is, though it is %s than is taken now', async (...of) => {
+    const [, limits, error] = of;
+    await show({ spendLimit: limit(100), autoReload: reloadOn({ limits }) });
+    await press('Edit automatic reload');
+    expect(amounts()).toEqual(['10', '25', '100']);
+    expect(section('Set up automatic reload')!.querySelector('[role="alert"]')!.textContent).toBe(
+      error,
+    );
+    expect(button('Save changes')!.disabled).toBe(true);
+  });
+
+  it('follows a limit lowered elsewhere, but keeps what was typed', async () => {
+    await show({ spendLimit: limit(100) });
+    // Opening the form reads the account again, for the card.
+    service = account({ spendLimit: limit(20) });
+    await act(async () => reloadSwitch()!.click());
+    expect(amounts()).toEqual(['10', '20', '20']);
+    await type('Add', '15');
+    service = account({ spendLimit: limit(30) });
+    await reread();
+    expect(amounts()).toEqual(['10', '15', '30']);
+    await press('Turn on');
+    expect(changes().at(-1)![1]).toMatchObject({
+      reloadAmountMicroUsd: usd(15),
+      monthlyLimitMicroUsd: usd(30),
+    });
+  });
+
   it('ties what is agreed to, or wrong, to the control it is about', async () => {
     await show({ credits: { ...account().credits, balanceMicroUsd: usd(7.4) } });
     await act(async () => reloadSwitch()!.click());
@@ -1932,6 +2505,76 @@ describe('automatic reload', () => {
     await type('Add', '25');
     await type('Monthly spend limit', '1000001');
     expect(described(field('Monthly spend limit'))).toContain('at most $1,000,000');
+  });
+
+  it('is not set up while the limit cannot be read, which is not the same as none', async () => {
+    await show({ spendLimit: limit(20) });
+    await act(async () => reloadSwitch()!.click());
+    expect(section('Set up automatic reload')).not.toBeNull();
+    service = account({ spendLimit: null });
+    await reread();
+    expect(section('Set up automatic reload')).toBeNull();
+    expect(reloadSwitch()!.disabled).toBe(true);
+  });
+
+  it.each([{ thresholdMicroUsd: null }, { reloadAmountMicroUsd: null }])(
+    'is not edited while what is running cannot be read (%o), only turned off',
+    async (unread) => {
+      await show({ autoReload: reloadOn() });
+      await press('Edit automatic reload');
+      service = account({ autoReload: reloadOn(unread) });
+      await reread();
+      expect(section('Set up automatic reload')).toBeNull();
+      expect(button('Edit automatic reload')!.disabled).toBe(true);
+      expect(reloadSwitch()!.disabled).toBe(false);
+    },
+  );
+
+  it('is saved only once something in it differs', async () => {
+    await show({ autoReload: reloadOn() });
+    await press('Edit automatic reload');
+    expect(button('Save changes')!.disabled).toBe(true);
+    await type('Add', '30');
+    expect(button('Save changes')!.disabled).toBe(false);
+    await type('Add', '25.00');
+    expect(button('Save changes')!.disabled).toBe(true);
+  });
+
+  it('closes its form once the account has the change whose answer was lost', async () => {
+    await show({ autoReload: reloadOn() });
+    await press('Edit automatic reload');
+    await type('Add', '30');
+    noAnswer = true;
+    refuse = 'Billing didn’t answer. Try again in a few minutes.';
+    await press('Save changes');
+    expect(section('Set up automatic reload')).not.toBeNull();
+    service = account({ autoReload: reloadOn({ reloadAmountMicroUsd: usd(30), revision: 42 }) });
+    await reread();
+    expect(section('Set up automatic reload')).toBeNull();
+    expect(alert()).toBeUndefined();
+  });
+
+  it('marks both amounts when a reload is more than the limit, whichever was typed', async () => {
+    await show({ spendLimit: limit(100) });
+    await act(async () => reloadSwitch()!.click());
+    const marked = () =>
+      ['When balance is below', 'Add', 'Monthly spend limit'].filter((label) => {
+        const input = field(label);
+        const told = document.getElementById(input.getAttribute('aria-describedby') ?? '');
+        return (
+          input.getAttribute('aria-invalid') === 'true' && told?.getAttribute('role') === 'alert'
+        );
+      });
+    await type('Add', '150');
+    expect(marked()).toEqual(['Add', 'Monthly spend limit']);
+    expect(host.querySelectorAll('fieldset [role="alert"]')).toHaveLength(1);
+    await type('Monthly spend limit', '150');
+    expect(marked()).toEqual([]);
+    await type('Monthly spend limit', '149');
+    expect(marked()).toEqual(['Add', 'Monthly spend limit']);
+    // With no amount in it, only the limit is wrong.
+    await type('Monthly spend limit', '');
+    expect(marked()).toEqual(['Monthly spend limit']);
   });
 
   it('agrees to the amounts typed, within what the service takes', async () => {
@@ -2083,6 +2726,21 @@ describe('automatic reload', () => {
 });
 
 describe('refunds', () => {
+  it('asks for what can be refunded now, until an amount is typed', async () => {
+    await show({ refundSummary: refund({ refundableMicroUsd: usd(15) }) });
+    await press('Request a refund');
+    expect(field('Amount').value).toBe('15.00');
+    service = account({ refundSummary: refund({ refundableMicroUsd: usd(12) }) });
+    await reread();
+    expect(field('Amount').value).toBe('12.00');
+    await type('Amount', '5');
+    service = account({ refundSummary: refund({ refundableMicroUsd: usd(11) }) });
+    await reread();
+    expect(field('Amount').value).toBe('5');
+    await press('Send request');
+    expect(changes().at(-1)![1]).toMatchObject({ requestedMicroUsd: usd(5) });
+  });
+
   it('sends a request, and shows it waiting', async () => {
     await show({ autoReload: reloadOn() });
     await press('Request a refund');
@@ -2357,6 +3015,7 @@ describe('refunds', () => {
     await show({ autoReload: reloadOn() });
     const edit = async () => {
       answered = revision;
+      await type('When balance is below', '5');
       await press('Save changes');
       answered = null;
     };
@@ -2632,6 +3291,7 @@ describe('where credits are not sold', () => {
     expect(section('Prepaid credits')!.textContent).toContain('$15.00');
     expect(button('Manage billing…')!.disabled).toBe(false);
     await press('Edit monthly spend limit');
+    await type('Monthly limit', '50');
     await press('Save limit');
     await press('Request a refund');
     await press('Send request');

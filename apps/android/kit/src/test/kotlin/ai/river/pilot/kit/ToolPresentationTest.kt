@@ -94,6 +94,17 @@ class ToolPresentationTest {
         assertEquals("Running command", emptyBash.title(active = true))
         assertEquals("Ran command", emptyBash.title(active = false))
 
+        val program =
+            ToolCall(
+                "exec",
+                buildJsonObject {
+                    put("code", "text(1)")
+                    put("description", "Find the callers")
+                },
+            )
+        assertEquals("Running JavaScript Find the callers", program.title(active = true))
+        assertEquals("Ran JavaScript Find the callers", program.title(active = false))
+
         val readRange =
             ToolCall(
                 "read_file",

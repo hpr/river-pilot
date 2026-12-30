@@ -459,6 +459,48 @@ fn copy(id: &str) -> Provider {
     preset(id).unwrap().providers[0].clone()
 }
 
+/// A preset's `nativePdfProviders` reaches only the providers it names, while
+/// they point at the preset's own server, and never their saved config.
+#[test]
+fn native_pdf_reaches_only_named_preset_providers_and_never_saved_config() {
+    for id in ["anthropic", "openai", "google"] {
+        let provider = copy(id);
+        assert!(provider.dialect_for("m", None).native_pdf, "{id}");
+        let saved = toml::to_string(&provider).unwrap();
+        assert!(!saved.to_ascii_lowercase().contains("pdf"), "{id}: {saved}");
+        let loaded: Provider = toml::from_str(&saved).unwrap();
+        assert!(loaded.dialect_for("m", None).native_pdf, "{id}");
+        let mut moved = provider.clone();
+        moved.base_url = "https://example.com/v1".into();
+        assert!(!moved.dialect_for("m", None).native_pdf, "{id}");
+        let mut renamed = provider;
+        renamed.id = format!("{id}-copy");
+        assert!(!renamed.dialect_for("m", None).native_pdf, "{id}");
+    }
+    for preset in presets() {
+        for provider in &preset.providers {
+            assert_eq!(
+                provider.dialect_for("m", None).native_pdf,
+                preset.native_pdf_providers.contains(&provider.id),
+                "{}/{}",
+                preset.id,
+                provider.id
+            );
+        }
+    }
+    assert!(!copy("openrouter").dialect_for("m", None).native_pdf);
+    let mut custom = copy("custom");
+    custom.preset.clear();
+    assert!(!custom.dialect_for("m", None).native_pdf);
+    assert!(serde_json::from_value::<Dialect>(serde_json::json!({"nativePdf": true})).is_err());
+    let (_, anthropic) = FILES.iter().find(|(file, _)| *file == "anthropic").unwrap();
+    let wrong = anthropic.replace(
+        r#"nativePdfProviders = ["anthropic"]"#,
+        r#"nativePdfProviders = ["nobody"]"#,
+    );
+    assert!(parse("anthropic", &wrong).is_err());
+}
+
 #[test]
 fn open_router_is_the_first_key_after_sign_ins_and_upgrades_in_place() {
     let first_key = presets()

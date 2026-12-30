@@ -35,6 +35,7 @@ pub mod ops;
 #[cfg(test)]
 mod outage_tests;
 pub mod own_credentials;
+pub mod pdf;
 pub mod piped;
 pub mod policy;
 mod repetition;

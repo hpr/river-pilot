@@ -281,8 +281,8 @@ function subject(
         .map((l) => l.trim())
         .find((l) => l && !l.startsWith('//'));
       return {
-        verb: tense('Running JS', 'Ran JS'),
-        object: desc || firstLine?.slice(0, 90) || 'script',
+        verb: tense('Running JavaScript', 'Ran JavaScript'),
+        object: desc || firstLine?.slice(0, 90) || 'program',
         detail: preview(a.code),
       };
     }
@@ -821,7 +821,7 @@ export function ToolLine({
     const description = str(a.description).trim();
     const output = stripAnsi(resolvedTool.output ?? '').trimEnd();
     const execRunning = item.state === 'running' || item.state === 'pending';
-    const label = description || 'Code Mode script';
+    const label = description || 'Code Mode program';
     return (
       <ExecBlock
         item={resolvedItem}

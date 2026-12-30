@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -384,6 +385,13 @@ class RelayClient(
     init {
         val scheme = URI(url).scheme
         if (scheme != "wss") throw RelayError.InsecureURL(url)
+        require(
+            dispatcher !== Dispatchers.Default &&
+                dispatcher !== Dispatchers.IO &&
+                dispatcher !== Dispatchers.Unconfined,
+        ) {
+            "RelayClient requires a single-threaded dispatcher (e.g. Dispatchers.Default.limitedParallelism(1))"
+        }
     }
 
     override suspend fun start() =

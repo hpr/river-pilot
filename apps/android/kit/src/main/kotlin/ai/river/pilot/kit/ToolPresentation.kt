@@ -118,6 +118,7 @@ fun ToolCall.title(active: Boolean, preferCommand: Boolean = false): String {
                     else arg("description").ifBlank { command }
                 label.ifBlank { tense("Running command", "Ran command") } to ""
             }
+            "exec" -> tense("Running JavaScript", "Ran JavaScript") to arg("description")
             "code_execution" -> tense("Running code", "Ran code") to ""
             "read_file" -> {
                 val offset = (args["offset"] as? JsonPrimitive)?.intOrNull

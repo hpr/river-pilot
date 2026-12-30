@@ -10136,3 +10136,30 @@ fn code_mode_setting_lives_in_side_file_and_keeps_config_toml_rollback_safe() {
     fs_err::remove_file(&side).unwrap();
     assert!(!crate::config::load(&path).unwrap().code_mode);
 }
+
+#[test]
+fn public_build_keeps_core_default_model_behavior_unchanged() {
+    assert_eq!(crate::modules::default_model(), None);
+    assert_eq!(Config::default().default_model, "claude-opus-5-5");
+
+    let dir = tempfile::tempdir().unwrap();
+    for legacy in ["claude-opus-5-5", "gpt-5.5"] {
+        let path = dir.path().join(format!("legacy-{legacy}.toml"));
+        let raw = format!("defaultModel = \"{legacy}\"\n");
+        fs_err::write(&path, &raw).unwrap();
+        let cfg = crate::config::load(&path).unwrap();
+        assert_eq!(cfg.default_model, legacy);
+        assert!(!cfg.default_model_explicit);
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), raw);
+    }
+
+    let explicit_path = dir.path().join("explicit.toml");
+    fs_err::write(
+        &explicit_path,
+        "defaultModel = \"anthropic/claude-opus-5-5\"\n",
+    )
+    .unwrap();
+    let explicit = crate::config::load(&explicit_path).unwrap();
+    assert_eq!(explicit.default_model, "anthropic/claude-opus-5-5");
+    assert!(explicit.default_model_explicit);
+}

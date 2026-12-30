@@ -173,6 +173,15 @@ const exampleSharingStopped = {
   notice: 'Turned off when you upgraded. You can turn it back on at any time.',
   stoppedOnUpgrade: true,
 };
+/** `exampleSharing` turned on, with what the service says of it. */
+const exampleSharingOn = {
+  ...exampleSharing,
+  enabled: true,
+  email: 'sam@example.com',
+  promotion: undefined,
+  asked: true,
+  notice: 'Example records your conversations while this is on.',
+};
 
 /** One model under each kind of offer the model menu words. */
 const exampleOffers: [string, ModelOffer][] = (
@@ -1307,7 +1316,7 @@ const privacySettings = (about: string, offer?: SharingOffer): Scene =>
         provider_sharing_set: {
           offer: {
             ...offer,
-            enabled: true,
+            enabled: !offer.enabled,
             notice: undefined,
             stoppedOnUpgrade: false,
             revision: 1,
@@ -1377,6 +1386,10 @@ export const scenes = {
   'settings-privacy-sharing-stopped': privacySettings(
     'Privacy after an upgrade turned data sharing off: the switch, off, and why.',
     exampleSharingStopped,
+  ),
+  'settings-privacy-sharing-on-notice': privacySettings(
+    'Privacy with data sharing on: the switch, on, and what its provider says of it.',
+    exampleSharingOn,
   ),
   'settings-keys': { ...opened, about: 'Keyboard shortcuts and bindings.', settingsPage: 'keys' },
   'settings-about': {

@@ -187,7 +187,7 @@ class SyncUiTest {
         RelayClient(
             url = "wss://fixture.invalid/client",
             opener = { socket },
-            dispatcher = Dispatchers.Default,
+            dispatcher = Dispatchers.Default.limitedParallelism(1),
         )
 
     private fun snapshotWithThread(id: String, title: String): Snapshot =
@@ -805,7 +805,7 @@ class SyncUiTest {
             RelayClient(
                 url = "wss://fixture.invalid/client",
                 opener = { throw java.io.IOException("Computer unreachable") },
-                dispatcher = Dispatchers.Default,
+                dispatcher = Dispatchers.Default.limitedParallelism(1),
             )
         val model = track(AppModel(app, relayClient = relay, network = {}))
         compose.runOnUiThread { model.start() }

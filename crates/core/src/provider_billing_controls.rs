@@ -29,6 +29,9 @@ const MAX_NOTE_CHARS: usize = 500;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all(serialize = "camelCase", deserialize = "snake_case"))]
 pub struct BillingSpendLimit {
+    /// Null for none. Where the service leaves it out it is not known, which is not the same,
+    /// so none of this is taken.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub monthly_limit_micro_usd: Option<i64>,
     pub month_spent_micro_usd: i64,
     pub remaining_micro_usd: Option<i64>,
@@ -241,8 +244,8 @@ pub(crate) async fn call_in(
         _ => bail!("Unknown billing method {method}"),
     };
     let mut headers = Vec::new();
-    let turning_on = method == "provider_billing_set_auto_reload" && body["enabled"] == true;
-    if turning_on {
+    let turning = method == "provider_billing_set_auto_reload";
+    if turning && body["enabled"] == true {
         // The service takes this only while nothing has changed since the owner agreed. So of two
         // tries one at most is taken, and a late one never undoes turning it off, which itself
         // names nothing: it always works.
@@ -265,8 +268,8 @@ pub(crate) async fn call_in(
         &headers,
     )
     .await;
-    // The window tells this from no answer, after which it may still be turned on.
-    if turning_on
+    // The window tells this from no answer, after which it may be turned on, or off, all the same.
+    if turning
         && let Err(error) = &sent
         && error.is::<Refused>()
     {

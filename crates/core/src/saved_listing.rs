@@ -70,8 +70,23 @@ impl InUse {
         {
             return None;
         }
+        // When a distribution module overrides core's built-in default, hash
+        // automatic `inUse` fingerprints with the pre-migration default so
+        // both this build and a rolled-back pre-change build recognize the
+        // saved route during a subsequent provider outage.
+        let hash_default = if !config.default_model_explicit
+            && config.default_model == crate::config::built_in_default_model()
+            && crate::config::built_in_default_model() != crate::config::CORE_DEFAULT_MODEL
+        {
+            config
+                .legacy_default_model
+                .as_deref()
+                .unwrap_or(crate::config::CORE_DEFAULT_MODEL)
+        } else {
+            config.default_model.as_str()
+        };
         let settings = hex::encode(Sha256::digest(
-            serde_json::to_vec(&(&config.default_model, provider)).ok()?,
+            serde_json::to_vec(&(hash_default, provider)).ok()?,
         ));
         Some(Self { model, settings })
     }

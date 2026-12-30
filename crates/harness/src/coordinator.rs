@@ -196,9 +196,10 @@ pub const KILL_GRACE: Duration = Duration::from_secs(5);
 /// Appended once per turn after the model's first final answer, so later
 /// calls in the turn keep working instead of restating it.
 pub const REPLY_SENT_NOTE: &str = "An earlier response included an answer, but that does not establish task completion. Inspect newly delivered results or peer events and continue any unfinished authorized work, even if there is no new status to report. Finish required validation and bookkeeping. Only when the task is complete, avoid another message unless the outcome changed or a new failure or blocker needs attention. Do not repeat a previous answer merely because a milestone was recorded or a late result arrived.";
-/// Visible user notice when a request is resent without images after
-/// compaction could not bring it under the provider's size limit.
-pub const IMAGES_OMITTED_NOTICE: &str = "This request was too large, so images were left out.";
+/// Visible user notice when a request is resent without images and PDFs
+/// after compaction could not bring it under the provider's size limit.
+pub const IMAGES_OMITTED_NOTICE: &str =
+    "This request was too large, so images and PDFs were left out.";
 const OMITTED_IMAGE_NOTE: &str =
     "[An image was here. It was left out because the request was too large.]";
 
@@ -1446,8 +1447,8 @@ fn format_cell_outcome(
             .map(str::to_owned)
             .unwrap_or_else(|| reason.describe());
         let suffix = match line {
-            Some(line) => format!("[exec halted at line {line}: {msg}]"),
-            None => format!("[exec halted: {msg}]"),
+            Some(line) => format!("[Program stopped at line {line}: {msg}]"),
+            None => format!("[Program stopped: {msg}]"),
         };
         parts.push(suffix);
     } else if let Some(err) = cell.error {
@@ -2634,6 +2635,8 @@ impl Loop {
                             || crate::video::is_supported_video_file(&path)
                         {
                             content.push(Content::attached_video_text(line, path));
+                        } else if crate::pdf::is_pdf_file(&path) {
+                            content.push(Content::attached_pdf_text(line, path));
                         } else {
                             content.push(Content::input_text(line));
                         }
@@ -3395,8 +3398,8 @@ impl Loop {
     }
 
     /// Bounded fallback after compaction cannot bring an over-limit request
-    /// under the limit: resend once without images if any un-omitted
-    /// images remain in the active history.
+    /// under the limit: resend once without images and PDFs if any remain
+    /// in the active history.
     fn should_retry_without_images(&self, error: &anyhow::Error) -> bool {
         !self.retried_without_images
             && error.downcast_ref().is_some_and(RequestError::over_limit)
@@ -4661,6 +4664,7 @@ async fn join_model(
     }
 }
 
+/// Whether `items` hold an image or a staged PDF.
 fn has_images(items: &[Item]) -> bool {
     items.iter().any(|item| {
         matches!(
@@ -4669,15 +4673,16 @@ fn has_images(items: &[Item]) -> bool {
                 if message
                     .content
                     .iter()
-                    .any(|part| matches!(part, Content::InputImage { .. }))
+                    .any(|part| matches!(part, Content::InputImage { .. }) || part.has_attached_pdf())
         )
     })
 }
 
 /// Returns `items` with images in the first `through` items replaced by a plain
-/// placeholder on the wire without touching stored history. Image-only
-/// non-initial user items (such as `view_image` screenshots) become developer
-/// notes so providers do not misread the placeholder as new user text.
+/// placeholder, and staged PDFs there left as the line naming the file, on the
+/// wire without touching stored history. Image-only non-initial user items
+/// (such as `view_image` screenshots) become developer notes so providers do
+/// not misread the placeholder as new user text.
 fn omit_images(items: &[Item], through: usize) -> Vec<Item> {
     items
         .iter()
@@ -4685,10 +4690,9 @@ fn omit_images(items: &[Item], through: usize) -> Vec<Item> {
         .map(|(index, item)| match item {
             Item::Message(message)
                 if index < through
-                    && message
-                        .content
-                        .iter()
-                        .any(|part| matches!(part, Content::InputImage { .. })) =>
+                    && message.content.iter().any(|part| {
+                        matches!(part, Content::InputImage { .. }) || part.has_attached_pdf()
+                    }) =>
             {
                 let image_only = message
                     .content
@@ -4707,7 +4711,7 @@ fn omit_images(items: &[Item], through: usize) -> Vec<Item> {
                         .iter()
                         .map(|part| match part {
                             Content::InputImage { .. } => Content::input_text(OMITTED_IMAGE_NOTE),
-                            other => other.clone(),
+                            other => other.without_attached_pdf(),
                         })
                         .collect(),
                     phase: message.phase.clone(),
@@ -4782,6 +4786,27 @@ mod tests {
         ));
         // Items at or past `through` keep their images untouched.
         assert_eq!(omitted[3], items[3]);
+    }
+
+    #[test]
+    fn omit_images_leaves_a_pdf_as_the_line_naming_its_file() {
+        let line = "Attached file: /tmp/a.pdf";
+        let items = vec![
+            Item::user(vec![
+                Content::input_text("read this"),
+                Content::attached_pdf_text(line, "/tmp/a.pdf".into()),
+            ]),
+            Item::user(vec![Content::attached_pdf_text(line, "/tmp/a.pdf".into())]),
+        ];
+        assert!(has_images(&items));
+        let omitted = omit_images(&items, 1);
+        assert!(matches!(
+            &omitted[0],
+            Item::Message(m) if m.role == Role::User
+                && m.content == vec![Content::input_text("read this"), Content::input_text(line)]
+        ));
+        assert_eq!(omitted[1], items[1]);
+        assert!(!crate::pdf::names_pdf(&omitted[..1]));
     }
 
     #[tokio::test]

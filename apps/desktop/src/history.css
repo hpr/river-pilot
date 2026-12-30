@@ -105,7 +105,7 @@
   align-items: center;
   gap: 8px 12px;
 }
-.work-filters input[type='search'] {
+.work-filters input:where([type='search']) {
   flex: 1 1 200px;
   padding: 6px 10px;
   border-color: var(--control);

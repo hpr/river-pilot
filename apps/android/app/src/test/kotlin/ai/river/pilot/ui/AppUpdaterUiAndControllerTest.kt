@@ -177,7 +177,7 @@ class AppUpdaterUiAndControllerTest {
                     }
                 }
             },
-            dispatcher = Dispatchers.Default,
+            dispatcher = Dispatchers.Default.limitedParallelism(1),
         )
 
     private class FakeDownloadClient(

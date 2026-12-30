@@ -57,6 +57,11 @@ pub struct Config {
     /// A saved choice, not the automatic default older installers wrote.
     #[serde(skip)]
     pub default_model_explicit: bool,
+    /// Unchosen legacy bare default stripped in memory when a distribution
+    /// module overrides `CORE_DEFAULT_MODEL`, kept so `SavedListing`'s `InUse`
+    /// fingerprint stays compatible with a rolled-back pre-change build.
+    #[serde(skip)]
+    pub legacy_default_model: Option<String>,
     pub default_effort: String,
     pub default_workspace: String,
     pub policy: Policy,
@@ -1857,13 +1862,20 @@ impl Config {
     }
 }
 
+pub(crate) const CORE_DEFAULT_MODEL: &str = "claude-opus-5-5";
+
+pub(crate) fn built_in_default_model() -> &'static str {
+    crate::modules::default_model().unwrap_or(CORE_DEFAULT_MODEL)
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             keys: Keybindings::default().legacy_keys(),
             keybindings: Keybindings::default(),
-            default_model: "claude-opus-5-5".to_owned(),
+            default_model: built_in_default_model().to_owned(),
             default_model_explicit: false,
+            legacy_default_model: None,
             key_generation: 0,
             provider_headers_skipped: Vec::new(),
             supposed: false,
@@ -2656,7 +2668,8 @@ fn load_locked(path: &Path) -> Result<Config> {
         with_env(Figment::from(Serialized::defaults(&file))).extract()?,
         "config",
     )?;
-    let mut config = resolve_config(file).with_context(|| format!("loading {}", path.display()))?;
+    let mut config =
+        resolve_config(file, true).with_context(|| format!("loading {}", path.display()))?;
     config.worktrees.validate()?;
     load_side_files(&mut config, path)?;
     config.keybindings = crate::keybindings::load(path, &config.keys);
@@ -2693,7 +2706,13 @@ fn config_value(value: toml::Value, path: &str) -> Result<Value> {
     }
 }
 
-fn resolve_config(mut settings: Value) -> Result<Config> {
+fn env_default_model_set() -> bool {
+    with_env(Figment::new())
+        .extract_inner::<String>("defaultModel")
+        .is_ok_and(|model| !model.trim().is_empty())
+}
+
+fn resolve_config(mut settings: Value, apply_env: bool) -> Result<Config> {
     migrate_context_windows(&mut settings)?;
     take_retired_remotes(&mut settings);
     drop_retired_endpoints(&mut settings);
@@ -2759,12 +2778,29 @@ fn resolve_config(mut settings: Value) -> Result<Config> {
     };
     // Older installers wrote one of these two bare IDs even when nobody
     // chose a model. Settings saves a provider-qualified ID for either one.
-    // Check the file before merging in the current build's default.
+    // Check the file before merging in the current build's default; when a
+    // distribution module overrides core's built-in default, ignore unchosen
+    // bare installer values in memory without rewriting `config.toml` on disk,
+    // while keeping explicit Settings picks and `RIVER_PILOT_CONFIG_*` env vars.
     let explicit = settings["defaultModel"].as_str().is_some_and(|model| {
         !model.trim().is_empty() && !matches!(model, "gpt-5.5" | "claude-opus-5-5")
     });
+    let env_override =
+        built_in_default_model() != CORE_DEFAULT_MODEL && apply_env && env_default_model_set();
+    let mut legacy_default_model = None;
+    if !env_override
+        && built_in_default_model() != CORE_DEFAULT_MODEL
+        && let Some(model) = settings["defaultModel"].as_str()
+        && (model.trim().is_empty() || matches!(model, "gpt-5.5" | "claude-opus-5-5"))
+    {
+        legacy_default_model = Some(model.to_owned());
+        if let Some(root) = settings.as_object_mut() {
+            root.remove("defaultModel");
+        }
+    }
     let mut config: Config = from_config(merge(base, settings))?;
     config.default_model_explicit = explicit;
+    config.legacy_default_model = legacy_default_model;
     config.provider_source = source;
     config.validate_models()?;
     crate::provider::validate(&config.providers)?;
@@ -5833,7 +5869,7 @@ fn patch_locked(
     drop_retired_endpoints(&mut merged);
     drop_retired_tables(&mut merged);
     drop_retired_dialect_flags(&mut merged);
-    resolve_config(merged.clone())
+    resolve_config(merged.clone(), false)
         .context("config patch rejected")?
         .worktrees
         .validate()?;
@@ -5841,8 +5877,8 @@ fn patch_locked(
         with_env(Figment::from(Serialized::defaults(&merged))).extract()?,
         "config",
     )?;
-    let mut config =
-        resolve_config(overridden).context("config patch rejected by environment overrides")?;
+    let mut config = resolve_config(overridden, true)
+        .context("config patch rejected by environment overrides")?;
     config.worktrees.validate()?;
     load_side_files(&mut config, path)?;
     if !config.default_workspace.is_empty() {

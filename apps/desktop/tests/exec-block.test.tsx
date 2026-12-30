@@ -109,7 +109,7 @@ describe('ExecBlock', () => {
           item={item}
           code={code}
           description="Attempt merge"
-          output="[exec halted at line 2: Approval declined]"
+          output="[Program stopped at line 2: Approval declined]"
           running={false}
           elapsed={null}
           stopButton={null}
@@ -119,7 +119,7 @@ describe('ExecBlock', () => {
 
     // Collapsed by default when completed; click header to expand code & trace.
     const header = container.querySelector<HTMLButtonElement>('.run-header');
-    expect(header?.textContent).toContain('halted');
+    expect(header?.textContent).toContain('stopped');
     await act(async () => {
       header?.click();
     });

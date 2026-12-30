@@ -158,6 +158,13 @@ pub trait ExtensionModule: Send + Sync + 'static {
         None
     }
 
+    /// Optional built-in starting model overriding core's default
+    /// (`"claude-opus-5-5"`) for this distribution. At most one registered
+    /// module may supply a non-empty default model.
+    fn default_model(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Additional provider presets as `(file_name, toml_source)` pairs. A preset
     /// whose `id` matches a built-in preset overrides it; a new `id` is added
     /// in `order`. Presets with `default = true` and `credential = "none"`
@@ -380,6 +387,7 @@ pub trait ExtensionModule: Send + Sync + 'static {
 #[derive(Default)]
 struct Registry {
     modules: Vec<Arc<dyn ExtensionModule>>,
+    default_model: Option<&'static str>,
     presets: Vec<(&'static str, &'static str)>,
     tools: Vec<(String, Arc<dyn ToolPlugin>)>,
     instructions: Vec<&'static str>,
@@ -441,6 +449,7 @@ fn registry() -> &'static RwLock<Registry> {
 pub fn register(module: Arc<dyn ExtensionModule>) -> Result<()> {
     let id = module.id();
     let flavor = module.flavor();
+    let default_model = module.default_model();
     let presets = module.presets();
     let builtin_skills = module.builtin_skills();
     let optional_skills = module.optional_skills();
@@ -455,9 +464,21 @@ pub fn register(module: Arc<dyn ExtensionModule>) -> Result<()> {
         bail!("extension module {id:?} is already registered");
     }
 
-    // 2. Validate flavor compatibility before mutating anything.
+    // 2. Validate flavor and default-model compatibility before mutating anything.
     if let Some(ref f) = flavor {
         crate::flavor::validate_registration(f)?;
+    }
+    if let Some(model) = default_model {
+        if model.trim().is_empty() {
+            bail!("extension module {id:?} declared an empty default_model");
+        }
+        if let Some(existing) = guard.default_model
+            && existing != model
+        {
+            bail!(
+                "extension module {id:?} default_model {model:?} conflicts with already-registered default_model {existing:?}"
+            );
+        }
     }
 
     // 3. Validate all preset TOML definitions eagerly (prevents deferred LazyLock panics).
@@ -510,6 +531,9 @@ pub fn register(module: Arc<dyn ExtensionModule>) -> Result<()> {
     if let Some(f) = flavor {
         crate::flavor::register(f)?;
     }
+    if let Some(model) = default_model {
+        guard.default_model = Some(model);
+    }
     guard.presets.extend(presets);
     guard.tools.extend(named_tools);
     if !host_only_latest_events.is_empty() {
@@ -525,6 +549,12 @@ pub fn register(module: Arc<dyn ExtensionModule>) -> Result<()> {
     }
     guard.modules.push(module);
     Ok(())
+}
+
+/// Distribution-supplied built-in starting model, when a registered
+/// extension module overrides core's default.
+pub fn default_model() -> Option<&'static str> {
+    registry().read().default_model
 }
 
 /// Additional or overridden presets supplied by registered modules.

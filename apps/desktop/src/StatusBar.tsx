@@ -882,8 +882,8 @@ export function StatusBar({
       aria-label="Code Mode active"
       title={
         thread
-          ? 'Code Mode active on this thread (minimal RISC toolset + QuickJS exec subprocess)'
-          : 'Code Mode enabled by default for new threads'
+          ? 'This thread uses Code Mode: its agent writes short programs to use its tools'
+          : 'New threads use Code Mode'
       }
     >
       <span className="status-code-mode-tag" aria-hidden="true">

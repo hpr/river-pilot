@@ -12,7 +12,12 @@ import {
   shownRefund,
   shownSpendLimit,
 } from './providerBilling';
-import type { BillingAutoReload, BillingChange, ProviderBillingSnapshot } from './types';
+import type {
+  BillingAutoReload,
+  BillingChange,
+  BillingSpendLimit,
+  ProviderBillingSnapshot,
+} from './types';
 
 export type ChangeMark = BillingChange['kind'] | 'turn_off';
 
@@ -31,8 +36,8 @@ interface ControlProps {
   /** The changes that are. Turning automatic reload off never waits for another. */
   changing: readonly ChangeMark[];
   refused: RefusedChange | null;
-  /** Takes back what `refused` says. */
-  dismiss(): void;
+  /** Takes back what `refused` says of such a change. What it says of another stays. */
+  dismiss(kind: BillingChange['kind']): void;
   /** Makes a change, and says whether the service took it: a form stays open until it does. */
   change(change: BillingChange): Promise<boolean>;
   /** Opens the page that saves a card. */
@@ -58,7 +63,8 @@ export function parseDollars(text: string): number | null {
   return Number(match[1]) * DOLLAR + Number((match[2] ?? '').padEnd(2, '0')) * 10_000;
 }
 
-const typed = (microUsd: number) => dollars(microUsd).replace(/[$,]/g, '');
+const cents = (microUsd: number) => formatMicroUsd(microUsd).replace(/[$,]/g, '');
+const typed = (microUsd: number) => cents(microUsd).replace(/\.00$/, '');
 
 /** The day a UTC month starts, in UTC, where the service counts it. */
 const utcDay = (ms: number) =>
@@ -92,17 +98,83 @@ export function Support({ billing, label }: { billing: ProviderBillingSnapshot; 
   return billing.supportUrl ? <PageLink url={billing.supportUrl} label={label} /> : label;
 }
 
+/** An amount on the account: as it is `now`, null for none, and what a form suggests instead. */
+interface Stored {
+  now: number | null;
+  suggested?: string;
+}
+
+interface AmountField {
+  value: string;
+  /** What is in the field, or null when it is not an amount. */
+  amount: number | null;
+  change(value: string): void;
+}
+
+/**
+ * The amounts of a form. Every form that shows one from the account gets its fields here, and
+ * `Amount` takes no others, so all of them keep one rule:
+ * - A field nobody has typed in follows the account, which may change elsewhere meanwhile.
+ * - What is there already is not sent again: `changed` says whether anything differs.
+ * - Nothing is offered while an amount the form needs cannot be read. Unknown is not none.
+ * - What was sent last and got no yes went through if the account has it later on: then the
+ *   form is `done`, unless something else was typed since.
+ *
+ * `account` is null while an amount is unknown, and while the form is closed, which forgets
+ * what was typed and sent.
+ */
+function useAmounts<K extends string>(account: Record<K, Stored> | null, done?: () => void) {
+  const [draft, setDraft] = useState<Partial<Record<K, string>>>({});
+  const [sent, setSent] = useState<Record<K, number | null> | null>(null);
+  const through =
+    account && sent && (Object.keys(sent) as K[]).every((name) => account[name].now === sent[name]);
+  useEffect(() => {
+    if (through) done?.();
+  });
+  if (!account) {
+    if (Object.keys(draft).length) setDraft({});
+    if (sent) setSent(null);
+    return null;
+  }
+  const names = Object.keys(account) as K[];
+  const field = (name: K): AmountField => {
+    const { now, suggested = now === null ? '' : typed(now) } = account[name];
+    const value = draft[name] ?? suggested;
+    return {
+      value,
+      amount: parseDollars(value),
+      change: (value) => {
+        setDraft({ ...draft, [name]: value });
+        setSent(null);
+      },
+    };
+  };
+  const fields = Object.fromEntries(names.map((name) => [name, field(name)])) as Record<
+    K,
+    AmountField
+  >;
+  return {
+    fields,
+    changed: names.some((name) => fields[name].amount !== account[name].now),
+    /** Makes the change that sends these amounts, and says whether the service took it. */
+    send: async (amounts: Record<K, number | null>, change: () => Promise<boolean>) => {
+      setSent(null);
+      const taken = await change();
+      if (!taken) setSent(amounts);
+      return taken;
+    },
+  };
+}
+
 function Amount({
   label,
-  value,
-  change,
+  field,
   suffix,
   first,
   error,
 }: {
   label: string;
-  value: string;
-  change(value: string): void;
+  field: AmountField;
   suffix?: string;
   /** Takes the focus as its form opens. */
   first?: boolean;
@@ -119,11 +191,11 @@ function Amount({
           id={id}
           type="text"
           inputMode="decimal"
-          value={value}
+          value={field.value}
           autoFocus={first}
           aria-invalid={error ? true : undefined}
           aria-describedby={error || undefined}
-          onChange={(event) => change(event.target.value)}
+          onChange={(event) => field.change(event.target.value)}
         />
         {suffix && <span>{suffix}</span>}
       </span>
@@ -221,11 +293,19 @@ function SpendLimit({
   refused,
   dismiss,
   change,
-  draft,
-  setDraft,
-}: ControlProps & { draft: string | null; setDraft(draft: string | null): void }) {
+  open,
+  setOpen,
+}: ControlProps & { open: boolean; setOpen(open: boolean): void }) {
   const limit = shownSpendLimit(billing);
-  const opener = useReturnFocus<HTMLButtonElement>(draft !== null, busy);
+  const close = () => {
+    setOpen(false);
+    dismiss('set_spend_limit');
+  };
+  const form = useAmounts(
+    open && limit ? { limit: { now: limit.monthlyLimitMicroUsd } } : null,
+    close,
+  );
+  const opener = useReturnFocus<HTMLButtonElement>(open, busy);
   const errorId = useId();
   if (!limit) return null;
   const set = limit.monthlyLimitMicroUsd;
@@ -235,12 +315,15 @@ function SpendLimit({
     billing.minTopupUsd * DOLLAR,
     reload?.reloadAmountMicroUsd ?? 0,
   );
-  const amount = draft === null ? null : parseDollars(draft);
+  const { amount = null, value = '' } = form?.fields.limit ?? {};
   const valid = amount !== null && amount >= minimum && amount <= MAX_LIMIT;
-  const wrong = draft?.trim() !== '' && !valid;
+  const wrong = value.trim() !== '' && !valid;
   const saving = changing.includes('set_spend_limit');
   const save = async (monthlyLimitMicroUsd: number | null) => {
-    if (await change({ kind: 'set_spend_limit', monthlyLimitMicroUsd })) setDraft(null);
+    const taken = await form?.send({ limit: monthlyLimitMicroUsd }, () =>
+      change({ kind: 'set_spend_limit', monthlyLimitMicroUsd }),
+    );
+    if (taken) setOpen(false);
   };
   return (
     <section className="billing-control" aria-label="Monthly spend limit">
@@ -253,29 +336,28 @@ function SpendLimit({
               : `${formatMicroUsd(limit.monthSpentMicroUsd)} of credits bought this month · Resets ${utcDay(limit.resetsAtMs)}`}
           </span>
         </div>
-        {draft === null && (
-          <div className="billing-confirm-actions">
-            {set !== null && <span className="billing-amount">{dollars(set)}/month</span>}
+        <div className="billing-confirm-actions">
+          {set !== null && <span className="billing-amount">{dollars(set)}/month</span>}
+          {!open && (
             <button
               ref={opener}
               type="button"
               aria-label={set === null ? undefined : 'Edit monthly spend limit'}
               disabled={busy}
-              onClick={() => setDraft(set === null ? '' : typed(set))}
+              onClick={() => setOpen(true)}
             >
               {set === null ? 'Set limit…' : 'Edit…'}
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
-      {draft !== null && (
+      {form && (
         <fieldset className="billing-panel" aria-label="Change the limit" disabled={saving}>
           <div className="billing-fields">
             <Amount
               first
               label="Monthly limit"
-              value={draft}
-              change={setDraft}
+              field={form.fields.limit}
               suffix="/month"
               error={wrong && errorId}
             />
@@ -295,7 +377,7 @@ function SpendLimit({
             <button
               type="button"
               className="primary"
-              disabled={busy || !valid}
+              disabled={busy || !valid || !form.changed}
               onClick={() => void save(amount)}
             >
               {saving ? 'Saving…' : 'Save limit'}
@@ -305,14 +387,7 @@ function SpendLimit({
                 Remove limit
               </button>
             )}
-            <button
-              type="button"
-              className="subtle"
-              onClick={() => {
-                setDraft(null);
-                dismiss();
-              }}
-            >
+            <button type="button" className="subtle" onClick={close}>
               Cancel
             </button>
           </div>
@@ -500,10 +575,45 @@ function ReloadConsent({
   );
 }
 
+/**
+ * The amounts of automatic reload: as they run, or as suggestions that can be agreed to as they
+ * are, which the limit that is set and the service allow. Null while one cannot be read.
+ */
+function reloadAmounts(
+  { enabled, limits, thresholdMicroUsd, reloadAmountMicroUsd }: BillingAutoReload,
+  limit: BillingSpendLimit | null | undefined,
+): Record<'below' | 'add' | 'cap', Stored> | null {
+  if (!limits || !limit) return null;
+  const set = limit.monthlyLimitMicroUsd;
+  if (enabled)
+    return thresholdMicroUsd === null || reloadAmountMicroUsd === null
+      ? null
+      : {
+          below: { now: thresholdMicroUsd },
+          add: { now: reloadAmountMicroUsd },
+          cap: { now: set },
+        };
+  const { minThresholdMicroUsd, minReloadMicroUsd, maxReloadMicroUsd } = limits;
+  const fit = (amount: number, least: number, most: number) =>
+    Math.max(least, Math.min(amount, most));
+  const below = fit(thresholdMicroUsd ?? 10 * DOLLAR, minThresholdMicroUsd, maxReloadMicroUsd);
+  const add = fit(
+    reloadAmountMicroUsd ?? 25 * DOLLAR,
+    minReloadMicroUsd,
+    Math.min(maxReloadMicroUsd, set ?? Infinity),
+  );
+  return {
+    below: { now: null, suggested: typed(below) },
+    add: { now: null, suggested: typed(add) },
+    cap: { now: set, suggested: typed(set ?? Math.max(100 * DOLLAR, add)) },
+  };
+}
+
 function ReloadSetup({
   billing,
   reload,
   limits,
+  form,
   cardName,
   busy,
   changing,
@@ -513,13 +623,12 @@ function ReloadSetup({
 }: ControlProps & {
   reload: BillingAutoReload;
   limits: NonNullable<BillingAutoReload['limits']>;
+  form: NonNullable<ReturnType<typeof useAmounts<'below' | 'add' | 'cap'>>>;
   cardName: string;
   close(): void;
 }) {
   const { account, signIn, spendLimit } = billing;
-  const [threshold, setThreshold] = useState(typed(reload.thresholdMicroUsd ?? 10 * DOLLAR));
-  const [amount, setAmount] = useState(typed(reload.reloadAmountMicroUsd ?? 25 * DOLLAR));
-  const [limit, setLimit] = useState(typed(spendLimit?.monthlyLimitMicroUsd ?? 100 * DOLLAR));
+  const { minThresholdMicroUsd, minReloadMicroUsd, maxReloadMicroUsd } = limits;
   /** The terms “Add $25 now” was ticked for. */
   const [nowFor, setNowFor] = useState<string | null>(null);
   const id = useId();
@@ -532,26 +641,30 @@ function ReloadSetup({
       open = false;
     };
   }, [account, signIn]);
-  const { minThresholdMicroUsd, minReloadMicroUsd, maxReloadMicroUsd } = limits;
-  const below = parseDollars(threshold);
-  const add = parseDollars(amount);
-  const cap = parseDollars(limit);
-  const [wrong, error] =
+  const { fields, changed } = form;
+  const below = fields.below.amount;
+  const add = fields.add.amount;
+  const cap = fields.cap.amount;
+  const [wrong, error]: [('below' | 'add' | 'cap')[], string] =
     below === null || below < minThresholdMicroUsd || below > maxReloadMicroUsd
       ? [
-          'below',
+          ['below'],
           `Enter a balance from ${dollars(minThresholdMicroUsd)} to ${dollars(maxReloadMicroUsd)}.`,
         ]
       : add === null || add < minReloadMicroUsd || add > maxReloadMicroUsd
         ? [
-            'add',
+            ['add'],
             `Enter a reload from ${dollars(minReloadMicroUsd)} to ${dollars(maxReloadMicroUsd)}.`,
           ]
         : cap === null || cap < add
-          ? ['cap', `Enter a monthly limit of at least ${dollars(add)}, the amount of one reload.`]
+          ? [
+              // Either amount may be the one to change: both are marked, so the one just typed is.
+              cap === null ? ['cap'] : ['add', 'cap'],
+              `Enter a monthly limit of at least ${dollars(add)}, the amount of one reload.`,
+            ]
           : cap > MAX_LIMIT
-            ? ['cap', `Enter a monthly limit of at most ${dollars(MAX_LIMIT)}.`]
-            : [null, ''];
+            ? [['cap'], `Enter a monthly limit of at most ${dollars(MAX_LIMIT)}.`]
+            : [[], ''];
   const spent = spendLimit?.monthSpentMicroUsd ?? 0;
   const full = add !== null && cap !== null && cap - spent < add;
   // Once it is on, a low balance is reloaded by the next use without asking here.
@@ -589,25 +702,18 @@ function ReloadSetup({
         <Amount
           first
           label="When balance is below"
-          value={threshold}
-          change={setThreshold}
-          error={wrong === 'below' && `${id}-error`}
+          field={fields.below}
+          error={wrong.includes('below') && `${id}-error`}
         />
-        <Amount
-          label="Add"
-          value={amount}
-          change={setAmount}
-          error={wrong === 'add' && `${id}-error`}
-        />
+        <Amount label="Add" field={fields.add} error={wrong.includes('add') && `${id}-error`} />
         <Amount
           label="Monthly spend limit"
-          value={limit}
-          change={setLimit}
+          field={fields.cap}
           suffix="/month"
-          error={wrong === 'cap' && `${id}-error`}
+          error={wrong.includes('cap') && `${id}-error`}
         />
       </div>
-      {wrong || below === null || add === null || cap === null ? (
+      {error || below === null || add === null || cap === null ? (
         <p id={`${id}-error`} role="alert">
           {error}
         </p>
@@ -660,24 +766,31 @@ function ReloadSetup({
           type="button"
           className="primary"
           aria-describedby={
-            wrong ? `${id}-error` : `${id}-consent${full || low ? ` ${id}-now` : ''}`
+            error ? `${id}-error` : `${id}-consent${full || low ? ` ${id}-now` : ''}`
           }
           disabled={
-            busy || checking || billing.cardUnchecked || readingReload(billing) || wrong !== null
+            busy ||
+            checking ||
+            billing.cardUnchecked ||
+            readingReload(billing) ||
+            error !== '' ||
+            !changed
           }
           onClick={async () => {
             const { revision } = reload;
             if (below === null || add === null || cap === null || revision == null) return;
-            const taken = await change({
-              kind: 'set_auto_reload',
-              enabled: true,
-              thresholdMicroUsd: below,
-              reloadAmountMicroUsd: add,
-              monthlyLimitMicroUsd: cap,
-              consentAccepted: true,
-              chargeImmediately: now,
-              revision,
-            });
+            const taken = await form.send({ below, add, cap }, () =>
+              change({
+                kind: 'set_auto_reload',
+                enabled: true,
+                thresholdMicroUsd: below,
+                reloadAmountMicroUsd: add,
+                monthlyLimitMicroUsd: cap,
+                consentAccepted: true,
+                chargeImmediately: now,
+                revision,
+              }),
+            );
             if (taken) close();
           }}
         >
@@ -688,7 +801,7 @@ function ReloadSetup({
           className="subtle"
           onClick={() => {
             close();
-            dismiss();
+            dismiss('set_auto_reload');
           }}
         >
           Cancel
@@ -721,7 +834,12 @@ function AutomaticReload(props: ReloadProps) {
   const reload = shownAutoReload(billing);
   const blocked = buyingBlocked(billing);
   const held = !reload?.enabled && HELD.includes(reload?.pausedReason ?? '');
-  const usable = Boolean(reload?.eligible && reload.card && reload.limits && !held && !blocked);
+  const amounts = reload && reloadAmounts(reload, billing.spendLimit);
+  const usable = Boolean(reload?.eligible && reload.card && amounts && !held && !blocked);
+  const form = useAmounts(setup && usable ? amounts : null, () => {
+    setSetup(null);
+    props.dismiss('set_auto_reload');
+  });
   // What allowed the form can go while it is open, and what it was opened to do be done.
   if (setup && (!usable || (setup === 'edit') !== reload?.enabled)) setSetup(null);
   if (!reload) return null;
@@ -755,6 +873,14 @@ function AutomaticReload(props: ReloadProps) {
           }}
         />
       </label>
+      {billing.stillOn && !turning && (
+        <p className="wallet-inline-error" role="alert">
+          {billing.stillOn.certain
+            ? 'Couldn’t turn off automatic reload, so it’s still on.'
+            : 'Automatic reload may still be on.'}{' '}
+          {billing.stillOn.reason}
+        </p>
+      )}
       {refused?.was !== !enabled && <Refusal kind="set_auto_reload" refused={refused} />}
       {billing.reloadUnsure && !enabled && (
         <Attention
@@ -784,11 +910,12 @@ function AutomaticReload(props: ReloadProps) {
             : 'Automatic reload is off. A reload had already started and may still go through.'}
         </p>
       )}
-      {setup && usable && limits ? (
+      {form && limits ? (
         <ReloadSetup
           {...props}
           reload={reload}
           limits={limits}
+          form={form}
           cardName={cardName}
           close={() => setSetup(null)}
         />
@@ -835,15 +962,21 @@ const day = (ms: number) =>
 /** Under the balance: a request being reviewed, how the last one ended, and the link to ask. */
 function Refund({ billing, busy, changing, refused, dismiss, change }: ControlProps) {
   const refund = shownRefund(billing);
-  const [draft, setDraft] = useState<{ amount: string; note: string } | null>(null);
+  /** Null while the form is closed. */
+  const [note, setNote] = useState<string | null>(null);
+  const form = useAmounts(
+    note !== null && refund?.eligible
+      ? { amount: { now: null, suggested: cents(refund.refundableMicroUsd) } }
+      : null,
+  );
   const id = useId();
-  const opener = useReturnFocus<HTMLButtonElement & HTMLDivElement>(draft !== null, busy);
+  const opener = useReturnFocus<HTMLButtonElement & HTMLDivElement>(note !== null, busy);
   // One may be asked for, or decided, elsewhere while the form is open.
-  if (draft && !refund?.eligible) setDraft(null);
+  if (note !== null && !refund?.eligible) setNote(null);
   const told = refused?.kind === 'request_refund';
   useEffect(() => {
     // Whatever a try ran into, there is a request now.
-    if (told && refund?.openRequest) dismiss();
+    if (told && refund?.openRequest) dismiss('request_refund');
   });
   // It outlives the form, which closes when there is nothing left to ask for.
   const refusal = billing.billingControlsEnabled && (
@@ -862,7 +995,7 @@ function Refund({ billing, busy, changing, refused, dismiss, change }: ControlPr
         </p>
       </div>
     );
-  const amount = draft ? parseDollars(draft.amount) : null;
+  const amount = form?.fields.amount.amount ?? null;
   const valid = amount !== null && amount >= refund.minRefundMicroUsd && amount <= most;
   const sending = changing.includes('request_refund');
   const message = result?.customerMessage;
@@ -884,7 +1017,7 @@ function Refund({ billing, busy, changing, refused, dismiss, change }: ControlPr
         </p>
       )}
       {refund.eligible &&
-        (draft ? (
+        (form && note !== null ? (
           <fieldset className="billing-panel" aria-label="Request a refund" disabled={sending}>
             <p>
               You can ask for a refund of up to {formatMicroUsd(most)} in credits you bought and
@@ -894,8 +1027,7 @@ function Refund({ billing, busy, changing, refused, dismiss, change }: ControlPr
               <Amount
                 first
                 label="Amount"
-                value={draft.amount}
-                change={(value) => setDraft({ ...draft, amount: value })}
+                field={form.fields.amount}
                 error={!valid && `${id}-error`}
               />
             </div>
@@ -906,8 +1038,8 @@ function Refund({ billing, busy, changing, refused, dismiss, change }: ControlPr
                 rows={2}
                 maxLength={MAX_NOTE}
                 placeholder="Anything that helps us review your request"
-                value={draft.note}
-                onChange={(event) => setDraft({ ...draft, note: event.target.value })}
+                value={note}
+                onChange={(event) => setNote(event.target.value)}
               />
             </div>
             {!valid && (
@@ -936,9 +1068,9 @@ function Refund({ billing, busy, changing, refused, dismiss, change }: ControlPr
                   const taken = await change({
                     kind: 'request_refund',
                     requestedMicroUsd: amount,
-                    note: draft.note.trim(),
+                    note: note.trim(),
                   });
-                  if (taken) setDraft(null);
+                  if (taken) setNote(null);
                 }}
               >
                 {sending ? 'Sending…' : 'Send request'}
@@ -947,8 +1079,8 @@ function Refund({ billing, busy, changing, refused, dismiss, change }: ControlPr
                 type="button"
                 className="subtle"
                 onClick={() => {
-                  setDraft(null);
-                  dismiss();
+                  setNote(null);
+                  dismiss('request_refund');
                 }}
               >
                 Cancel
@@ -961,9 +1093,7 @@ function Refund({ billing, busy, changing, refused, dismiss, change }: ControlPr
             type="button"
             className="link"
             disabled={busy}
-            onClick={() =>
-              setDraft({ amount: formatMicroUsd(most).replace(/[$,]/g, ''), note: '' })
-            }
+            onClick={() => setNote('')}
           >
             Request a refund
           </button>
@@ -982,15 +1112,11 @@ export const showsPrepaid = (billing: ProviderBillingSnapshot) =>
 
 /** The limit and automatic reload, each only where the account can use it. */
 export function BillingControls(props: ControlProps) {
-  const [limitDraft, setLimitDraft] = useState<string | null>(null);
-  const limit = props.billing.spendLimit?.monthlyLimitMicroUsd ?? null;
+  const [limitOpen, setLimitOpen] = useState(false);
   return (
     <>
-      <SpendLimit {...props} draft={limitDraft} setDraft={setLimitDraft} />
-      <AutomaticReload
-        {...props}
-        raiseLimit={() => setLimitDraft((draft) => draft ?? (limit === null ? '' : typed(limit)))}
-      />
+      <SpendLimit {...props} open={limitOpen} setOpen={setLimitOpen} />
+      <AutomaticReload {...props} raiseLimit={() => setLimitOpen(true)} />
     </>
   );
 }

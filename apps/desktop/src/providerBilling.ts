@@ -253,6 +253,39 @@ function mayStillTurnOn(account: string, signIn: number, reload: BillingAutoRelo
   return false;
 }
 
+/** A try to turn automatic reload off, by its number, and what came of it once that is known. */
+interface TurnOff {
+  order: number;
+  wasOn: boolean;
+  failed?: { reason: string; refused: boolean };
+}
+/**
+ * Each account's tries to turn automatic reload off, from the last one that worked, or from when
+ * the account was last read as off. They are compared only with each other: what else is changed
+ * in between does not make one that failed any less so. The last to fail is what is said.
+ */
+const turnOffs = new Map<string, { signIn: number; tries: TurnOff[] }>();
+
+/** The account, with what is said of those. After another sign-in it may be someone else. */
+function withStillOn(billing: ProviderBillingSnapshot): ProviderBillingSnapshot {
+  const { account, signIn, autoReload, reloadUnsure } = billing;
+  const kept = turnOffs.get(account);
+  const tries = kept?.signIn === signIn ? kept.tries : [];
+  const last = tries.findLast(({ failed }) => failed);
+  const off = autoReload?.enabled === false && !reloadUnsure;
+  return {
+    ...billing,
+    stillOn:
+      last?.failed && !off
+        ? {
+            reason: last.failed.reason,
+            // One without an answer, or still waiting for it, may have turned it off.
+            certain: last.wasOn && tries.every(({ failed }) => failed?.refused),
+          }
+        : undefined,
+  };
+}
+
 /** Automatic reload where it is not offered: all that can be done is to turn it off. */
 const NOT_OFFERED: BillingAutoReload = {
   eligible: false,
@@ -315,6 +348,7 @@ function sanitizeSnapshot(raw: unknown): ProviderBillingSnapshot | null {
   const reload = part(c.autoReload);
   const signIn = int(c.signIn) ?? 0;
   const unsure = mayStillTurnOn(c.account, signIn, reload);
+  if (reload?.enabled === false && !unsure) turnOffs.delete(c.account);
   const billingCountryGate = part(c.billingCountryGate);
   const plan = sanitizePlan(c.plan);
   const traceNotice = str(c.traceNotice) ?? plan?.traceNotice;
@@ -411,7 +445,10 @@ const store = createProviderStore<ProviderBillingSnapshot>({
     return {
       accounts: parseAccountsList(read?.accounts),
       entries: Array.isArray(read?.billing)
-        ? read.billing.map(sanitizeSnapshot).filter((s): s is ProviderBillingSnapshot => !!s)
+        ? read.billing
+            .map(sanitizeSnapshot)
+            .filter((s): s is ProviderBillingSnapshot => !!s)
+            .map(withStillOn)
         : [],
       transient: parseTransientMap(read?.transient),
     };
@@ -467,6 +504,7 @@ export function useAccountBilling(
 
 export function resetProviderBillingForTests() {
   unanswered.clear();
+  turnOffs.clear();
   plansRead.clear();
   store.resetForTest();
 }
@@ -582,9 +620,21 @@ export async function changeProviderBilling(
   const { kind, ...values } = change;
   const turns = change.kind === 'set_auto_reload';
   const turnsOn = change.kind === 'set_auto_reload' && change.enabled;
+  const stops = turns && !turnsOn;
   const before = store.snapshot()?.find((held) => held.account === account);
   let answered: number | null = null;
   const order = ++made;
+  const attempt: TurnOff | null = stops
+    ? { order, wasOn: Boolean(before?.autoReload?.enabled) }
+    : null;
+  if (attempt) {
+    const kept = turnOffs.get(account);
+    const tries = kept?.signIn === signIn ? kept.tries : [];
+    turnOffs.set(account, { signIn, tries: [...tries, attempt] });
+    // Only what is read from now on can say that it is off after all.
+    store.overtake();
+    store.patch(account, signIn, withStillOn);
+  }
   // Whether one made after it was taken, or may be: its answer then says nothing of now.
   const outdone = () =>
     turns && Math.max(unanswered.get(account)?.order ?? 0, taken.get(account) ?? 0) > order;
@@ -596,8 +646,17 @@ export async function changeProviderBilling(
   } catch (error) {
     if (turnsOn && !(error instanceof ReloadRefused) && !outdone())
       unanswered.set(account, { signIn, revision: change.revision, order });
+    if (attempt) {
+      const reason = error instanceof Error ? error.message : String(error);
+      attempt.failed = { reason, refused: error instanceof ReloadRefused };
+      store.patch(account, signIn, withStillOn);
+    }
     throw error;
   }
+  const kept = turnOffs.get(account);
+  // Asking for a refund turns it off as well. Neither says anything of a try made since.
+  if (kept && (attempt || change.kind === 'request_refund'))
+    kept.tries = kept.tries.filter((later) => later.order > order);
   const late = outdone();
   if (turns && !late) {
     unanswered.delete(account);
@@ -613,17 +672,19 @@ export async function changeProviderBilling(
     if (change.kind === 'request_refund') {
       // Without a revision, it may have been turned on again since.
       const newest = unread && read !== null;
-      return afterRefundRequest(held, change.requestedMicroUsd, newest, before);
+      return withStillOn(afterRefundRequest(held, change.requestedMicroUsd, newest, before));
     }
     const newerThan = (shown = read, orElse = false) =>
       answered !== null && shown !== null ? answered > shown : !late && (unread || orElse);
-    return afterChange(held, change, answered, {
-      limit: newerThan(held.limitRevision),
-      // The service refuses to turn it on from a revision before a refund request.
-      reload:
-        newerThan(held.answeredRevision, turnsOn && read === null) &&
-        !(turnsOn && held.offForRefund),
-    });
+    return withStillOn(
+      afterChange(held, change, answered, {
+        limit: newerThan(held.limitRevision),
+        // The service refuses to turn it on from a revision before a refund request.
+        reload:
+          newerThan(held.answeredRevision, turnsOn && read === null) &&
+          !(turnsOn && held.offForRefund),
+      }),
+    );
   });
 }
 

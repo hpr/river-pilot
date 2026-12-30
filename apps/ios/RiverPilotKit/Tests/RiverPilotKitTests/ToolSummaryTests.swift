@@ -17,6 +17,8 @@ struct ToolSummaryTests {
         #expect(summary("read_file", ["path": "/repo/src/main.rs"], state: .running).title == "Reading main.rs")
         #expect(summary("edit_file", ["path": "/a/x.swift", "edits": [["path": "/a/y.swift"], ["path": "/a/x.swift"]]]).title == "Edited 2 files")
         #expect(summary("watch_pr", ["url": "https://github.com/o/r/pull/42"]).title == "Watched PR #42")
+        #expect(summary("exec", ["code": "text(1)", "description": "Find the callers"]).title == "Ran JavaScript Find the callers")
+        #expect(summary("exec", ["code": "text(1)"], state: .running).title == "Running JavaScript")
         #expect(summary("some_mcp_tool", ["anything": true]).title == "some_mcp_tool")
         #expect(summary("read_file", .string(#"{"path":"/repo/a.md"}"#)).title == "Read a.md")
         #expect(summary("read_file", ["path": "/a.md", "offset": 9_223_372_036_854_775_807.0, "limit": 1e300]).title.hasPrefix("Read a.md L"))

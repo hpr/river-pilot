@@ -53,7 +53,7 @@
 :root[data-palette='sortie']
   .model-palette[aria-label='Choose model']
   input[role='combobox']:focus-visible {
-  border-color: var(--unread);
+  border-color: var(--text);
   outline: 0;
   box-shadow: none;
 }

@@ -162,7 +162,8 @@ export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnaps
       // what it says is shown instead.
       const unsure = reload && !stops && !wasOn && !(err instanceof ReloadRefused);
       const message = err instanceof Error ? err.message : String(err);
-      if (sameId(account, signIn) && !unsure)
+      // A turning off that failed is said by the account, for as long as it is on.
+      if (sameId(account, signIn) && !stops && !unsure)
         setRefused({ kind, message, ...(reload && { was: wasOn }) });
       void (unsure ? checkReload(account, signIn) : refreshProviderBilling());
       lookAgainSoon();
@@ -176,7 +177,8 @@ export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnaps
     busy: pending,
     changing,
     refused,
-    dismiss: () => setRefused(null),
+    dismiss: (kind: BillingChange['kind']) =>
+      setRefused((now) => (now?.kind === kind ? null : now)),
     change,
     setUpCard: () =>
       void runRedirect(

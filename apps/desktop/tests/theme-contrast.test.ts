@@ -77,13 +77,14 @@ describe.each(palettes)('$name controls', ({ id, forcedMode }) => {
     },
   );
 
-  // The box of an amount shows the focus by its edge alone (`.wallet-custom-amount`).
+  // A field shows the focus with its edge alone, in the text's color.
   test.each(cases)(
-    'the edge of a focused amount stands out from its resting one in %s',
+    'the edge of a field with the focus is told from one at rest in %s',
     (_mode, values) => {
-      expect(contrast(rgb(values.text), rgb(values.control))).toBeGreaterThanOrEqual(
-        CONTROL_CONTRAST,
+      const faint = ['control', 'border'].filter(
+        (rest) => contrast(rgb(values.text), rgb(values[rest])) < CONTROL_CONTRAST,
       );
+      expect(faint).toEqual([]);
     },
   );
 

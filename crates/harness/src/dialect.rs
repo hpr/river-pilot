@@ -131,6 +131,17 @@ pub struct Dialect {
     /// (`Catalog::route`).
     #[serde(skip)]
     pub prefers_search_tool: bool,
+    /// Send each attached PDF's bytes as a document the model reads
+    /// (`pdf::expand`) beside the line naming its file, on a server whose
+    /// wire API and models take PDFs. Unset, a PDF goes as that line alone.
+    ///
+    /// Never read from or written to a provider's configuration: the preset
+    /// that made the provider sets it (`Provider::dialect_for` in
+    /// river-pilot-core), so a custom server never gets a block it may
+    /// refuse, and saved configs stay compatible with older builds whose
+    /// dialect rejects unknown keys.
+    #[serde(skip)]
+    pub native_pdf: bool,
     /// The most bytes a request's body may have, where the service says so.
     /// A larger one is not sent: it ends as `RequestError::OverSizeLimit`,
     /// and the coordinator shortens the thread as it does after a 413.

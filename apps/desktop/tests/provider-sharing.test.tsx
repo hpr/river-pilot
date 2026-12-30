@@ -288,6 +288,7 @@ it('lets sharing that is on be turned off once the provider no longer offers it'
 /** Where sharing stands on a plan that records nothing, and after an upgrade, as the service says. */
 const NOTHING_RECORDED = 'Example doesn’t record your conversations on this plan.';
 const TURNED_OFF = 'Turned off when you upgraded. You can turn it back on at any time.';
+const STILL_ON = 'Example records your conversations while this is on.';
 /** As the service answers it for a plan that offers no sharing: no words to answer, only its own. */
 const noneOffered = (account: string, overrides: Partial<SharingOffer> = {}) =>
   offer(account, {
@@ -314,6 +315,69 @@ it('says where sharing stands, with nothing to turn on, on a plan that offers no
   host([noneOffered('plan-disabled', { notice: undefined })]);
   await act(async () => refreshSharing());
   expect(group()).toBeNull();
+});
+
+it.each([
+  { state: 'on', enabled: true, notice: STILL_ON },
+  { state: 'off', enabled: false, notice: TURNED_OFF },
+])(
+  'says where sharing stands under the switch while it is $state, only as the service says it',
+  async ({ state, enabled, notice }) => {
+    const account = `notice-${state}`;
+    host([offer(account, { enabled, asked: true, revision: 4, notice })]);
+    await showPrivacy();
+    const box = () => group()!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const said = () => group()!.querySelector('.sharing-notice');
+    expect(box().checked).toBe(enabled);
+    expect(said()?.textContent).toBe(notice);
+    expect(said()?.className).toBe('muted sharing-notice');
+    // Right under the switch, above what is shared.
+    expect(box().closest('label')?.nextElementSibling).toBe(said());
+    expect(said()?.nextElementSibling?.className).toContain('sharing-disclosure');
+
+    // The service says nothing: neither does the window.
+    host([offer(account, { enabled, asked: true, revision: 5 })]);
+    await act(async () => refreshSharing());
+    expect(box().checked).toBe(enabled);
+    expect(said()).toBeNull();
+    expect(box().closest('label')?.nextElementSibling?.className).toContain('sharing-disclosure');
+  },
+);
+
+it('says nothing of the state before while a choice is saved, then what the service answers', async () => {
+  host([offer('notice-saved', { asked: true, revision: 4, notice: TURNED_OFF })]);
+  await showPrivacy();
+  const box = () => group()!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  const said = () => group()!.querySelector('.sharing-notice');
+  expect(said()?.textContent).toBe(TURNED_OFF);
+  for (const [enabled, revision, notice] of [
+    [true, 5, STILL_ON],
+    [false, 6, TURNED_OFF],
+  ] as const) {
+    const change = deferred<unknown>();
+    host([], { provider_sharing_set: change.promise });
+    await act(async () => box().click());
+    expect(box().checked).toBe(enabled);
+    expect(box().disabled).toBe(true);
+    expect(said()).toBeNull();
+    await act(async () => {
+      change.resolve({
+        offer: offer('notice-saved', { enabled, asked: true, revision, notice }),
+        changed: false,
+      });
+      await change.promise;
+    });
+    expect(box().checked).toBe(enabled);
+    expect(box().disabled).toBe(false);
+    expect(said()?.textContent).toBe(notice);
+  }
+
+  // Not saved: sharing stands as it did, and so does what is said of it.
+  host([], { provider_sharing_set: new Error('the host could not reach the provider') });
+  await act(async () => box().click());
+  await settle();
+  expect(box().checked).toBe(false);
+  expect(said()?.textContent).toBe(TURNED_OFF);
 });
 
 it('says an upgrade turned sharing off under the switch, until it is turned on again', async () => {

@@ -160,7 +160,7 @@ export function ExecBlock({
   const title =
     description ||
     firstMeaningfulLine(code) ||
-    (running ? 'Generating script…' : 'Code Mode script');
+    (running ? 'Writing a program…' : 'Code Mode program');
   const rawLines = useMemo(() => (code ? code.split('\n') : []), [code]);
   const highlightedLines = highlighted?.code === code ? highlighted.lines : undefined;
 
@@ -188,7 +188,7 @@ export function ExecBlock({
           JS
         </span>
         <span className={`run-title${running ? ' shimmer' : ''}`}>{title}</span>
-        {hasHalted && <span className="exec-badge halted">halted</span>}
+        {hasHalted && <span className="exec-badge halted">stopped</span>}
         {!hasHalted && hasError && <span className="exec-badge error">error</span>}
         {callPills && <span className="run-programs">{callPills}</span>}
         {elapsed}
@@ -199,7 +199,7 @@ export function ExecBlock({
           ref={codeBlockRef}
           className="exec-code markdown-code-block"
           role="region"
-          aria-label="JavaScript execution"
+          aria-label="JavaScript program"
         >
           {rawLines.map((plain, idx) => {
             const lineNo = idx + 1;
@@ -248,7 +248,7 @@ export function ExecBlock({
                         ? status.activeTools
                             .map((t) =>
                               t.state === 'waiting_approval'
-                                ? `${t.tool} · approval…`
+                                ? `${t.tool} · waiting for approval`
                                 : t.summary
                                   ? `${t.tool} "${t.summary}"`
                                   : t.tool,
@@ -256,7 +256,9 @@ export function ExecBlock({
                             .join(', ')
                         : status.state === 'done'
                           ? `${status.count > 1 ? `×${status.count} · ` : ''}${formatMs(status.totalMs)}`
-                          : status.state}
+                          : status.state === 'halted'
+                            ? 'stopped'
+                            : status.state}
                     </span>
                   )}
                 </div>

@@ -171,7 +171,7 @@ impl BytesGuard {
         if prev.saturating_add(bytes) > limit {
             counter.fetch_sub(bytes, Ordering::AcqRel);
             return Err(format!(
-                "code-mode IPC write buffer exceeded {limit} bytes {context}"
+                "River Pilot stopped the program: the write buffer exceeded {limit} bytes {context}"
             ));
         }
         Ok(Self { counter, bytes })
@@ -329,14 +329,14 @@ pub async fn run_cell(request: CellRequest, host: Arc<dyn CellHost>) -> Result<C
 
     let mut child: GroupChild = cmd
         .spawn(Leftovers::Kill)
-        .with_context(|| format!("spawning code-mode worker {}", exe.display()))?;
+        .with_context(|| format!("Couldn't start the program: {}", exe.display()))?;
 
     let mut stdin = child
         .take_stdin()
-        .context("code-mode worker stdin was not piped")?;
+        .context("Couldn't start the program: its input was not piped")?;
     let mut stdout = child
         .take_stdout()
-        .context("code-mode worker stdout was not piped")?;
+        .context("Couldn't start the program: its output was not piped")?;
     let stderr = child.take_stderr();
     let stderr_task = tokio::spawn(async move {
         let mut buf = Vec::new();
@@ -388,14 +388,13 @@ pub async fn run_cell(request: CellRequest, host: Arc<dyn CellHost>) -> Result<C
         skills: request.skills,
         limits: request.limits,
     };
-    let start_encoded =
-        encode_frame(&start_frame).context("encoding Start frame for code-mode worker")?;
+    let start_encoded = encode_frame(&start_frame).context("Couldn't start the program")?;
     let start_len = start_encoded.len();
     retained_bytes.fetch_add(start_len, Ordering::AcqRel);
     if write_tx.send(start_encoded).is_err() {
         retained_bytes.fetch_sub(start_len, Ordering::AcqRel);
         let _ = child.end().await;
-        anyhow::bail!("sending Start frame to code-mode worker failed");
+        anyhow::bail!("Couldn't start the program: it closed its input");
     }
 
     let (done_tx, mut done_rx) = mpsc::channel::<NestedDone>(64);
@@ -453,20 +452,20 @@ pub async fn run_cell(request: CellRequest, host: Arc<dyn CellHost>) -> Result<C
                          bytes: Vec<u8>|
      -> std::result::Result<(), String> {
         let Some(tx) = tx_opt else {
-            return Err("code-mode worker stdin is closed".to_owned());
+            return Err("The program stopped unexpectedly: its input is closed".to_owned());
         };
         let len = bytes.len();
         let prev = retained_bytes.fetch_add(len, Ordering::AcqRel);
         if prev.saturating_add(len) > max_retained_bytes {
             retained_bytes.fetch_sub(len, Ordering::AcqRel);
             return Err(format!(
-                "code-mode IPC write buffer exceeded {} bytes while the worker was not reading tool results",
+                "River Pilot stopped the program: the write buffer exceeded {} bytes while the program was not reading tool results",
                 max_retained_bytes
             ));
         }
         if tx.send(bytes).is_err() {
             retained_bytes.fetch_sub(len, Ordering::AcqRel);
-            return Err("writing to code-mode worker failed: worker closed stdin".to_owned());
+            return Err("The program stopped unexpectedly: it closed its input".to_owned());
         }
         Ok(())
     };
@@ -483,7 +482,7 @@ pub async fn run_cell(request: CellRequest, host: Arc<dyn CellHost>) -> Result<C
                 break;
             }
             Ok(err) = &mut write_err_rx => {
-                final_error = Some(format!("writing to code-mode worker failed: {err}"));
+                final_error = Some(format!("The program stopped unexpectedly: writing to it failed: {err}"));
                 break;
             }
             Some(entry_seq) = approval_rx.recv() => {
@@ -623,7 +622,8 @@ pub async fn run_cell(request: CellRequest, host: Arc<dyn CellHost>) -> Result<C
             }
             maybe_frame = frame_rx.recv() => {
                 let Some(frame) = maybe_frame else {
-                    final_error = Some("code-mode worker reader terminated unexpectedly".to_owned());
+                    final_error =
+                        Some("The program stopped unexpectedly: its output ended".to_owned());
                     break;
                 };
                 match frame {
@@ -812,9 +812,9 @@ pub async fn run_cell(request: CellRequest, host: Arc<dyn CellHost>) -> Result<C
                     Ok(None) => {
                         let err_text = stderr_task.await.unwrap_or_default();
                         final_error = Some(if err_text.is_empty() {
-                            "code-mode worker exited unexpectedly".to_owned()
+                            "The program stopped unexpectedly".to_owned()
                         } else {
-                            format!("code-mode worker exited unexpectedly: {err_text}")
+                            format!("The program stopped unexpectedly: {err_text}")
                         });
                         write_tx.take();
                         let _ = child.end().await;
@@ -831,7 +831,7 @@ pub async fn run_cell(request: CellRequest, host: Arc<dyn CellHost>) -> Result<C
                         });
                     }
                     Err(err) => {
-                        final_error = Some(format!("malformed frame from code-mode worker: {err:#}"));
+                        final_error = Some(format!("Couldn't read the program's output: {err:#}"));
                         break;
                     }
                 }

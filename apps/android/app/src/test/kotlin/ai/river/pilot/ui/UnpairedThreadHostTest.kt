@@ -172,7 +172,7 @@ class UnpairedThreadHostTest {
         RelayClient(
             url = "wss://fixture.invalid/client",
             opener = { socketServing(hostId, hostName, snapshot) },
-            dispatcher = Dispatchers.Default,
+            dispatcher = Dispatchers.Default.limitedParallelism(1),
         )
 
     private fun macSnapshotWithReplicatedVmThread(vmHostName: String? = null): Snapshot =

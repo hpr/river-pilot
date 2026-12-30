@@ -109,6 +109,12 @@ fn content_block(part: &Content) -> Option<Value> {
             let (mime, data) = data_url_parts(image_url)?;
             Some(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}))
         }
+        Content::InputFile { file_data, .. } => {
+            let (mime, data) = data_url_parts(file_data)?;
+            Some(
+                json!({"type":"document","source":{"type":"base64","media_type":mime,"data":data}}),
+            )
+        }
         Content::Other => None,
     }
 }
@@ -761,6 +767,7 @@ pub(crate) fn fingerprint(items: &[Item]) -> u64 {
                         Content::InputImage { image_url } => (1_u8, image_url.as_str()),
                         Content::OutputText { text, .. } => (2_u8, text.as_str()),
                         Content::Other => (3_u8, ""),
+                        Content::InputFile { filename, .. } => (4_u8, filename.as_str()),
                     }
                     .hash(&mut hasher);
                 }
@@ -775,7 +782,8 @@ pub(crate) fn fingerprint(items: &[Item]) -> u64 {
 }
 
 /// `request` with each image in its first `through` input items replaced by
-/// `IMAGE_LEFT_OUT`. Later items keep their images.
+/// `IMAGE_LEFT_OUT`, and each PDF there left as the line naming its file.
+/// Later items keep theirs.
 fn without_images(request: &Request, through: usize) -> Request {
     let input = request
         .input
@@ -784,10 +792,9 @@ fn without_images(request: &Request, through: usize) -> Request {
         .map(|(index, item)| match item {
             Item::Message(message)
                 if index < through
-                    && message
-                        .content
-                        .iter()
-                        .any(|part| matches!(part, Content::InputImage { .. })) =>
+                    && message.content.iter().any(|part| {
+                        matches!(part, Content::InputImage { .. }) || part.has_attached_pdf()
+                    }) =>
             {
                 Item::Message(Message {
                     kind: message.kind,
@@ -797,7 +804,7 @@ fn without_images(request: &Request, through: usize) -> Request {
                         .iter()
                         .map(|part| match part {
                             Content::InputImage { .. } => Content::input_text(IMAGE_LEFT_OUT),
-                            other => other.clone(),
+                            other => other.without_attached_pdf(),
                         })
                         .collect(),
                     phase: message.phase.clone(),
@@ -828,7 +835,7 @@ fn image_blocks(body: &Value) -> usize {
         .flatten()
         .filter_map(|message| message["content"].as_array())
         .flatten()
-        .filter(|block| block["type"] == "image")
+        .filter(|block| matches!(block["type"].as_str(), Some("image" | "document")))
         .count()
 }
 
@@ -1833,18 +1840,19 @@ impl ResponsesClient for MessagesClient {
             let base_url = &self.endpoint().base_url;
             let (body, left_out, confirmed) = {
                 let (request, base_url) = (request.clone(), base_url.clone());
+                let pdf_budget = crate::pdf::budget(&self.dialect);
                 tokio::task::spawn_blocking(move || {
                     let confirmed = known.filter(|known| {
                         known.through <= request.input.len()
                             && known.fingerprint == fingerprint(&request.input[..known.through])
                     });
-                    let body = match confirmed {
-                        Some(known) => {
-                            body_and_left_out(&without_images(&request, known.through), &base_url)
-                        }
-                        None => body_and_left_out(&request, &base_url),
+                    let mut request = match confirmed {
+                        Some(known) => without_images(&request, known.through),
+                        None => request,
                     };
-                    body.map(|(body, left_out)| (body, left_out, confirmed))
+                    crate::pdf::expand(&mut request, pdf_budget);
+                    body_and_left_out(&request, &base_url)
+                        .map(|(body, left_out)| (body, left_out, confirmed))
                 })
                 .await
                 .context("preparing Messages API request")??

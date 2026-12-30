@@ -272,11 +272,13 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
     if (from === byAccount) publish();
   };
 
+  /** Has a read under way made again: it may have left before what is being asked for now. */
+  const overtake = () => void generation++;
+
   /** Patches an account, and reads it again. */
   const reread = async (account: string, signIn: number, apply: (held: T) => T): Promise<void> => {
-    // A read under way may have left before the change did: it is made again, also for an
-    // account that is only now being read, as one is when Settings opens again.
-    generation++;
+    // Also for an account that is only now being read, as one is when Settings opens again.
+    overtake();
     patch(account, signIn, apply);
     await refresh(true);
   };
@@ -433,6 +435,7 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
     watch,
     refresh,
     patch,
+    overtake,
     reread,
     getAccount: (account: string) => byAccount.get(account),
     isWatching: () => watching !== undefined,

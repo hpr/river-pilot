@@ -6889,6 +6889,66 @@ async fn svg_attachments_stage_as_files_without_claude_image_error_notes() {
 }
 
 #[tokio::test]
+async fn pdf_attachment_names_its_staged_path_and_other_files_stay_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("report.pdf");
+    fs_err::write(&pdf, b"%PDF-1.7\nbody").unwrap();
+    let fake = dir.path().join("fake.pdf");
+    fs_err::write(&fake, b"not a pdf").unwrap();
+    let notes = dir.path().join("notes.txt");
+    fs_err::write(&notes, b"plain text").unwrap();
+
+    let client = Scripted::new(vec![vec![assistant("read it")]]);
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        settings(dir.path()),
+        History::default(),
+        client.clone(),
+        host(),
+        tx,
+    );
+    let attachment = |path: &std::path::Path, media_type: &str| river_pilot_harness::Attachment {
+        path: path.to_owned(),
+        name: path.file_name().unwrap().to_string_lossy().into_owned(),
+        media_type: media_type.into(),
+    };
+    handle
+        .send(Input::User {
+            id: None,
+            text: "Read these.".into(),
+            attachments: vec![
+                attachment(&pdf, "application/pdf"),
+                attachment(&fake, "application/pdf"),
+                attachment(&notes, "text/plain"),
+            ],
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+    drain_until(&mut events, idle).await;
+
+    let requests = client.requests.lock();
+    let message = requests[0]
+        .input
+        .iter()
+        .find_map(|item| match item {
+            Item::Message(message) if message.role == Role::User => Some(message),
+            _ => None,
+        })
+        .unwrap();
+    let line = |path: &std::path::Path| format!("Attached file: {}", path.display());
+    assert_eq!(
+        message.content[1..],
+        [
+            Content::attached_pdf_text(line(&pdf), pdf.clone()),
+            Content::input_text(line(&fake)),
+            Content::input_text(line(&notes)),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn video_attachment_passes_staged_path_to_claude_and_native_video_to_gemini() {
     let dir = tempfile::tempdir().unwrap();
     let clip = dir.path().join("demo.mp4");
@@ -9491,14 +9551,15 @@ async fn image_less_fallback_runs_only_after_compaction_fails_and_never_pollutes
         .collect();
     assert_eq!(
         notices,
-        vec!["This request was too large, so images were left out."],
+        vec![river_pilot_harness::coordinator::IMAGES_OMITTED_NOTICE],
         "fallback must be visibly reported in plain words"
     );
     assert!(
         !turn.iter().any(|event| match event {
             Event::Persist { item, .. } => {
                 let wire = serde_json::to_string(item).unwrap();
-                wire.contains("images were left out") || wire.contains("An image was here")
+                wire.contains(river_pilot_harness::coordinator::IMAGES_OMITTED_NOTICE)
+                    || wire.contains("An image was here")
             }
             _ => false,
         }),
@@ -9756,7 +9817,7 @@ async fn when_compaction_is_unavailable_413_with_image_falls_back_visibly_and_re
     assert!(
         turn.iter().any(|event| matches!(
             event,
-            Event::Error(text) if text == "This request was too large, so images were left out."
+            Event::Error(text) if text == river_pilot_harness::coordinator::IMAGES_OMITTED_NOTICE
         )),
         "expected visible notice: {turn:?}"
     );
@@ -10097,7 +10158,7 @@ async fn silent_tick_413_image_fallback_disqualifies_folding() {
     assert!(
         turn.iter().any(|event| matches!(
             event,
-            Event::Error(text) if text == "This request was too large, so images were left out."
+            Event::Error(text) if text == river_pilot_harness::coordinator::IMAGES_OMITTED_NOTICE
         )),
         "expected visible notice: {turn:?}"
     );

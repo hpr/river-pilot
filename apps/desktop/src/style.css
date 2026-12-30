@@ -156,14 +156,14 @@ textarea:focus-visible {
 :root[data-input='pointer'] :is(a, button, summary, select, [role='button']):focus-visible {
   outline: none !important;
 }
-/* A field says where typing goes with its caret and a lighter edge, never a ring: whatever
-   rule of its own the field has. */
+/* A field says where typing goes with its caret and an edge in the text's color, never a ring:
+   whatever rule of its own the field has. A rule for the edge at rest must be the weaker one. */
 :is(
   input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file']),
   textarea
 ):focus-visible {
   outline: none !important;
-  border-color: color-mix(in srgb, var(--text) 40%, var(--border));
+  border-color: var(--text);
 }
 input,
 select,
@@ -14787,13 +14787,12 @@ article.notice-card {
   margin-top: 4px;
 }
 :is(.message.question.decision, .dock-form) textarea {
-  padding: 8px 10px;
-  border: 0;
+  padding: 7px 9px;
   border-radius: 8px;
   background: color-mix(in srgb, var(--text) 4%, transparent);
 }
-:is(.message.question.decision, .dock-form) textarea:focus-visible {
-  outline: 1px solid var(--accent);
+:where(.message.question.decision, .dock-form) textarea {
+  border-color: transparent;
 }
 :is(.message.question.decision, .dock-form) form > .question-reply {
   align-items: center;

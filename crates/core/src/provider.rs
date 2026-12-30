@@ -246,7 +246,8 @@ impl Provider {
     /// (`Preset::chat_cache_key`, `Preset::progress_keepalive_owners`,
     /// `Preset::preserve_tool_choice_on_compaction_owners`,
     /// `Preset::inline_developer_as_user_owners`,
-    /// `Preset::search_tool_owners`), and gives a model
+    /// `Preset::search_tool_owners`, `Preset::native_pdf_providers` while the
+    /// provider still points at the preset's own server), and gives a model
     /// it names its own efforts (`Preset::model_efforts`) where the provider
     /// takes any.
     pub fn dialect_for(&self, model: &str, owned_by: Option<&str>) -> Dialect {
@@ -281,6 +282,11 @@ impl Provider {
             if self.owner_matches(&preset.search_tool_owners, owned_by) {
                 dialect.prefers_search_tool = true;
             }
+            dialect.native_pdf = preset.native_pdf_providers.contains(&self.id)
+                && self.api != Api::Chat
+                && self
+                    .preset_provider()
+                    .is_some_and(|own| same_origin(&own.base_url, &self.base_url));
         }
         if let Some(efforts) = preset.and_then(|preset| preset.model_efforts.get(model))
             && !dialect.efforts.is_empty()
@@ -814,6 +820,12 @@ pub struct Preset {
     /// in saved dialects, as `inline_developer_as_user_owners` is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub search_tool_owners: Vec<String>,
+    /// The ids of its providers whose server reads an attached PDF's bytes
+    /// as a document (`Dialect::native_pdf`). Each names one of its own
+    /// providers on a wire API other than Chat Completions. Like
+    /// `chat_cache_key`, never saved.
+    #[serde(default, skip_serializing)]
+    pub native_pdf_providers: Vec<String>,
     /// Whether this preset routes requests through a multi-vendor gateway or
     /// relay (used for latency route classification). Kept on the preset
     /// rather than in saved provider configs so older builds never reject an
@@ -1181,6 +1193,15 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
         ensure!(
             url.scheme() == "https",
             "presets/{file}.toml: offer.url must be https"
+        );
+    }
+    for id in &preset.native_pdf_providers {
+        ensure!(
+            preset
+                .providers
+                .iter()
+                .any(|provider| &provider.id == id && provider.api != Api::Chat),
+            "presets/{file}.toml: nativePdfProviders {id:?} names none of its providers on a wire API other than Chat Completions"
         );
     }
     if let Some(limits) = &preset.limits {

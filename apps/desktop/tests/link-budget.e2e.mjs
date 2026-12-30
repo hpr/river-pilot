@@ -10,7 +10,9 @@ import { slowLink } from './bad-wifi.mjs';
 import { openView } from './workspace-views.mjs';
 
 const MEAN_BYTES_PER_SECOND = 30_000;
-const LONGEST_REPLY_BYTES = 64 * 1024;
+// Matches `peer_rows::PAGE` / `sync::MAX_BYTES` (128 KiB, raised in #37672) plus the 4 KiB
+// single-row overhang and JSON/wire framing bound asserted by `crates/core/src/sync_tests.rs`.
+const LONGEST_REPLY_BYTES = 132 * 1024;
 const IDLE_MS = 60_000;
 
 const root = process.env.RIVER_PILOT_TEST_ROOT;
@@ -271,7 +273,7 @@ describe('Link budget', () => {
       },
     );
     // Wait for the owner's 10 s LaneStats window covering the backfill to flush to peer-daemon.log
-    // so the backfill itself is checked against the 64 KiB single-reply cap and does not bleed
+    // so the backfill itself is checked against LONGEST_REPLY_BYTES and does not bleed
     // into the steady-state measurement window.
     const syncedOffset = readFileSync(peerLog, 'utf8').length;
     await browser.waitUntil(() => laneWindows(syncedOffset).length >= 1, {

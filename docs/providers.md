@@ -585,9 +585,10 @@ turned off there.
 
 The answer may also carry a `notice`, a sentence on where the account's
 sharing stands, and `stopped_on_upgrade`, true where a plan upgrade turned
-sharing off and the user has not answered since. While sharing is off, the
-notice shows under the switch. Where the service offers no sharing, as on a
-plan that records nothing, it shows there alone, with nothing to turn on, and
+sharing off and the user has not answered since. Whenever the service sends a
+notice, it shows under the switch, whether sharing is on or off, except while
+a choice is being saved. Where the service offers no sharing, as on a plan
+that records nothing, it shows there alone, with nothing to turn on, and
 neither setup nor the model menu asks.
 
 On a host with no window, `river-pilot-daemon sign-in code <account>` asks the

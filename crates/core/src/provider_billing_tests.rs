@@ -320,6 +320,7 @@ pub(crate) fn billing_preset(origin: &str) -> Preset {
         preserve_tool_choice_on_compaction_owners: Vec::new(),
         inline_developer_as_user_owners: Vec::new(),
         search_tool_owners: Vec::new(),
+        native_pdf_providers: Vec::new(),
         gateway: false,
         model_offer_field: None,
         providers: vec![provider],

@@ -645,7 +645,7 @@ fn user_content(content: &[Content]) -> Value {
                 Content::InputImage { image_url } => {
                     Some(json!({"type": "image_url", "image_url": {"url": image_url}}))
                 }
-                Content::Other => None,
+                Content::InputFile { .. } | Content::Other => None,
             })
             .collect(),
     )

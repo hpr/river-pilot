@@ -672,7 +672,7 @@ async fn denied_approval_inside_exec_halts_uncatchably_and_reports_line() {
     let handle = spawn(
         code_mode_settings(dir.path(), false),
         History::default(),
-        model,
+        model.clone(),
         host.clone(),
         executor,
         tx,
@@ -702,6 +702,17 @@ async fn denied_approval_inside_exec_halts_uncatchably_and_reports_line() {
         })
         .unwrap();
     assert!(out.contains("line 2"), "expected halted line 2: {out}");
+    // A later request carries it, so the model learns that the program ended early, and where.
+    let seen = model
+        .requests
+        .lock()
+        .iter()
+        .flat_map(|request| &request.input)
+        .any(|item| {
+            matches!(item, Item::FunctionCallOutput(o) if o.call_id == "c_deny"
+                && o.output.as_str().contains("[Program stopped at line 2: "))
+        });
+    assert!(seen, "the model must see where the program stopped: {out}");
 
     let trace = effects
         .iter()

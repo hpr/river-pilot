@@ -329,6 +329,7 @@ fn shape(dialect: &Dialect) -> Dialect {
         preserve_tool_choice_on_compaction,
         inline_developer_as_user,
         prefers_search_tool,
+        native_pdf: _,
         max_request_bytes: _,
         zstd_requests: _,
     } = dialect.clone();

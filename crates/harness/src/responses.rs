@@ -566,6 +566,7 @@ fn strip_internal_content_fields(item: &mut Value) {
         for part in content {
             if let Some(part) = part.as_object_mut() {
                 part.remove("attached_video");
+                part.remove("attached_pdf");
             }
         }
     }
@@ -2611,9 +2612,18 @@ impl ClientLease {
 static SHARED_IN_FLIGHT: [[AtomicUsize; SHARED_CLIENTS]; 2] =
     [const { [const { AtomicUsize::new(0) }; SHARED_CLIENTS] }; 2];
 
+static SHARED_CHECKOUTS: [[AtomicUsize; SHARED_CLIENTS]; 2] =
+    [const { [const { AtomicUsize::new(0) }; SHARED_CLIENTS] }; 2];
+
 /// Current in-flight request count per shared client slot for the active HTTP mode.
 pub fn shared_in_flight() -> [usize; SHARED_CLIENTS] {
     let counts = &SHARED_IN_FLIGHT[usize::from(rustls_provider::http1_only())];
+    std::array::from_fn(|idx| counts[idx].load(Ordering::Acquire))
+}
+
+/// Cumulative checkout count per shared client slot for the active HTTP mode.
+pub fn shared_checkouts() -> [usize; SHARED_CLIENTS] {
+    let counts = &SHARED_CHECKOUTS[usize::from(rustls_provider::http1_only())];
     std::array::from_fn(|idx| counts[idx].load(Ordering::Acquire))
 }
 
@@ -2633,6 +2643,7 @@ pub(crate) fn checkout_shared_client() -> Result<ClientLease> {
             .min_by_key(|&idx| counts[idx].load(Ordering::Acquire))
             .unwrap_or(0);
         counts[best].fetch_add(1, Ordering::AcqRel);
+        SHARED_CHECKOUTS[mode][best].fetch_add(1, Ordering::Release);
         (best, InFlight(&counts[best]))
     };
     let slot = &CLIENTS[mode][guard.0];
@@ -3389,6 +3400,8 @@ impl ResponsesClient for HttpClient {
         sink: EventSink,
     ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
         Box::pin(async move {
+            let expanded = crate::pdf::expanded(request, &self.dialect).await?;
+            let request = expanded.as_ref().unwrap_or(request);
             let resends = AtomicU32::new(0);
             loop {
                 let (mut body, left_out) =

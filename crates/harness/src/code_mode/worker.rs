@@ -47,7 +47,7 @@ pub fn worker_program() -> Result<PathBuf> {
     if let Some(path) = WORKER_PROGRAM.get() {
         return Ok(path.clone());
     }
-    std::env::current_exe().context("locating code-mode worker executable")
+    std::env::current_exe().context("Couldn't start the program: finding its executable")
 }
 
 pub fn run_worker_stdio() -> i32 {
@@ -122,7 +122,7 @@ fn run_session<R: io::Read>(reader: &mut R, writer: &mut BufWriter<io::Stdout>) 
             writer,
             &WorkerToHost::Done {
                 error: Some(format!(
-                    "code-mode protocol version mismatch: host sent v{protocol_version}, worker supports v{PROTOCOL_VERSION}"
+                    "Couldn't start the program: protocol version mismatch: River Pilot sent v{protocol_version}, the program supports v{PROTOCOL_VERSION}"
                 )),
                 error_line: None,
             },
@@ -173,7 +173,11 @@ fn execute_module<R: io::Read>(
     skills: &[SkillCatalogEntry],
     limits: Limits,
 ) -> std::result::Result<(), ExecFailure> {
-    let runtime = Runtime::new().map_err(|e| ExecFailure::plain(format!("QuickJS init: {e}")))?;
+    let runtime = Runtime::new().map_err(|e| {
+        ExecFailure::plain(format!(
+            "Couldn't start the program: JavaScript runtime: {e}"
+        ))
+    })?;
     runtime.set_memory_limit(limits.heap_bytes);
     runtime.set_max_stack_size(limits.stack_bytes);
 
@@ -200,8 +204,11 @@ fn execute_module<R: io::Read>(
         }
     })));
 
-    let context =
-        Context::full(&runtime).map_err(|e| ExecFailure::plain(format!("QuickJS context: {e}")))?;
+    let context = Context::full(&runtime).map_err(|e| {
+        ExecFailure::plain(format!(
+            "Couldn't start the program: JavaScript context: {e}"
+        ))
+    })?;
 
     let io_state = Rc::new(RefCell::new(WorkerIo {
         writer: BufWriter::new(io::stdout()),

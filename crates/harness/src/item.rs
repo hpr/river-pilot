@@ -54,9 +54,21 @@ pub enum Content {
         /// attach native video bytes without matching prompt text prefixes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attached_video: Option<std::path::PathBuf>,
+        /// Staged PDF attachment path set only when `coordinator` stages a
+        /// file that starts with the PDF header. Each request reads the file
+        /// again (`pdf::expand`), so history never holds its bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attached_pdf: Option<std::path::PathBuf>,
     },
     InputImage {
         image_url: String,
+    },
+    /// An attached PDF's bytes as one request carries them, made by
+    /// `pdf::expand` from `InputText::attached_pdf` and never kept in
+    /// history. Serialized, it is the Responses API's `input_file` part.
+    InputFile {
+        filename: String,
+        file_data: String,
     },
     OutputText {
         text: String,
@@ -83,6 +95,7 @@ impl Content {
             text: text.into(),
             prompt_cache_breakpoint: None,
             attached_video: None,
+            attached_pdf: None,
         }
     }
 
@@ -91,7 +104,38 @@ impl Content {
             text: text.into(),
             prompt_cache_breakpoint: None,
             attached_video: Some(path),
+            attached_pdf: None,
         }
+    }
+
+    pub fn attached_pdf_text(text: impl Into<String>, path: std::path::PathBuf) -> Self {
+        Self::InputText {
+            text: text.into(),
+            prompt_cache_breakpoint: None,
+            attached_video: None,
+            attached_pdf: Some(path),
+        }
+    }
+
+    /// This part without its staged PDF (`attached_pdf`): only the line
+    /// naming the file.
+    pub fn without_attached_pdf(&self) -> Self {
+        let mut part = self.clone();
+        if let Self::InputText { attached_pdf, .. } = &mut part {
+            *attached_pdf = None;
+        }
+        part
+    }
+
+    /// Whether this part names a staged PDF (`attached_pdf`).
+    pub fn has_attached_pdf(&self) -> bool {
+        matches!(
+            self,
+            Self::InputText {
+                attached_pdf: Some(_),
+                ..
+            }
+        )
     }
 }
 
@@ -315,6 +359,7 @@ impl Item {
                 text: text.into(),
                 prompt_cache_breakpoint: Some(serde_json::json!({"mode": "explicit"})),
                 attached_video: None,
+                attached_pdf: None,
             }],
             phase: None,
             native_step: None,
@@ -484,5 +529,33 @@ mod tests {
         };
         assert!(!output.is_error);
         assert_eq!(output.exit_code, None);
+    }
+
+    /// History written before `attached_pdf` reads back without it, history
+    /// written with it keeps the path, and the key is written only when set.
+    /// `InputText` ignores keys it does not know, as an older build's did
+    /// `attached_pdf`, so a rollback still reads the line naming the file.
+    #[test]
+    fn attached_pdf_round_trips_and_older_history_reads_without_it() {
+        let line = "Attached file: /tmp/a.pdf";
+        let older: Content =
+            serde_json::from_value(json!({"type": "input_text", "text": line})).unwrap();
+        assert_eq!(older, Content::input_text(line));
+        let part = Content::attached_pdf_text(line, "/tmp/a.pdf".into());
+        let stored = serde_json::to_value(&part).unwrap();
+        assert_eq!(
+            stored,
+            json!({"type": "input_text", "text": line, "attached_pdf": "/tmp/a.pdf"})
+        );
+        assert_eq!(serde_json::from_value::<Content>(stored).unwrap(), part);
+        assert_eq!(
+            serde_json::to_value(part.without_attached_pdf()).unwrap(),
+            json!({"type": "input_text", "text": line})
+        );
+        let newer: Content = serde_json::from_value(
+            json!({"type": "input_text", "text": line, "attached_pdf": "/tmp/a.pdf", "later_key": 1}),
+        )
+        .unwrap();
+        assert_eq!(newer, part);
     }
 }

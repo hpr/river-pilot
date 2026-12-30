@@ -118,6 +118,13 @@ fn content(part: &Content) -> Result<Value> {
                 json!({"type":"image","uri":image_url})
             }
         }
+        Content::InputFile { file_data, .. } => match file_data
+            .strip_prefix("data:")
+            .and_then(|data| data.split_once(";base64,"))
+        {
+            Some((mime, data)) => json!({"type":"document","mime_type":mime,"data":data}),
+            None => bail!("Gemini cannot send a file that is not a base64 data URL"),
+        },
         Content::Other => bail!("Gemini cannot replay an unsupported content block"),
     })
 }
@@ -135,6 +142,9 @@ fn user_content_with_native_video(parts: &[Content], omit_images: bool) -> Resul
         {
             out.push(json!({"type": "text", "text": text}));
             out.push(native_video);
+            continue;
+        }
+        if omit_images && matches!(part, Content::InputFile { .. }) {
             continue;
         }
         if omit_images && matches!(part, Content::InputImage { .. }) {
@@ -242,10 +252,9 @@ fn input_steps(
                     });
                 let omit_images = index < omit_images_through
                     && (has_attached_video
-                        || message
-                            .content
-                            .iter()
-                            .any(|part| matches!(part, Content::InputImage { .. })));
+                        || message.content.iter().any(|part| {
+                            matches!(part, Content::InputImage { .. } | Content::InputFile { .. })
+                        }));
                 if !omit_images && let Some(step) = native_step(message) {
                     steps.push(step.clone());
                     continue;
@@ -475,7 +484,8 @@ fn image_parts(body: &Value) -> usize {
         .filter_map(|step| step["content"].as_array())
         .flatten()
         .filter(|part| {
-            matches!(part["type"].as_str(), Some("image" | "video")) && part["data"].is_string()
+            matches!(part["type"].as_str(), Some("image" | "video" | "document"))
+                && part["data"].is_string()
         })
         .count()
 }
@@ -868,13 +878,15 @@ impl ResponsesClient for InteractionsClient {
         Box::pin(async move {
             let known = *self.left_out.lock();
             let (body, left_out, confirmed) = {
-                let request = request.clone();
+                let mut request = request.clone();
+                let pdf_budget = crate::pdf::budget(&self.dialect);
                 tokio::task::spawn_blocking(move || {
                     let confirmed = known.filter(|known| {
                         known.through <= request.input.len()
                             && known.fingerprint == fingerprint(&request.input[..known.through])
                     });
                     let through = confirmed.map_or(0, |known| known.through);
+                    crate::pdf::expand(&mut request, pdf_budget);
                     body_and_left_out(&request, through)
                         .map(|(body, left_out)| (body, left_out, confirmed))
                 })

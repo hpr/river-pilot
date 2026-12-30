@@ -111,7 +111,7 @@ class ParityFixesTest {
                     }
                 }
             },
-            dispatcher = Dispatchers.Default,
+            dispatcher = Dispatchers.Default.limitedParallelism(1),
         )
 
     private fun relayServing(hostId: String, hostName: String, snapshot: Snapshot): RelayClient =
@@ -182,7 +182,7 @@ class ParityFixesTest {
                     }
                 }
             },
-            dispatcher = Dispatchers.Default,
+            dispatcher = Dispatchers.Default.limitedParallelism(1),
         )
 
     private fun waitUntil(predicate: () -> Boolean) {
@@ -640,7 +640,7 @@ class ParityFixesTest {
                         }
                     }
                 },
-                dispatcher = Dispatchers.Default,
+                dispatcher = Dispatchers.Default.limitedParallelism(1),
             )
         val model = track(AppModel(app, relayClient = relay))
         val key = ThreadKey("host-a", "t1")
