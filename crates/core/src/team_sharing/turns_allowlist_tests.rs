@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use anyhow::Result;
 use river_pilot_harness::tools::{
@@ -8,11 +8,74 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    AclRecipient, AudienceKind, AuthDenyReason, EXTERNAL_TEAM_ALLOWED_TOOLS,
-    ExternalCallerIdentity, ExternalContextKind, ExternalTurnInput, LOCAL_ONLY_FLAG, RecipientKind,
-    SharePermission, ShareTargetKind, TeamSharingDb, UpsertShareInput, enqueue_external_turn,
-    is_external_team_tool_allowed, on_warp_deleted,
+    AclRecipient, AudienceKind, AuthDenyReason, DirectoryPeer, DirectoryShare,
+    EXTERNAL_TEAM_ALLOWED_TOOLS, ExternalCallerIdentity, ExternalContextKind, ExternalTurnInput,
+    HostedSession, LOCAL_ONLY_FLAG, RecipientKind, SharePermission, ShareTargetKind, TeamDirectory,
+    TeamSharingDb, UpsertShareInput, enqueue_hosted_external_turn, is_external_team_tool_allowed,
+    on_warp_deleted, sync_hosted_session,
 };
+
+struct AllowlistStubDir(&'static str, String);
+impl TeamDirectory for AllowlistStubDir {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+    fn label(&self) -> &'static str {
+        "Allowlist Test Dir"
+    }
+    fn is_available(&self, core: &crate::app::Core) -> bool {
+        core.state.host == self.1
+    }
+    fn owner_subject(&self, core: &crate::app::Core) -> Option<Option<String>> {
+        (core.state.host == self.1).then(|| Some("sub-allowlist-owner".into()))
+    }
+    fn list_peers<'a>(
+        &'a self,
+        _: &'a crate::app::Core,
+    ) -> super::routing::ExtFut<'a, Vec<DirectoryPeer>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn list_shares<'a>(
+        &'a self,
+        _: &'a crate::app::Core,
+    ) -> super::routing::ExtFut<'a, Vec<DirectoryShare>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+struct AllowlistStubMod(&'static str, Arc<AllowlistStubDir>);
+impl crate::modules::ExtensionModule for AllowlistStubMod {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+    fn team_directories(&self) -> Vec<Arc<dyn TeamDirectory>> {
+        vec![self.1.clone()]
+    }
+}
+
+fn test_hosted_session(core: &crate::app::Core, id: &'static str) -> Arc<HostedSession> {
+    let _ = crate::modules::register(Arc::new(AllowlistStubMod(
+        id,
+        Arc::new(AllowlistStubDir(id, core.state.host.clone())),
+    )));
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    sync_hosted_session(core).expect("hosted session")
+}
+
+fn email_caller(peer: &str) -> ExternalCallerIdentity {
+    ExternalCallerIdentity::hosted_staff(peer, format!("{peer}@example.com"), "example.com", None)
+}
+
+fn enqueue_test_turn(
+    core: &crate::app::Core,
+    session: &Arc<HostedSession>,
+    input: ExternalTurnInput<'_>,
+) -> Result<super::AuthOutcome<String>> {
+    enqueue_hosted_external_turn(core, session, input)
+}
 use crate::{
     action::{Action, Actor, dispatch as run_action},
     agent::{RiverPilotHost, external_team_tool_gate_for_session_async},
@@ -60,18 +123,18 @@ async fn exhaustive_every_tool_allowlist_defaults_to_deny() -> Result<()> {
         let mut store = core.state.store.lock();
         create_thread(&mut store, dir.path(), "Shared Coding Thread")?
     };
-    let peer = ExternalCallerIdentity::peer("peer-alice");
+    let peer = email_caller("peer-alice");
     let share = TeamSharingDb::open(dir.path(), &host_id)?.upsert_share(UpsertShareInput {
         id: Some("share-allowlist".into()),
         target_kind: ShareTargetKind::Thread,
         target_id: tid.clone(),
         host_ids: vec![host_id],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Write,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-alice".into(),
+            kind: RecipientKind::Email,
+            id: "peer-alice@example.com".into(),
         }],
     })?;
     {
@@ -572,19 +635,20 @@ async fn queued_external_turns_never_steer_and_frame_context_at_turn_boundaries(
         (tid, del_tid)
     };
 
-    let peer = ExternalCallerIdentity::peer("peer-bob");
+    let session = test_hosted_session(&core, "test-turns-queued-dir");
+    let peer = email_caller("peer-bob");
     let mut db = TeamSharingDb::open(dir.path(), &host_id)?;
     let share = db.upsert_share(UpsertShareInput {
         id: Some("share-busy".into()),
         target_kind: ShareTargetKind::Thread,
         target_id: tid.clone(),
         host_ids: vec![host_id.clone()],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Write,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-bob".into(),
+            kind: RecipientKind::Email,
+            id: "peer-bob@example.com".into(),
         }],
     })?;
     let del_share = db.upsert_share(UpsertShareInput {
@@ -592,14 +656,15 @@ async fn queued_external_turns_never_steer_and_frame_context_at_turn_boundaries(
         target_kind: ShareTargetKind::Thread,
         target_id: del_tid.clone(),
         host_ids: vec![host_id],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Write,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-bob".into(),
+            kind: RecipientKind::Email,
+            id: "peer-bob@example.com".into(),
         }],
     })?;
+    db.set_applied_version(del_share.version)?;
     drop(db);
 
     {
@@ -639,8 +704,9 @@ async fn queued_external_turns_never_steer_and_frame_context_at_turn_boundaries(
     }
 
     assert_eq!(
-        enqueue_external_turn(
+        enqueue_test_turn(
             &core,
+            &session,
             ExternalTurnInput {
                 caller: &peer,
                 share_id: &del_share.id,
@@ -655,8 +721,9 @@ async fn queued_external_turns_never_steer_and_frame_context_at_turn_boundaries(
         AuthDenyReason::ThreadDelegateReadOnly
     );
 
-    let q_req = enqueue_external_turn(
+    let q_req = enqueue_test_turn(
         &core,
+        &session,
         ExternalTurnInput {
             caller: &peer,
             share_id: &share.id,
@@ -669,8 +736,9 @@ async fn queued_external_turns_never_steer_and_frame_context_at_turn_boundaries(
     )?
     .expect("request enqueued");
     // Identical retry returns the exact same queued ID without duplicating the turn.
-    let q_req_retry = enqueue_external_turn(
+    let q_req_retry = enqueue_test_turn(
         &core,
+        &session,
         ExternalTurnInput {
             caller: &peer,
             share_id: &share.id,
@@ -685,8 +753,9 @@ async fn queued_external_turns_never_steer_and_frame_context_at_turn_boundaries(
     assert_eq!(q_req_retry, q_req);
     // Same external_request_id with conflicting text or kind is rejected.
     assert!(
-        enqueue_external_turn(
+        enqueue_test_turn(
             &core,
+            &session,
             ExternalTurnInput {
                 caller: &peer,
                 share_id: &share.id,
@@ -700,8 +769,9 @@ async fn queued_external_turns_never_steer_and_frame_context_at_turn_boundaries(
         .is_err()
     );
     assert!(
-        enqueue_external_turn(
+        enqueue_test_turn(
             &core,
+            &session,
             ExternalTurnInput {
                 caller: &peer,
                 share_id: &share.id,
@@ -717,8 +787,9 @@ async fn queued_external_turns_never_steer_and_frame_context_at_turn_boundaries(
     // Oversized peer-supplied text (> 64 KiB) is rejected before queuing.
     let huge_text = "x".repeat(super::EXTERNAL_TURN_TEXT_MAX_BYTES + 1);
     assert!(
-        enqueue_external_turn(
+        enqueue_test_turn(
             &core,
+            &session,
             ExternalTurnInput {
                 caller: &peer,
                 share_id: &share.id,
@@ -731,8 +802,9 @@ async fn queued_external_turns_never_steer_and_frame_context_at_turn_boundaries(
         )
         .is_err()
     );
-    let q_msg = enqueue_external_turn(
+    let q_msg = enqueue_test_turn(
         &core,
+        &session,
         ExternalTurnInput {
             caller: &peer,
             share_id: &share.id,
@@ -797,19 +869,19 @@ async fn mid_turn_local_only_freeze_set_delegate_and_delete_warp_cleanup() -> Re
         )
     };
 
-    let peer = ExternalCallerIdentity::peer("peer-alice");
+    let peer = email_caller("peer-alice");
     let mut db = TeamSharingDb::open(dir.path(), &host_id)?;
     let s_owner = db.upsert_share(UpsertShareInput {
         id: Some("share-owner-busy".into()),
         target_kind: ShareTargetKind::Thread,
         target_id: tid_owner_busy.clone(),
         host_ids: vec![host_id.clone()],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Write,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-alice".into(),
+            kind: RecipientKind::Email,
+            id: "peer-alice@example.com".into(),
         }],
     })?;
     let s_del = db.upsert_share(UpsertShareInput {
@@ -817,12 +889,12 @@ async fn mid_turn_local_only_freeze_set_delegate_and_delete_warp_cleanup() -> Re
         target_kind: ShareTargetKind::Thread,
         target_id: tid_del.clone(),
         host_ids: vec![host_id.clone()],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Write,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-alice".into(),
+            kind: RecipientKind::Email,
+            id: "peer-alice@example.com".into(),
         }],
     })?;
     let s_warp = db.upsert_share(UpsertShareInput {
@@ -830,12 +902,12 @@ async fn mid_turn_local_only_freeze_set_delegate_and_delete_warp_cleanup() -> Re
         target_kind: ShareTargetKind::Warp,
         target_id: warp_id.clone(),
         host_ids: vec![host_id],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Write,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-alice".into(),
+            kind: RecipientKind::Email,
+            id: "peer-alice@example.com".into(),
         }],
     })?;
     drop(db);
@@ -988,12 +1060,12 @@ async fn mid_turn_local_only_freeze_set_delegate_and_delete_warp_cleanup() -> Re
             target_kind: ShareTargetKind::Thread,
             target_id: t_dual.clone(),
             host_ids: vec![core.state.host.clone()],
-            audience_kind: AudienceKind::Peers,
+            audience_kind: AudienceKind::Emails,
             permission: SharePermission::Write,
             writes_paused: false,
             acl: vec![AclRecipient {
-                kind: RecipientKind::Peer,
-                id: "peer-alice".into(),
+                kind: RecipientKind::Email,
+                id: "peer-alice@example.com".into(),
             }],
         })?;
         let s_w_iso = db.upsert_share(UpsertShareInput {
@@ -1001,12 +1073,12 @@ async fn mid_turn_local_only_freeze_set_delegate_and_delete_warp_cleanup() -> Re
             target_kind: ShareTargetKind::Warp,
             target_id: w_iso.id.clone(),
             host_ids: vec![core.state.host.clone()],
-            audience_kind: AudienceKind::Peers,
+            audience_kind: AudienceKind::Emails,
             permission: SharePermission::Write,
             writes_paused: false,
             acl: vec![AclRecipient {
-                kind: RecipientKind::Peer,
-                id: "peer-alice".into(),
+                kind: RecipientKind::Email,
+                id: "peer-alice@example.com".into(),
             }],
         })?;
         drop(db);
@@ -1054,12 +1126,12 @@ async fn mid_turn_local_only_freeze_set_delegate_and_delete_warp_cleanup() -> Re
                 target_kind: ShareTargetKind::Warp,
                 target_id: pw.id.clone(),
                 host_ids: vec![core.state.host.clone()],
-                audience_kind: AudienceKind::Peers,
+                audience_kind: AudienceKind::Emails,
                 permission: SharePermission::Write,
                 writes_paused: false,
                 acl: vec![AclRecipient {
-                    kind: RecipientKind::Peer,
-                    id: "peer-alice".into(),
+                    kind: RecipientKind::Email,
+                    id: "peer-alice@example.com".into(),
                 }],
             })?;
         (pw.id, ps.id)
@@ -1111,12 +1183,12 @@ async fn mid_turn_local_only_freeze_set_delegate_and_delete_warp_cleanup() -> Re
                 target_kind: ShareTargetKind::Warp,
                 target_id: w2.id.clone(),
                 host_ids: vec![core.state.host.clone()],
-                audience_kind: AudienceKind::Peers,
+                audience_kind: AudienceKind::Emails,
                 permission: SharePermission::Read,
                 writes_paused: false,
                 acl: vec![AclRecipient {
-                    kind: RecipientKind::Peer,
-                    id: "peer-alice".into(),
+                    kind: RecipientKind::Email,
+                    id: "peer-alice@example.com".into(),
                 }],
             })?;
         (w2.id, s2.id)
@@ -1187,7 +1259,8 @@ async fn external_team_in_process_writes_admission_confinement_and_revocation() 
         let mut s = core.state.store.lock();
         create_thread(&mut s, repo_dir.path(), "ExtWritesAdmission")?
     };
-    let caller = ExternalCallerIdentity::peer("peer-p1");
+    let session = test_hosted_session(&core, "test-turns-confinement-dir");
+    let caller = email_caller("peer-p1");
 
     // 1. Read-only share MUST stay strictly read-only: enqueue_external_turn is
     //    refused and write tools cannot run on a Read share.
@@ -1197,18 +1270,19 @@ async fn external_team_in_process_writes_admission_confinement_and_revocation() 
             target_kind: ShareTargetKind::Thread,
             target_id: tid.clone(),
             host_ids: vec![core.state.host.clone()],
-            audience_kind: AudienceKind::Peers,
+            audience_kind: AudienceKind::Emails,
             permission: SharePermission::Read,
             writes_paused: false,
             acl: vec![AclRecipient {
-                kind: RecipientKind::Peer,
-                id: "peer-p1".into(),
+                kind: RecipientKind::Email,
+                id: "peer-p1@example.com".into(),
             }],
         },
     )?;
     assert_eq!(
-        enqueue_external_turn(
+        enqueue_test_turn(
             &core,
+            &session,
             ExternalTurnInput {
                 caller: &caller,
                 share_id: &read_share.id,
@@ -1230,24 +1304,28 @@ async fn external_team_in_process_writes_admission_confinement_and_revocation() 
             target_kind: ShareTargetKind::Thread,
             target_id: tid.clone(),
             host_ids: vec![core.state.host.clone()],
-            audience_kind: AudienceKind::Peers,
+            audience_kind: AudienceKind::Emails,
             permission: SharePermission::Write,
             writes_paused: false,
             acl: vec![AclRecipient {
-                kind: RecipientKind::Peer,
-                id: "peer-p1".into(),
+                kind: RecipientKind::Email,
+                id: "peer-p1@example.com".into(),
             }],
         },
     )?;
     let start_ext_turn = |req_id: &str| -> Result<()> {
         let mut s = core.state.store.lock();
-        let (msg, _) = s.enqueue_request(
+        let (msg, _) = s.enqueue_request_with(
             &tid,
             format!("turn {req_id}"),
             Vec::new(),
             Vec::new(),
             Caller::external_team(&caller, &share.id, req_id),
             None,
+            EnqueueFields {
+                hosted_owner: session.owner().map(str::to_owned),
+                ..Default::default()
+            },
         )?;
         s.claim_queued(&tid, Some(&msg.id))?;
         s.event(&json!({
@@ -1293,12 +1371,12 @@ async fn external_team_in_process_writes_admission_confinement_and_revocation() 
         target_kind: ShareTargetKind::Thread,
         target_id: tid.clone(),
         host_ids: vec![core.state.host.clone()],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Read,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-p1".into(),
+            kind: RecipientKind::Email,
+            id: "peer-p1@example.com".into(),
         }],
     })?;
     let ro_out = exec
@@ -1320,12 +1398,12 @@ async fn external_team_in_process_writes_admission_confinement_and_revocation() 
         target_kind: ShareTargetKind::Thread,
         target_id: tid.clone(),
         host_ids: vec![core.state.host.clone()],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Write,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-p1".into(),
+            kind: RecipientKind::Email,
+            id: "peer-p1@example.com".into(),
         }],
     })?;
     start_ext_turn("ext-p1-2")?;
@@ -1626,19 +1704,19 @@ async fn external_team_in_process_writes_admission_drains_in_flight_unsandboxed_
         .await
         .expect("fresh policy must admit unsandboxed inspection on unrelated repo B");
 
-    let caller = ExternalCallerIdentity::peer("peer-drain");
+    let caller = email_caller("peer-drain");
     let share = TeamSharingDb::open(state_dir.path(), &core.state.host)?.upsert_share(
         UpsertShareInput {
             id: Some("share-drain".into()),
             target_kind: ShareTargetKind::Thread,
             target_id: tid_a.clone(),
             host_ids: vec![core.state.host.clone()],
-            audience_kind: AudienceKind::Peers,
+            audience_kind: AudienceKind::Emails,
             permission: SharePermission::Write,
             writes_paused: false,
             acl: vec![AclRecipient {
-                kind: RecipientKind::Peer,
-                id: "peer-drain".into(),
+                kind: RecipientKind::Email,
+                id: "peer-drain@example.com".into(),
             }],
         },
     )?;

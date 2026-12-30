@@ -31,6 +31,7 @@ const accepted = new Set([
   'set_dock_icon',
   'set_edge_to_edge_full_screen',
   'set_frame_keys_ready',
+  'set_history_menu',
   'set_menu_keys',
   'set_thread_menu',
   'set_tray_state',

@@ -650,7 +650,7 @@ class ThreadSidebarLayoutTest {
         )
 
         compose.runOnIdle { scale.floatValue = 1.8f }
-        val detail = compose.onNodeWithText("${row.hostName} · $time", useUnmergedTree = true)
+        val detail = compose.onNodeWithText(time, useUnmergedTree = true)
         detail.assertIsDisplayed()
         val largeTitle =
             compose

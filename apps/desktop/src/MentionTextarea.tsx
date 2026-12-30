@@ -106,6 +106,7 @@ export function MentionTextarea({
   const direction = useContext(ChatTextDirection);
   const dir = chatDir(direction);
   const view = useMemo(() => composerText(value), [value]);
+  const hasMentions = view.mentions.length > 0;
   const input = useRef<HTMLTextAreaElement>(null);
   const overlay = useRef<HTMLDivElement>(null);
   const pendingCaret = useRef<number | undefined>(undefined);
@@ -136,6 +137,10 @@ export function MentionTextarea({
     }
   };
   useLayoutEffect(() => {
+    if (!hasMentions) {
+      lastGutter.current = [-1, -1];
+      return;
+    }
     const element = input.current;
     const mirror = overlay.current;
     if (!element || !mirror) return;
@@ -151,7 +156,7 @@ export function MentionTextarea({
     const observer = new ResizeObserver(sync);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [fontSize, direction]);
+  }, [hasMentions, fontSize, direction]);
 
   // The written text the box last showed. When an upload that landed
   // renames chips outside the box, the browser puts the caret at the end of
@@ -343,49 +348,51 @@ export function MentionTextarea({
   }
 
   const parts = [];
-  let last = 0;
-  // A file's chip is keyed by the file and which link to it it is, not where it stands, so
-  // typing ahead of it keeps it, and its picture's thumbnail, as they are.
-  const links = new Map<string, number>();
-  for (const mention of view.mentions) {
-    parts.push(view.shown.slice(last, mention.shownStart));
-    const nth = mention.attachment ? (links.get(mention.id) ?? 0) : 0;
-    if (mention.attachment) links.set(mention.id, nth + 1);
-    parts.push(
-      mention.attachment ? (
-        <mark key={`${mention.id}#${nth}`} className="composer-mention composer-attachment">
-          {mention.picture &&
-          !isUploading(mention.id) &&
-          mention.text.startsWith(THUMBNAIL_PREFIX) ? (
-            <>
-              {CHIP_PAD}
-              <span className="composer-chip-thumbnail-slot">
-                <PictureThumbnail path={mention.id} className="composer-chip-thumbnail" />
-                {THUMBNAIL_ROOM}
-              </span>
-              {mention.text.slice(THUMBNAIL_PREFIX.length)}
-            </>
-          ) : (
-            mention.text
-          )}
-        </mark>
-      ) : mention.brief ? (
-        <mark
-          key={mention.start}
-          className="composer-mention composer-brief"
-          data-brief-id={mention.id}
-        >
-          {mention.label}
-        </mark>
-      ) : (
-        <mark key={mention.start} className="composer-mention" data-thread-id={mention.id}>
-          {mention.label}
-        </mark>
-      ),
-    );
-    last = mention.shownEnd;
+  if (hasMentions) {
+    let last = 0;
+    // A file's chip is keyed by the file and which link to it it is, not where it stands, so
+    // typing ahead of it keeps it, and its picture's thumbnail, as they are.
+    const links = new Map<string, number>();
+    for (const mention of view.mentions) {
+      parts.push(view.shown.slice(last, mention.shownStart));
+      const nth = mention.attachment ? (links.get(mention.id) ?? 0) : 0;
+      if (mention.attachment) links.set(mention.id, nth + 1);
+      parts.push(
+        mention.attachment ? (
+          <mark key={`${mention.id}#${nth}`} className="composer-mention composer-attachment">
+            {mention.picture &&
+            !isUploading(mention.id) &&
+            mention.text.startsWith(THUMBNAIL_PREFIX) ? (
+              <>
+                {CHIP_PAD}
+                <span className="composer-chip-thumbnail-slot">
+                  <PictureThumbnail path={mention.id} className="composer-chip-thumbnail" />
+                  {THUMBNAIL_ROOM}
+                </span>
+                {mention.text.slice(THUMBNAIL_PREFIX.length)}
+              </>
+            ) : (
+              mention.text
+            )}
+          </mark>
+        ) : mention.brief ? (
+          <mark
+            key={mention.start}
+            className="composer-mention composer-brief"
+            data-brief-id={mention.id}
+          >
+            {mention.label}
+          </mark>
+        ) : (
+          <mark key={mention.start} className="composer-mention" data-thread-id={mention.id}>
+            {mention.label}
+          </mark>
+        ),
+      );
+      last = mention.shownEnd;
+    }
+    parts.push(view.shown.slice(last));
   }
-  parts.push(view.shown.slice(last));
 
   return (
     <div className="mention-input">
@@ -446,10 +453,12 @@ export function MentionTextarea({
           onScroll?.(event);
         }}
       />
-      <div className="mention-overlay" dir={dir} ref={overlay} aria-hidden="true">
-        {parts}
-        {'\n'}
-      </div>
+      {hasMentions && (
+        <div className="mention-overlay" dir={dir} ref={overlay} aria-hidden="true">
+          {parts}
+          {'\n'}
+        </div>
+      )}
     </div>
   );
 }

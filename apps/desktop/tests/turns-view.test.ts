@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { fromTurns, type TurnEntry } from '../src/transcriptView';
+import {
+  fromTurns,
+  indexWorkRanges,
+  populateCollapsedSpans,
+  seqInWorkRanges,
+  type CollapsedSpan,
+  type TurnEntry,
+} from '../src/transcriptView';
 import type { Item } from '../src/types';
 import { userMessageText } from '../src/userMessage';
 
@@ -202,5 +209,108 @@ describe('fromTurns', () => {
     expect(userMessageText(rows[0] as Item)).toBe('Ask about turns');
     expect(rows[1]).toMatchObject({ kind: 'collapsed', active: true });
     expect(rows[2]).toMatchObject({ text: 'A reply cut at a KiB', textBytes: 4096 });
+  });
+});
+
+describe('populateCollapsedSpans', () => {
+  it('populates unread running calls, covered spans, and lastCall in linear time', () => {
+    const turnCount = 500;
+    const turns: TurnEntry[] = [];
+    const items: Item[] = [];
+    for (let i = 0; i < turnCount; i++) {
+      const base = i * 4 + 1;
+      turns.push(
+        { kind: 'user', id: `u-${i}`, seq: base, text: `Ask ${i}`, state: 'complete' },
+        {
+          kind: 'work',
+          id: `w-${i}`,
+          seq: base + 1,
+          through: base + 2,
+          events: 2,
+          unfinished: i === 2 ? 1 : 0,
+          lastTool: 'bash',
+        },
+        { kind: 'assistant', id: `a-${i}`, seq: base + 3, text: `Reply ${i}`, state: 'complete' },
+      );
+      items.push(
+        {
+          id: `u-${i}`,
+          threadId: 't',
+          kind: 'user',
+          seq: base,
+          state: 'complete',
+          text: `Ask ${i}`,
+        },
+        {
+          id: `a-${i}`,
+          threadId: 't',
+          kind: 'assistant',
+          seq: base + 3,
+          state: 'complete',
+          text: `Reply ${i}`,
+        },
+      );
+    }
+    // Span 1 is covered (expanded), span 2 is unread with one running tool call.
+    const span1From = 1 * 4 + 2;
+    const span2From = 2 * 4 + 2;
+    const expandedTool: Item = {
+      id: 'tool-1',
+      threadId: 't',
+      kind: 'tool',
+      seq: span1From,
+      state: 'complete',
+      text: '',
+      tool: { name: 'read_file', arguments: {} },
+    };
+    const runningTool: Item = {
+      id: 'tool-2-running',
+      threadId: 't',
+      kind: 'tool',
+      seq: span2From,
+      state: 'running',
+      text: '',
+      tool: { name: 'bash', arguments: {} },
+    };
+    items.push(expandedTool, runningTool);
+
+    const listed = fromTurns('t', turns, items, true, true, true);
+    let visibleChecks = 0;
+    populateCollapsedSpans(
+      listed,
+      items,
+      turns,
+      new Map([[span1From, span1From + 1]]),
+      () => {
+        visibleChecks += 1;
+        return true;
+      },
+      (within) => within,
+    );
+
+    // O(N): visible() is only called for non-update items (2 here), never N×spans.
+    expect(visibleChecks).toBe(2);
+    const spans = listed.filter((row): row is CollapsedSpan => row.kind === 'collapsed');
+    expect(spans).toHaveLength(turnCount);
+    expect(spans[1].entries).toEqual([expandedTool]);
+    expect(spans[1].lastCall).toBe(expandedTool);
+    expect(spans[2].runningCalls).toEqual(['tool-2-running']);
+    expect(spans[2].entries).toEqual([]);
+  });
+
+  it('indexes and queries merged work ranges accurately', () => {
+    const ranges = indexWorkRanges([
+      { kind: 'work', id: 'w2', seq: 20, through: 30, events: 2, unfinished: 0 },
+      { kind: 'work', id: 'w1', seq: 2, through: 10, events: 3, unfinished: 0 },
+      { kind: 'work', id: 'w1b', seq: 8, through: 12, events: 1, unfinished: 0 },
+    ]);
+    expect(ranges).toEqual([
+      { seq: 2, through: 12 },
+      { seq: 20, through: 30 },
+    ]);
+    expect(seqInWorkRanges(ranges, 1)).toBe(false);
+    expect(seqInWorkRanges(ranges, 9)).toBe(true);
+    expect(seqInWorkRanges(ranges, 15)).toBe(false);
+    expect(seqInWorkRanges(ranges, 25)).toBe(true);
   });
 });

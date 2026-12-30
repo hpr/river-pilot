@@ -1079,11 +1079,11 @@ async fn held(daemon: &Daemon, holding: &Holding) -> Result<(TestPhone, Line)> {
     Ok((phone, line))
 }
 
-/// The last word before a restart waits for the phone's stream no longer
-/// than any write to a phone: a stream held for good leaves it closed, as
-/// the restart says, once that time is up.
+/// The last word before a restart waits only so long for the phone's stream:
+/// one held for good leaves it closed, as the restart says, once that time is
+/// up.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_last_word_waits_for_a_held_stream_no_longer_than_any_write() -> Result<()> {
+async fn the_last_word_does_not_wait_for_ever_for_a_held_stream() -> Result<()> {
     let holding = Holding::default();
     let daemon = Daemon::build(None, Arc::new(holding.clone())).await?;
     let (_phone, line) = held(&daemon, &holding).await?;
@@ -1099,6 +1099,59 @@ async fn the_last_word_waits_for_a_held_stream_no_longer_than_any_write() -> Res
             .tell_all_then_close(&settings, &Close::restarting()),
     )
     .await;
+    assert_eq!(line.closed().await.0, Close::restarting().code.get());
+    Ok(())
+}
+
+/// What every phone is told as one is just being welcomed comes after its
+/// welcome: an app takes nothing before that.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_word_comes_after_a_welcome_on_its_way() -> Result<()> {
+    let daemon = Daemon::new().await?;
+    let phone = TestPhone::new().await?;
+    daemon.pair(&phone.key)?;
+    let (reached, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *daemon.protocol.before_join.lock() = Some((reached.clone(), resume.clone()));
+    let mut line = phone.connect(&daemon, None).await?;
+    within(reached.notified()).await;
+    // Between its listing and its welcome, the daemon looks the phone up again.
+    let (held, holds) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let core = daemon.core.clone();
+    let holder = std::thread::spawn(move || {
+        let _store = core.state.store.lock();
+        held.send(()).unwrap();
+        let _ = released.recv();
+    });
+    holds.recv()?;
+    resume.notify_one();
+    within(async {
+        while daemon.protocol.lines().devices().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    let settings = DaemonControl::Settings {
+        relays: Vec::new(),
+        lookup: "none".into(),
+        addrs: vec!["127.0.0.1:1".into()],
+    };
+    let protocol = daemon.protocol.clone();
+    let told = tokio::spawn(async move {
+        protocol
+            .lines()
+            .tell_all_then_close(&settings, &Close::restarting())
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(release);
+    holder.join().unwrap();
+    line.welcome().await?;
+    assert!(matches!(
+        line.daemon().await?,
+        DaemonControl::Settings { .. }
+    ));
+    within(told).await?;
     assert_eq!(line.closed().await.0, Close::restarting().code.get());
     Ok(())
 }
@@ -1153,5 +1206,47 @@ async fn a_change_of_direct_addresses_reaches_the_phone() -> Result<()> {
             break;
         }
     }
+    Ok(())
+}
+
+/// A phone keeps what it is told, so it never hears that there is no way to
+/// reach this computer: it is asked to try again until there is one, and once
+/// it is welcomed, such a change is kept from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_is_never_told_that_nothing_leads_here() -> Result<()> {
+    let daemon = Daemon::new().await?;
+    let phone = TestPhone::new().await?;
+    daemon.pair(&phone.key)?;
+    let tell = |relays: &[&str], addrs: &[&str]| {
+        daemon.reach.send_modify(|reach| {
+            // It says only which relay the computer is on: without one, nothing.
+            reach.lookup = "public".into();
+            reach.relays = relays.iter().map(ToString::to_string).collect();
+            reach.addrs = addrs.iter().map(ToString::to_string).collect();
+        });
+    };
+    tell(&[], &[]);
+    let early = phone.connect(&daemon, None).await?;
+    assert_eq!(early.closed().await, (1011, "retry".into()));
+    assert!(
+        daemon.protocol.lines().devices().is_empty(),
+        "listed as connected"
+    );
+    tell(&[], &["127.0.0.1:1"]);
+    let mut line = phone.connect(&daemon, None).await?;
+    line.welcome().await?;
+    // Its session runs, and with it the pushes.
+    line.ping(1).await?;
+    tell(&[], &[]);
+    // Long enough for the blank one to be seen, and sent if it were.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tell(&["https://relay.example.com/"], &[]);
+    let told = loop {
+        if let DaemonControl::Settings { relays, addrs, .. } = line.daemon().await? {
+            break (relays, addrs);
+        }
+    };
+    assert_eq!(told.0, ["https://relay.example.com/"]);
+    assert!(told.1.is_empty(), "a relay alone is enough to be told");
     Ok(())
 }

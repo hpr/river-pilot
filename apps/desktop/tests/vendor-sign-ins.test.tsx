@@ -66,7 +66,11 @@ const claude: SignInConfig = {
     token: 'https://platform.claude.com/v1/oauth/token',
   },
 };
-const own: SignInConfig = { name: 'Svc', issuer: 'https://auth.example/svc', clientId: 'river-pilot' };
+const own: SignInConfig = {
+  name: 'Svc',
+  issuer: 'https://auth.example/svc',
+  clientId: 'river-pilot',
+};
 
 const provider = (id: string, preset: string, account: string): ProviderConfig => ({
   id,
@@ -166,7 +170,10 @@ it('offers no vendor sign-in the desktop leaves out, though its host offers it',
     ['claude', 'This build of River Pilot can’t sign in to it'],
     ['claude-2', 'This build of River Pilot can’t sign in to it'],
   ]);
+  // Each opens on a page of its own, from the list.
   const open = async (id: string) => {
+    const back = container.querySelector<HTMLElement>('[aria-label="Back to Providers"]');
+    if (back) await click(back);
     await click(container.querySelector<HTMLElement>(`[data-provider="${id}"] .provider-summary`)!);
     return container.querySelector(`[data-provider="${id}"]`)!.textContent;
   };

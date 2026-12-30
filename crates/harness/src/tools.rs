@@ -12,7 +12,21 @@ use crate::{
 
 pub const DEFAULT_MAX_OUTPUT: usize = 20_000;
 pub const MAX_OUTPUT: usize = 200_000;
+pub const CELL_MAX_OUTPUT: usize = 20 * 1024 * 1024;
+pub const EXEC_MAX_SOURCE_BYTES: usize = 1024 * 1024;
+pub const EXEC_DEFAULT_MAX_OUTPUT: usize = 40_000;
 pub const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 600;
+
+pub const CODE_MODE_TOP_LEVEL: [&str; 8] = [
+    "exec",
+    "bash",
+    "read_file",
+    "edit_file",
+    "write_file",
+    "ask_question",
+    "notify_user",
+    "cancel_tool",
+];
 
 #[derive(Clone, Debug)]
 pub struct Spec {
@@ -39,6 +53,15 @@ impl Spec {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
+    Exec {
+        code: String,
+        #[serde(default)]
+        description: Option<String>,
+        max_output: usize,
+    },
+    CancelTool {
+        call_id: String,
+    },
     Shell {
         command: String,
         max_output: usize,
@@ -82,7 +105,9 @@ impl Operation {
             | Operation::ViewImage { path } => vec![path],
             Operation::EditFile { edits } => edits.iter_mut().map(|edit| &mut edit.path).collect(),
             Operation::Search(args) => args.paths.iter_mut().collect(),
-            Operation::Shell { .. }
+            Operation::Exec { .. }
+            | Operation::CancelTool { .. }
+            | Operation::Shell { .. }
             | Operation::SkillUse { .. }
             | Operation::Compact
             | Operation::Host { .. } => Vec::new(),
@@ -98,7 +123,9 @@ impl Operation {
             | Operation::ViewImage { path } => names(path),
             Operation::EditFile { edits } => edits.iter().any(|edit| names(&edit.path)),
             Operation::Search(args) => args.paths.iter().any(names),
-            Operation::Shell { .. }
+            Operation::Exec { .. }
+            | Operation::CancelTool { .. }
+            | Operation::Shell { .. }
             | Operation::SkillUse { .. }
             | Operation::Compact
             | Operation::Host { .. } => false,
@@ -143,6 +170,12 @@ pub enum Effect {
     SkillRead {
         path: String,
     },
+    ExecTrace {
+        call_id: String,
+        entries: Vec<crate::code_mode::ExecTraceEntry>,
+        #[serde(default)]
+        raw_nested_output_bytes: u64,
+    },
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -152,6 +185,8 @@ pub struct Outcome {
     pub is_error: bool,
     #[serde(default, with = "image_base64")]
     pub image: Option<(String, Vec<u8>)>,
+    #[serde(skip)]
+    pub extra_images: Vec<(String, Vec<u8>)>,
     #[serde(default)]
     pub effects: Vec<Effect>,
 }
@@ -460,6 +495,23 @@ struct SkillUseArgs {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ExecArgs {
+    /// JavaScript ES module source to execute in an isolated QuickJS subprocess.
+    code: String,
+    /// Five to ten words saying what the script does, shown as the run title and in running-call placeholders.
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CancelToolArgs {
+    /// The `call_id` of one of this thread's own currently running tool calls.
+    call_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct CompactArgs {}
 
 /// `T`'s JSON Schema as a tool's parameters: subschemas inline rather than
@@ -661,6 +713,12 @@ pub fn builtin_specs() -> Vec<Spec> {
             parameters: parameters_of::<SkillUseArgs>(),
             class: Class::Read,
         },
+        Spec {
+            name: "cancel_tool".into(),
+            description: "Cancel one of this thread's own currently running tool calls by its call_id (as shown in the running-call placeholder).".into(),
+            parameters: parameters_of::<CancelToolArgs>(),
+            class: Class::Read,
+        },
     ]
 }
 
@@ -677,7 +735,44 @@ pub fn available(host: &dyn Host, read_only: bool) -> Vec<Spec> {
         .collect()
 }
 
-const READ_ONLY_BUILTINS: [&str; 5] = ["search", "read_file", "view_image", "compact", "skill_use"];
+/// Returns `(top_level_specs, cell_specs)` for a session. When `code_mode` is
+/// false, `top_level_specs` is the full tool set and `cell_specs` is empty.
+/// When `code_mode` is true, `top_level_specs` is the minimal RISC surface
+/// (`exec` + local primitives + `ask_question`, `notify_user`, `cancel_tool`)
+/// and `cell_specs` holds every available tool callable via `tools.*`.
+pub fn available_for_mode(
+    host: &dyn Host,
+    read_only: bool,
+    code_mode: bool,
+) -> (Vec<Spec>, Vec<Spec>) {
+    let all = available(host, read_only);
+    if !code_mode {
+        return (all, Vec::new());
+    }
+    let catalog = crate::code_mode::build_tool_catalog(&all);
+    let exec_spec = Spec {
+        name: "exec".into(),
+        description: crate::code_mode::exec_description(&CODE_MODE_TOP_LEVEL, &catalog),
+        parameters: parameters_of::<ExecArgs>(),
+        class: Class::Read,
+    };
+    let mut top = vec![exec_spec];
+    top.extend(
+        all.iter()
+            .filter(|spec| CODE_MODE_TOP_LEVEL.contains(&spec.name.as_str()))
+            .cloned(),
+    );
+    (top, all)
+}
+
+const READ_ONLY_BUILTINS: [&str; 6] = [
+    "search",
+    "read_file",
+    "view_image",
+    "compact",
+    "skill_use",
+    "cancel_tool",
+];
 
 /// Whether `path` resolves, through symlinks, inside `root`.
 fn inside(root: &std::path::Path, path: &std::path::Path) -> bool {
@@ -729,7 +824,11 @@ pub fn confine(cwd: &std::path::Path, operation: &Operation) -> Result<(), Strin
     let paths: Vec<&str> = match operation {
         Operation::ReadFile { path, .. } | Operation::ViewImage { path } => vec![path.as_str()],
         Operation::Search(args) => args.paths.iter().map(String::as_str).collect(),
-        Operation::Compact | Operation::Host { .. } | Operation::SkillUse { .. } => {
+        Operation::Exec { .. }
+        | Operation::CancelTool { .. }
+        | Operation::Compact
+        | Operation::Host { .. }
+        | Operation::SkillUse { .. } => {
             return Ok(());
         }
         Operation::Shell { .. } | Operation::EditFile { .. } | Operation::WriteFile { .. } => {
@@ -779,7 +878,11 @@ pub fn confine_workspace(cwd: &std::path::Path, operation: &Operation) -> Result
             Ok(())
         }
         Operation::WriteFile { path, .. } => check_confined_write(&root, cwd, path),
-        Operation::Compact | Operation::Host { .. } | Operation::SkillUse { .. } => Ok(()),
+        Operation::Exec { .. }
+        | Operation::CancelTool { .. }
+        | Operation::Compact
+        | Operation::Host { .. }
+        | Operation::SkillUse { .. } => Ok(()),
         Operation::Shell { .. } => {
             Err("shell commands are not permitted in a workspace-confined session".to_owned())
         }
@@ -845,6 +948,15 @@ pub fn translate(
     name: &str,
     arguments: &str,
 ) -> Result<(Operation, Class), String> {
+    translate_with_mode(specs, name, arguments, false)
+}
+
+pub fn translate_with_mode(
+    specs: &[Spec],
+    name: &str,
+    arguments: &str,
+    in_cell: bool,
+) -> Result<(Operation, Class), String> {
     let spec = specs
         .iter()
         .find(|spec| spec.name == name)
@@ -857,12 +969,38 @@ pub fn translate(
     };
     let decode = |e: serde_json::Error| format!("{name}: invalid arguments: {e}");
     let operation = match name {
+        "exec" => {
+            let args: ExecArgs = serde_json::from_value(value).map_err(decode)?;
+            if args.code.len() > EXEC_MAX_SOURCE_BYTES {
+                return Err(format!(
+                    "exec: source ({} bytes) exceeds limit ({EXEC_MAX_SOURCE_BYTES} bytes)",
+                    args.code.len()
+                ));
+            }
+            Operation::Exec {
+                code: args.code,
+                description: args.description,
+                max_output: EXEC_DEFAULT_MAX_OUTPUT,
+            }
+        }
+        "cancel_tool" => {
+            let args: CancelToolArgs = serde_json::from_value(value).map_err(decode)?;
+            if args.call_id.trim().is_empty() {
+                return Err("cancel_tool: call_id must not be empty".to_owned());
+            }
+            Operation::CancelTool {
+                call_id: args.call_id,
+            }
+        }
         "bash" => {
             let args: BashArgs = serde_json::from_value(value).map_err(decode)?;
-            let max_output = args
-                .max_output_length
-                .unwrap_or(DEFAULT_MAX_OUTPUT)
-                .clamp(1, MAX_OUTPUT);
+            let cap = if in_cell { CELL_MAX_OUTPUT } else { MAX_OUTPUT };
+            let default_max = if in_cell {
+                CELL_MAX_OUTPUT
+            } else {
+                DEFAULT_MAX_OUTPUT
+            };
+            let max_output = args.max_output_length.unwrap_or(default_max).clamp(1, cap);
             Operation::Shell {
                 command: args.command,
                 max_output,
@@ -879,9 +1017,17 @@ pub fn translate(
                 path: args.path,
                 offset: args.offset.unwrap_or(1).max(1),
                 byte_offset: args.byte_offset,
-                limit: args.limit.unwrap_or(2000).max(1),
-                // Keep the continuation cursor inside the coordinator's output budget.
-                max_output: DEFAULT_MAX_OUTPUT - 512,
+                limit: args
+                    .limit
+                    .unwrap_or(if in_cell { usize::MAX } else { 2000 })
+                    .max(1),
+                // Top-level reads keep the continuation cursor inside the coordinator's
+                // output budget; in-cell reads deliver up to CELL_MAX_OUTPUT to JS RAM.
+                max_output: if in_cell {
+                    CELL_MAX_OUTPUT
+                } else {
+                    DEFAULT_MAX_OUTPUT - 512
+                },
             }
         }
         // Without `edits`, the single-edit form decodes as it always has; a
@@ -1160,6 +1306,7 @@ mod tests {
                 "view_image",
                 "compact",
                 "skill_use",
+                "cancel_tool",
                 "commit"
             ]
         );

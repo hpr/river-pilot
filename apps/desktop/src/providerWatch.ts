@@ -59,6 +59,7 @@ export function unlistenAll(stops: readonly Promise<() => void>[], label?: strin
 export interface ProviderStoreOptions<T extends ProviderSnapshotEntry> {
   label: string;
   method: string;
+  /** Read with this when the owner asked. A daemon older than it is read with `method`. */
   forceMethod?: string;
   pollMs: number;
   visibilityStaleMs: number;
@@ -66,7 +67,13 @@ export interface ProviderStoreOptions<T extends ProviderSnapshotEntry> {
   requireWatching?: boolean;
   filterUnknownSignIn?: boolean;
   forceOnSignIn?: boolean;
+  /** Reads as the owner asking would while an account it should hold is missing. */
+  forceWhenMissing?: boolean;
+  /** Also while this says so. */
+  forceWhile?: () => boolean;
   clearOnStop?: boolean;
+  /** Brings back what it last read of an account that cannot be read after a stop or a resync. */
+  keepHeld?: boolean;
   listenResync?: boolean;
   listenChatgpt?: boolean;
   parseRead(raw: unknown): ProviderReadResult<T>;
@@ -92,12 +99,19 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
   let current: T[] | undefined;
   const listeners = new Set<() => void>();
   const byAccount = new Map<string, T>();
+  /**
+   * What was last read of each account before a stop or a resync, until it is read again. It may be
+   * someone else's by now, so none of it shows before a read names the same sign-in: no two have
+   * the same number.
+   */
+  const aside = new Map<string, T>();
   const configuredAccounts = new Set<string>();
   let configuredKnown = false;
   const seenSignIn = new Map<string, number>();
   let loading: Promise<void> | undefined;
   let pendingAgain = false;
   let pendingForce = false;
+  let forceUnknown = false;
   let generation = 0;
   let lastRefreshedAt = 0;
   let turnTimer: ReturnType<typeof setTimeout> | undefined;
@@ -146,6 +160,10 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
     }
   };
 
+  const setAside = () => {
+    if (options.keepHeld) for (const [account, held] of byAccount) aside.set(account, held);
+  };
+
   const clearConfigured = () => {
     configuredAccounts.clear();
     configuredKnown = false;
@@ -166,6 +184,9 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
     }
     for (const [account, signIn] of Object.entries(read.transient)) {
       if (configured.has(account) && signIn > 0) seenSignIn.set(account, signIn);
+      // Below, one of another sign-in is dropped, like any other that is held.
+      const kept = aside.get(account);
+      if (kept && !byAccount.has(account)) byAccount.set(account, kept);
     }
     for (const [account, held] of [...byAccount.entries()]) {
       if (
@@ -174,26 +195,35 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
       )
         byAccount.delete(account);
     }
+    // One that was read, and has no billing, has nothing to come back.
+    for (const account of [...aside.keys()])
+      if (!(account in read.transient)) aside.delete(account);
     lastRefreshedAt = Date.now();
     publish();
   };
 
+  const missing = () =>
+    !configuredKnown ||
+    [...configuredAccounts].some((account) => !byAccount.has(account) || aside.has(account));
+
   const refresh = (force = false): Promise<void> => {
     if (options.requireWatching && !watching) return Promise.resolve();
+    pendingForce ||=
+      force || Boolean((options.forceWhenMissing && missing()) || options.forceWhile?.());
     if (loading) {
       pendingAgain = true;
-      pendingForce = pendingForce || force;
       return loading;
     }
-    let useForce = force;
     loading = (async () => {
       try {
         do {
           if (options.requireWatching && !watching) break;
           pendingAgain = false;
-          const method = useForce && options.forceMethod ? options.forceMethod : options.method;
+          const useForce = pendingForce;
+          pendingForce = false;
+          const method =
+            useForce && options.forceMethod && !forceUnknown ? options.forceMethod : options.method;
           const params = watching?.params?.(useForce) ?? {};
-          useForce = false;
           const readGen = generation;
           try {
             const answer = await backend<unknown>(method, params);
@@ -207,6 +237,11 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
               continue;
             }
             if (/Unknown backend operation/.test(String(error))) {
+              if (method !== options.method) {
+                forceUnknown = true;
+                pendingAgain = true;
+                continue;
+              }
               configuredAccounts.clear();
               configuredKnown = false;
               byAccount.clear();
@@ -215,10 +250,6 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
               console.debug(`${method} skipped:`, error);
               if (!current) publish();
             }
-          }
-          if (pendingAgain && pendingForce) {
-            useForce = true;
-            pendingForce = false;
           }
         } while (pendingAgain && (!options.requireWatching || watching));
       } finally {
@@ -230,6 +261,24 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
       }
     })();
     return loading;
+  };
+
+  /** Shows an account as `apply` leaves it, if it is held under that sign-in, until it is read. */
+  const patch = (account: string, signIn: number, apply: (held: T) => T) => {
+    const from = byAccount.has(account) ? byAccount : aside;
+    const held = from.get(account);
+    if (held?.signIn !== signIn) return;
+    from.set(account, apply(held));
+    if (from === byAccount) publish();
+  };
+
+  /** Patches an account, and reads it again. */
+  const reread = async (account: string, signIn: number, apply: (held: T) => T): Promise<void> => {
+    // A read under way may have left before the change did: it is made again, also for an
+    // account that is only now being read, as one is when Settings opens again.
+    generation++;
+    patch(account, signIn, apply);
+    await refresh(true);
   };
 
   const handleSignInEvent = (payload: SignInEvent) => {
@@ -263,7 +312,10 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
   };
 
   const handleResync = () => {
+    // It may be a newer daemon that answers now.
+    forceUnknown = false;
     clearConfigured();
+    setAside();
     invalidate();
     void refresh(false);
   };
@@ -289,6 +341,7 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
     unlistenAll(active.stops, options.label);
     options.onWatchStop?.();
     if (options.clearOnStop) {
+      setAside();
       byAccount.clear();
       clearConfigured();
       current = undefined;
@@ -361,11 +414,13 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
     stopWatching();
     clearTurnTimer();
     byAccount.clear();
+    aside.clear();
     clearConfigured();
     current = undefined;
     loading = undefined;
     pendingAgain = false;
     pendingForce = false;
+    forceUnknown = false;
     generation = 0;
     lastRefreshedAt = 0;
     if (options.clearListenersOnReset) listeners.clear();
@@ -377,6 +432,8 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
     snapshot,
     watch,
     refresh,
+    patch,
+    reread,
     getAccount: (account: string) => byAccount.get(account),
     isWatching: () => watching !== undefined,
     resetForTest,

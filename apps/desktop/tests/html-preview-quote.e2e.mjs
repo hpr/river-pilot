@@ -282,6 +282,27 @@ describe('Quote selection in an HTML preview', () => {
     await pressQuote();
     assert.equal(await composer.getValue(), QUOTED, 'nothing selected, nothing quoted');
 
+    // Escape there reaches the window's listeners, with what tells an input method's own press.
+    await browser.execute(() => {
+      window.__escape = undefined;
+      const heard = ({ key, keyCode, isComposing }) => {
+        window.__escape = { key, keyCode, isComposing };
+      };
+      window.addEventListener('keydown', heard, { capture: true, once: true });
+    });
+    await send({ kind: 'key', key: 'Escape', ctrl: false, shift: false });
+    await browser.waitUntil(() => browser.execute(() => window.__escape !== undefined), {
+      timeoutMsg: 'the window never heard the Escape pressed in the page',
+    });
+    assert.deepEqual(await browser.execute(() => window.__escape), {
+      key: 'Escape',
+      keyCode: 27,
+      isComposing: false,
+    });
+    await browser.execute(() => {
+      window.__windowKeys = [];
+    });
+
     // A selection within one block quotes on its own line after the first quote.
     const start = await point('untouchedStart');
     const end = await point('paragraphEnd');

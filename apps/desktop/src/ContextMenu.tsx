@@ -1,5 +1,6 @@
 import { type ReactNode, type RefObject, useLayoutEffect, useRef } from 'react';
 import { focusPopup } from './inputModality';
+import { raise } from './topLayer';
 
 const EDGE = 8;
 
@@ -18,6 +19,7 @@ export function ContextMenu({
   label,
   tabIndex,
   focusOnOpen,
+  onEscape,
   activeDescendant,
   children,
 }: {
@@ -30,11 +32,13 @@ export function ContextMenu({
   tabIndex?: number;
   /** Simple status menus use default focus and arrow navigation. Other menus own their keys. */
   focusOnOpen?: boolean;
+  onEscape?(): void;
   activeDescendant?: string;
   children: ReactNode;
 }) {
   const own = useRef<HTMLDivElement>(null);
   const menu = ref ?? own;
+  useLayoutEffect(() => raise(menu.current), [menu]);
   useLayoutEffect(() => {
     if (!focusOnOpen) return;
     const element = menu.current!;
@@ -65,8 +69,15 @@ export function ContextMenu({
       onKeyDown={
         focusOnOpen
           ? (event) => {
+              if (event.defaultPrevented) return;
+              if (event.key === 'Escape' && onEscape) {
+                event.preventDefault();
+                event.stopPropagation();
+                onEscape();
+                return;
+              }
               const direction = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
-              if (!direction || event.defaultPrevented) return;
+              if (!direction) return;
               const items = [
                 ...event.currentTarget.querySelectorAll<HTMLElement>(
                   'button:not(:disabled), a[href]',

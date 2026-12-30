@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
 use tokio::{
     sync::{Notify, mpsc},
-    time::{Instant, MissedTickBehavior, interval, interval_at},
+    time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until},
 };
 use tracing::warn;
 
@@ -40,6 +40,9 @@ use crate::{
 };
 
 const SIDEBAR_FLUSH: Duration = Duration::from_millis(250);
+/// How long bursts of `river-pilot-changed` signals are coalesced before
+/// prompting connected phones to refresh their dashboard.
+const CHANGED_COALESCE: Duration = Duration::from_secs(2);
 /// How often the feed looks for a newer `sync` head to announce.
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(1);
 /// How often the head is announced again although it has not moved, so a
@@ -133,10 +136,20 @@ impl Sink {
     }
 }
 
+#[derive(Default)]
+struct PendingChanged {
+    own: Option<(Value, Instant)>,
+    peers: HashMap<String, (Value, Instant)>,
+    last_own_gen: Option<u64>,
+}
+
 pub struct Feed {
     sinks: Mutex<HashMap<u64, Arc<Sink>>>,
     /// The sidebar changes not yet sent, while any transport subscribes.
     sidebar: TimedMutex<Option<SidebarChanges>>,
+    changed: Mutex<PendingChanged>,
+    changed_coalesce: Duration,
+    changed_wake: Notify,
     next: AtomicU64,
     /// A sink started watching: the feed's timers start, and its next
     /// head goes out even if the head has not moved.
@@ -155,9 +168,20 @@ pub struct Subscription {
 impl Subscription {
     /// Sets whether a phone watches through this transport.
     pub fn watch(&self, watching: bool) {
-        let was = self.sink.watching.swap(watching, Ordering::Relaxed);
-        if watching && !was {
-            self.feed.repeat_head.store(true, Ordering::Relaxed);
+        let wake = {
+            let sinks = self.feed.sinks.lock();
+            let was = self.sink.watching.swap(watching, Ordering::Relaxed);
+            if watching && !was {
+                self.feed.repeat_head.store(true, Ordering::Relaxed);
+                true
+            } else {
+                if !watching && was && !any_watching(&sinks) {
+                    self.feed.clear_changed_locked();
+                }
+                false
+            }
+        };
+        if wake {
             self.feed.wake.notify_one();
         }
     }
@@ -186,7 +210,16 @@ impl Drop for Subscription {
         if sinks.is_empty() {
             *self.feed.sidebar.lock() = None;
         }
+        if !any_watching(&sinks) {
+            self.feed.clear_changed_locked();
+        }
     }
+}
+
+fn any_watching(sinks: &HashMap<u64, Arc<Sink>>) -> bool {
+    sinks
+        .values()
+        .any(|sink| sink.watching.load(Ordering::Relaxed))
 }
 
 /// The event that tells a phone to call `needs` again; it carries nothing.
@@ -194,9 +227,16 @@ pub const NEEDS_CHANGED: &str = "river-pilot-needs-changed";
 
 impl Feed {
     pub(crate) fn new() -> Self {
+        Self::with_changed_coalesce(CHANGED_COALESCE)
+    }
+
+    pub(crate) fn with_changed_coalesce(changed_coalesce: Duration) -> Self {
         Self {
             sinks: Mutex::new(HashMap::new()),
             sidebar: TimedMutex::new(None),
+            changed: Mutex::new(PendingChanged::default()),
+            changed_coalesce,
+            changed_wake: Notify::new(),
             next: AtomicU64::new(0),
             wake: Notify::new(),
             repeat_head: AtomicBool::new(false),
@@ -341,10 +381,178 @@ impl Feed {
     }
 
     pub(crate) fn forward(&self, name: &str, payload: &Value) {
-        if FORWARDED_EVENTS.contains(&name) {
+        if name == "river-pilot-changed" {
+            self.queue_changed(None, payload);
+        } else if FORWARDED_EVENTS.contains(&name) {
             self.send_to_phones(name, payload);
         } else if name == "river-pilot-needs-human" {
             self.send_to_phones(NEEDS_CHANGED, &json!({}));
+        }
+    }
+
+    fn queue_changed(&self, peer_host: Option<&str>, payload: &Value) {
+        let newly_scheduled = {
+            let sinks = self.sinks.lock();
+            let watching = match peer_host {
+                None => any_watching(&sinks),
+                Some(_) => sinks
+                    .values()
+                    .any(|sink| sink.proxy.is_some() && sink.watching.load(Ordering::Relaxed)),
+            };
+            if !watching {
+                return;
+            }
+            let now = Instant::now();
+            let mut changed = self.changed.lock();
+            match peer_host {
+                None => match &mut changed.own {
+                    Some((existing, _)) => {
+                        *existing = payload.clone();
+                        false
+                    }
+                    None => {
+                        changed.own = Some((payload.clone(), now + self.changed_coalesce));
+                        true
+                    }
+                },
+                Some(host) => match changed.peers.get_mut(host) {
+                    Some((existing, _)) => {
+                        *existing = payload.clone();
+                        false
+                    }
+                    None => {
+                        changed.peers.insert(
+                            host.to_owned(),
+                            (payload.clone(), now + self.changed_coalesce),
+                        );
+                        true
+                    }
+                },
+            }
+        };
+        if newly_scheduled {
+            self.changed_wake.notify_one();
+        }
+    }
+
+    fn next_changed_due(&self) -> Option<Instant> {
+        let changed = self.changed.lock();
+        changed
+            .own
+            .as_ref()
+            .map(|(_, due)| *due)
+            .into_iter()
+            .chain(changed.peers.values().map(|(_, due)| *due))
+            .min()
+    }
+
+    /// Clears coalesced state; callers linearizing with sink membership hold
+    /// `self.sinks` first (strict `sinks -> changed` lock order).
+    fn clear_changed_locked(&self) {
+        let mut changed = self.changed.lock();
+        changed.own = None;
+        changed.peers.clear();
+        changed.last_own_gen = None;
+    }
+
+    fn clear_changed_if_unwatched(&self) -> bool {
+        let sinks = self.sinks.lock();
+        if any_watching(&sinks) {
+            return false;
+        }
+        self.clear_changed_locked();
+        true
+    }
+
+    fn seed_own_dashboard_gen(&self, core: &Core) {
+        let needs_seed = {
+            let changed = self.changed.lock();
+            changed.last_own_gen.is_none() && changed.own.is_none()
+        };
+        if !needs_seed {
+            return;
+        }
+        if let Ok(generation) = core
+            .state
+            .dashboard_cache
+            .generation(&core.state.reader.lock())
+        {
+            let sinks = self.sinks.lock();
+            if any_watching(&sinks) {
+                let mut changed = self.changed.lock();
+                if changed.last_own_gen.is_none() && changed.own.is_none() {
+                    changed.last_own_gen = Some(generation);
+                }
+            }
+        }
+    }
+
+    /// Flushes any due coalesced `river-pilot-changed` signals. For this host,
+    /// suppresses signals when no table read by `mobile_dashboard` changed
+    /// since the last delivered generation.
+    pub(crate) fn flush_changed(&self, core: &Core, now: Instant) {
+        let (own, prev_gen, peers) = {
+            let mut changed = self.changed.lock();
+            let own = changed
+                .own
+                .take_if(|(_, due)| *due <= now)
+                .map(|(payload, _)| payload);
+            let prev_gen = changed.last_own_gen;
+            let mut due_peers = Vec::new();
+            changed.peers.retain(|host, (payload, due)| {
+                if *due <= now {
+                    due_peers.push((host.clone(), payload.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            (own, prev_gen, due_peers)
+        };
+        if let Some(payload) = own {
+            match core
+                .state
+                .dashboard_cache
+                .generation(&core.state.reader.lock())
+            {
+                Ok(generation) => {
+                    let still_watching = {
+                        let sinks = self.sinks.lock();
+                        if any_watching(&sinks) {
+                            self.changed.lock().last_own_gen = Some(generation);
+                            true
+                        } else {
+                            self.clear_changed_locked();
+                            false
+                        }
+                    };
+                    if still_watching && prev_gen != Some(generation) {
+                        self.send_to_phones("river-pilot-changed", &payload);
+                    }
+                }
+                Err(error) => {
+                    warn!(%error, "reading dashboard generation; forwarding changed event");
+                    self.send_to_phones("river-pilot-changed", &payload);
+                }
+            }
+        }
+        if !peers.is_empty() {
+            let sinks: Vec<Arc<Sink>> = self
+                .watching()
+                .into_iter()
+                .filter(|sink| sink.proxy.is_some())
+                .collect();
+            for (host, payload) in peers {
+                let body = for_phone("river-pilot-changed", &payload);
+                match serde_json::value::to_raw_value(&body) {
+                    Ok(raw) => {
+                        for sink in &sinks {
+                            sink.queue_for_host(&host, "river-pilot-changed", &raw);
+                        }
+                    }
+                    Err(error) => warn!(%error, "encoding coalesced peer changed event"),
+                }
+            }
         }
     }
 
@@ -386,6 +594,10 @@ impl Feed {
             && let Some(item_tid) = payload["item"]["threadId"].as_str()
             && !is_owned(item_tid)
         {
+            return;
+        }
+        if name == "river-pilot-changed" {
+            self.queue_changed(Some(host), payload);
             return;
         }
         let send_name = if name == "river-pilot-needs-human" {
@@ -501,13 +713,30 @@ impl Feed {
                 return;
             }
             let wake = self.wake.notified();
-            if !self.anyone_watching() {
+            if self.clear_changed_if_unwatched() {
                 announcer = crate::sync::Announcer::default();
                 wake.await;
             } else {
+                self.seed_own_dashboard_gen(&core);
+                let next_changed = self.next_changed_due();
+                let changed_wake = self.changed_wake.notified();
                 tokio::select! {
                     _ = sidebar_flush.tick() => {
                         self.flush_sidebar();
+                        continue;
+                    }
+                    _ = async {
+                        if let Some(due) = next_changed {
+                            sleep_until(due).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        self.flush_changed(&core, Instant::now());
+                        continue;
+                    }
+                    () = changed_wake => {
+                        self.flush_changed(&core, Instant::now());
                         continue;
                     }
                     _ = announce.tick() => {}
@@ -524,6 +753,7 @@ impl Feed {
             // A transport that starts watching hears the head at once, not
             // at the next tick.
             if self.anyone_watching() {
+                self.seed_own_dashboard_gen(&core);
                 self.announce(&mut announcer, &core.state.reader.lock().conn);
             }
         }

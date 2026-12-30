@@ -16,8 +16,9 @@ costs money, or touches production.
 ## Setup
 
 1. Call `persist { "enabled": true }` and
-   `watch { op: "subscribe", scope: "warp" }`. Workers' settled states arrive
-   as `kind: "watch"` peer events; do not poll with `warp wait` loops.
+   `watch { op: "subscribe", scope: "warp", events: [...] }`, naming in
+   `events` only the digests you act on. Workers' settled states arrive as
+   `kind: "watch"` peer events; do not poll with `warp wait` loops.
 2. Record the integration branch, caller's thread ID if there is one,
    applicable user grant, and each worker's goal, branch, worktree, owned
    files, validation, and next gate in the scratchpad.

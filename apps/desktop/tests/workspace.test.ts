@@ -161,7 +161,13 @@ describe('file buffers', () => {
     expect(recoverFileDraft('/full-storage', unavailable)).toEqual(buffer);
     expect(unsavedDraftErrors.has('/full-storage')).toBe(true);
     const saved = savedDocument(buffer, document('my edits'));
-    expect(preserveFileDraft('/full-storage', saved, { setItem() {}, removeItem() {} })).toBe('');
+    expect(
+      preserveFileDraft('/full-storage', saved, {
+        getItem: () => null,
+        setItem() {},
+        removeItem() {},
+      }),
+    ).toBe('');
     expect(recoverFileDraft('/full-storage', unavailable)).toBeUndefined();
     expect(unsavedDraftErrors.has('/full-storage')).toBe(false);
   });

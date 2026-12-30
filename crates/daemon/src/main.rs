@@ -14,5 +14,6 @@ fn main() -> Result<std::process::ExitCode> {
     river_pilot_daemon::panic_hook::install();
     // A tool command's own parent, or a binary whose tools run under one.
     river_pilot_harness::tool_parent::run_or_enable();
+    river_pilot_harness::code_mode::run_if_worker();
     river_pilot_daemon::main()
 }

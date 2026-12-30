@@ -39,7 +39,13 @@ import {
   type FileDocument,
 } from './fileBuffer';
 
-import { preserveFileDraft, recoverFileDraft, unsavedDraftErrors } from './fileDrafts';
+import {
+  heldFileDraft,
+  moveOtherFileDrafts,
+  preserveFileDraft,
+  recoverFileDraft,
+  unsavedDraftErrors,
+} from './fileDrafts';
 import {
   beginDocumentCacheRequest,
   deleteCachedDocument,
@@ -67,6 +73,7 @@ import { ContentContextMenu, type ContentContextMenuHandle } from './ContentCont
 import { copyRichSelection, elementRichHtml, markdownToRichHtml } from './richCopy';
 import { KeyConfig, pressed } from './keys';
 import { useKeptScroll } from './keptScroll';
+import { NavigationContext } from './navigation';
 import { ranVia, trackCommand } from './usage';
 import { DocumentQuote, quoteInMessage, type QuoteTarget } from './QuoteSelection';
 
@@ -221,7 +228,11 @@ export default function FileEditor({
     !!buffer && (buffer.base.hash !== buffer.disk.hash || buffer.base.path !== buffer.disk.path);
   const loaded = !!buffer;
   const navigated = useRef<number>(undefined);
+  const history = useContext(NavigationContext)?.history;
+  const sourceShown = useRef(showSource);
   useEffect(() => {
+    const switched = showSource !== sourceShown.current;
+    sourceShown.current = showSource;
     if (!active || !loaded) return;
     if (location && location.request !== navigated.current && !previewOnly) {
       if (!showSource) {
@@ -242,11 +253,14 @@ export default function FileEditor({
     }
     if (showSource && editor.current) {
       editor.current.requestMeasure();
-      if (!document.activeElement?.closest('[role="dialog"], dialog[open]')) {
+      // A file the user did not open just now, such as one its thread brought along, stays without the
+      // cursor: the next press of Back would move a line of it instead of going on.
+      const cameAlong = !switched && history?.opened() === false;
+      if (!cameAlong && !document.activeElement?.closest('[role="dialog"], dialog[open]')) {
         editor.current.focus();
       }
     }
-  }, [active, location, loaded, revalidated, showSource, previewOnly, setMode]);
+  }, [active, location, loaded, revalidated, showSource, previewOnly, setMode, history]);
   const notifyDirty = useEffectEvent(dirtyChanged);
   useEffect(() => notifyDirty(dirty), [dirty]);
   const notifyError = useEffectEvent((failed: boolean) => errorChanged?.(failed));
@@ -368,7 +382,7 @@ export default function FileEditor({
   // Saves run one at a time per file, in order, and outlast this view: each
   // reads the stored draft when it starts and records its result there.
   const saving = useDocumentSaves(draftKey, () => {
-    const stored = recoverFileDraft(draftKey, localStorage);
+    const stored = heldFileDraft(draftKey, localStorage);
     if (stored) {
       current.current = stored;
       setBuffer(stored);
@@ -388,7 +402,7 @@ export default function FileEditor({
    * is left takes the new version.
    */
   const writeStored = (overwrite: boolean) => async () => {
-    const submitted = recoverFileDraft(draftKey, localStorage);
+    const submitted = heldFileDraft(draftKey, localStorage);
     if (!submitted || (!submitted.retainText && submitted.text === submitted.base.content)) return;
     // Written even when it matches the version this view last knew: after a
     // failed save, disk may hold another writer's version, which the hash check refuses.
@@ -409,7 +423,7 @@ export default function FileEditor({
         result.document,
         saveCanonicalBefore && isServingCanonicalNow(),
       );
-      const latest = recoverFileDraft(draftKey, localStorage) ?? submitted;
+      const latest = heldFileDraft(draftKey, localStorage) ?? submitted;
       rememberCachedDocument(host, cwd, path, resultDoc, saveTicket);
       if (result.status === 'saved') saveReturned(draftKey, resultDoc);
       // The draft stays for a save still waiting, which needs the new version.
@@ -441,7 +455,7 @@ export default function FileEditor({
    * nothing, and is not counted.
    */
   const save = (overwrite = false) => {
-    const draft = recoverFileDraft(draftKey, localStorage);
+    const draft = heldFileDraft(draftKey, localStorage);
     if (!watching || !draft || (!draft.retainText && draft.text === draft.base.content))
       return false;
     saveNow(draftKey, writeStored(overwrite));
@@ -509,6 +523,7 @@ export default function FileEditor({
       { text: document.content, base: document, disk: document },
       localStorage,
     );
+    moveOtherFileDrafts(draftKey, renamedKey, document.path, localStorage);
     localStorage.setItem(`river-pilot-file-view-${renamedKey}`, mode);
     localStorage.removeItem(`river-pilot-file-view-${draftKey}`);
     renamed(document);

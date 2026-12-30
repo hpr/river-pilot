@@ -326,6 +326,12 @@ pub struct Snapshot {
     pub checks: Vec<Check>,
     /// Required checks that have not reported on the head commit yet.
     pub expected_checks: Vec<String>,
+    /// Why River Pilot could not read which checks are required on `base`, when
+    /// that lookup failed. `None` means the required checks are known (including
+    /// none on a private repository whose GitHub plan does not include branch
+    /// rulesets or protection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_checks_error: Option<String>,
     pub reviews: Vec<Review>,
     pub comments: Vec<Comment>,
     pub threads: Vec<Thread>,
@@ -428,14 +434,252 @@ static REQUIRED_CHECKS: LazyLock<Mutex<RequiredChecksCache>> = LazyLock::new(Def
 
 const REQUIRED_CHECKS_TTL: Duration = Duration::from_secs(300);
 
+pub(crate) struct HttpResponse<'a> {
+    pub(crate) status: Option<u16>,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) body: &'a str,
+}
+
+fn parse_status_line(line: &str) -> Option<u16> {
+    let mut parts = line.split_whitespace();
+    let proto = parts.next()?;
+    if !proto.starts_with("HTTP/") {
+        return None;
+    }
+    let code = parts.next()?;
+    (code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| code.parse::<u16>().ok())
+        .flatten()
+}
+
+/// Splits one HTTP header block from `raw` when its first line is a valid
+/// HTTP status line, returning `(status, headers, remainder)`. Handles
+/// `\r\n`, `\n`, mixed `\n\r\n` / `\r\n\n` (which `gh api -i` emits when a
+/// status line ends in `\n` followed by `\r\n` headers or blank line), and a
+/// header-only or truncated block with no blank separator line.
+fn take_http_block(raw: &str) -> Option<(u16, HashMap<String, String>, &str)> {
+    let bytes = raw.as_bytes();
+    let mut pos = 0;
+    let next_line = |pos: &mut usize| -> Option<&str> {
+        if *pos >= bytes.len() {
+            return None;
+        }
+        let start = *pos;
+        let rel_end = bytes[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(bytes.len() - start);
+        let end = start + rel_end;
+        *pos = (end + 1).min(bytes.len());
+        let line = &raw[start..end];
+        Some(line.strip_suffix('\r').unwrap_or(line))
+    };
+    let first = next_line(&mut pos)?;
+    let status = parse_status_line(first)?;
+    let mut headers = HashMap::new();
+    while let Some(line) = next_line(&mut pos) {
+        if line.is_empty() {
+            return Some((status, headers, &raw[pos..]));
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let key = name.trim().to_ascii_lowercase();
+            let val = value.trim();
+            headers
+                .entry(key)
+                .and_modify(|existing: &mut String| {
+                    existing.push_str(", ");
+                    existing.push_str(val);
+                })
+                .or_insert_with(|| val.to_owned());
+        }
+    }
+    Some((status, headers, ""))
+}
+
+/// Splits `gh api -i` output (status line, headers, blank line, body —
+/// stepping past any intermediate response blocks such as proxy tunnels or
+/// redirects) into status code, lowercased headers, and body. Plain headerless
+/// JSON returns `status: None`, empty headers, and the whole input as `body`.
+pub(crate) fn parse_http_response(raw: &str) -> HttpResponse<'_> {
+    let mut rest = raw.trim_start_matches(['\r', '\n']);
+    let mut status = None;
+    let mut headers = HashMap::new();
+    while let Some((code, block_headers, tail)) = take_http_block(rest) {
+        status = Some(code);
+        headers = block_headers;
+        let next = tail.trim_start_matches(['\r', '\n']);
+        if next.lines().next().and_then(parse_status_line).is_some() {
+            rest = next;
+        } else {
+            rest = tail;
+            break;
+        }
+    }
+    HttpResponse {
+        status,
+        headers,
+        body: rest.trim(),
+    }
+}
+
+/// Extracts the final `(HTTP NNN)` status code from `gh`'s stderr when HTTP
+/// headers and JSON `status` were not captured.
+fn stderr_http_status(stderr: &str) -> Option<u16> {
+    let mut rest = stderr;
+    let mut last = None;
+    while let Some(idx) = rest.find("(HTTP ") {
+        let after = &rest[idx + "(HTTP ".len()..];
+        if let Some(end) = after.find(')') {
+            let code = &after[..end];
+            if code.len() == 3
+                && code.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(parsed) = code.parse::<u16>()
+            {
+                last = Some(parsed);
+            }
+        }
+        rest = after;
+    }
+    last
+}
+
+/// Whether a failed `gh api` response is specifically GitHub's plan-tier
+/// refusal for a feature not included on the repository's plan (such as branch
+/// rulesets on a private repository on GitHub Free).
+///
+/// Inspects GitHub's documented HTTP status, response headers (`X-GitHub-SSO`,
+/// `X-RateLimit-Remaining`, `Retry-After`), and JSON error object (`message`,
+/// `documentation_url`, `status`) so SAML, rate-limit, missing-rights, and 404
+/// responses are never misclassified as "no required checks".
+pub(crate) fn is_plan_limit_refusal(stdout: Option<&str>, stderr: &str) -> bool {
+    let parsed = stdout.map(parse_http_response);
+    let json_body = parsed
+        .as_ref()
+        .and_then(|resp| serde_json::from_str::<Value>(resp.body).ok());
+    let json_status = json_body.as_ref().and_then(|body| {
+        body["status"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .or_else(|| body["status"].as_str().and_then(|s| s.parse::<u16>().ok()))
+    });
+    let status = parsed
+        .as_ref()
+        .and_then(|resp| resp.status)
+        .or(json_status)
+        .or_else(|| stderr_http_status(stderr));
+    if status != Some(403) {
+        return false;
+    }
+
+    if let Some(resp) = &parsed
+        && (resp.headers.contains_key("x-github-sso")
+            || resp.headers.contains_key("retry-after")
+            || resp
+                .headers
+                .get("x-ratelimit-remaining")
+                .is_some_and(|value| value.split(',').any(|part| part.trim() == "0")))
+    {
+        return false;
+    }
+
+    let doc_url = json_body
+        .as_ref()
+        .and_then(|body| body["documentation_url"].as_str())
+        .map(str::to_ascii_lowercase);
+    if let Some(url) = &doc_url
+        && (url.contains("rate-limit")
+            || url.contains("saml")
+            || url.contains("ip-allow-list")
+            || url.contains("authenticating")
+            || url.contains("permission")
+            || url.contains("oauth")
+            || url.contains("personal-access-token"))
+    {
+        return false;
+    }
+
+    // When stdout was captured, require a parsed GitHub JSON error object with
+    // a string `message` field rather than falling back to stderr on HTML/WAF
+    // or truncated bodies.
+    let message = match stdout {
+        Some(_) => match json_body.as_ref().and_then(|body| body["message"].as_str()) {
+            Some(message) => message,
+            None => return false,
+        },
+        None => stderr,
+    };
+    let lower = message.to_ascii_lowercase();
+    if rate_limited(&lower)
+        || rate_limited(stderr)
+        || lower.contains("saml")
+        || lower.contains("ip allow list")
+        || lower.contains("not accessible by")
+        || lower.contains("must have admin rights")
+        || lower.contains("scope")
+    {
+        return false;
+    }
+
+    let feature_gate = lower.contains("enable this feature")
+        || lower.contains("make this repository public")
+        || lower.contains("not available on your")
+        || lower.contains("does not support this feature");
+    let mentions_plan = lower.contains("upgrade to github")
+        || lower.contains("make this repository public")
+        || lower.contains("plan");
+    feature_gate && mentions_plan
+}
+
+/// Single-line, bounded, path-free note stored on `Snapshot.required_checks_error`
+/// when reading rulesets or branch protection failed.
+pub(crate) fn required_checks_note(error: &anyhow::Error) -> String {
+    let what = error.to_string();
+    let has_command_failure = error
+        .chain()
+        .any(|cause| cause.is::<crate::workflow::CommandFailure>());
+    let detail = if has_command_failure {
+        crate::workflow::command_text(error)
+    } else if let Some(missing_gh) = error
+        .chain()
+        .map(ToString::to_string)
+        .find(|frame| frame.starts_with("GitHub CLI (gh) is not installed"))
+    {
+        missing_gh
+    } else {
+        error.root_cause().to_string()
+    };
+    let full = if detail.is_empty() || detail == what {
+        what
+    } else if detail.contains(&what) {
+        detail
+    } else {
+        format!("{what}: {detail}")
+    };
+    clip(&full, 300)
+}
+
 /// The status-check contexts that branch protection and rulesets require on
 /// `base`, cached per repository and branch for five minutes.
+///
+/// On a private repository whose GitHub plan does not include branch rulesets
+/// (GitHub Free), `GET /repos/{owner}/{repo}/rules/branches/{base}` returns a
+/// plan-gated HTTP 403 while `GET /repos/{owner}/{repo}/branches/{base}` still
+/// succeeds with `protected: false`; that is treated as known empty rulesets
+/// and cached. Any other failure (missing rights, SAML, rate limit, 404,
+/// network/5xx) is returned as an error and never cached.
 pub async fn required_checks(
     machine: &Machine,
     cwd: &str,
     repo: &Repo,
     base: &str,
 ) -> Result<Vec<String>> {
+    if base.is_empty() {
+        bail!(
+            "reading required checks for {}/{}: pull request has no base branch name",
+            repo.owner,
+            repo.name
+        );
+    }
     let key = format!("{}/{}:{base}", repo.owner, repo.name);
     if let Some((at, checks)) = REQUIRED_CHECKS.lock().get(&key)
         && at.elapsed() < REQUIRED_CHECKS_TTL
@@ -446,26 +690,34 @@ pub async fn required_checks(
     let base = branch_path(base);
     // One operation: both reads share one reading.
     let operation = Operation::new();
-    let rules = gh_on(
+    let rules = match gh_on(
         machine,
         &operation,
         cwd,
-        &["api", &format!("{path}/rules/branches/{base}")],
+        &["api", &format!("{path}/rules/branches/{base}"), "-i"],
     )
     .await
-    .with_context(|| format!("reading the rulesets for {key}"))?;
-    let branch = gh_on(
+    {
+        Ok(raw) => serde_json::from_str(parse_http_response(&raw).body)
+            .with_context(|| format!("decoding rulesets for {key}"))?,
+        Err(error) if crate::workflow::command_output(&error, is_plan_limit_refusal) => {
+            Value::Array(Vec::new())
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading the rulesets for {key}"));
+        }
+    };
+    let branch_raw = gh_on(
         machine,
         &operation,
         cwd,
-        &["api", &format!("{path}/branches/{base}")],
+        &["api", &format!("{path}/branches/{base}"), "-i"],
     )
     .await
     .with_context(|| format!("reading the branch protection for {key}"))?;
-    let checks = required_contexts(
-        &serde_json::from_str(&rules).with_context(|| format!("decoding rulesets for {key}"))?,
-        &serde_json::from_str(&branch).with_context(|| format!("decoding branch {key}"))?,
-    );
+    let branch = serde_json::from_str(parse_http_response(&branch_raw).body)
+        .with_context(|| format!("decoding branch {key}"))?;
+    let checks = required_contexts(&rules, &branch);
     REQUIRED_CHECKS
         .lock()
         .insert(key, (Instant::now(), checks.clone()));
@@ -626,25 +878,36 @@ pub async fn finish(
     same_head(&pages)?;
     let view =
         view_from(&pages).with_context(|| format!("GitHub returned no pull request for {url}"))?;
-    let required = if view["state"] == "OPEN" {
-        required_checks(
+    let (required, required_checks_error) = if view["state"] == "OPEN" {
+        match required_checks(
             machine,
             cwd,
             &repo,
             view["baseRefName"].as_str().unwrap_or_default(),
         )
-        .await?
+        .await
+        {
+            Ok(checks) => (checks, None),
+            Err(error) => {
+                let note = required_checks_note(&error);
+                warn!(
+                    %url,
+                    error = %note,
+                    "reading required checks failed; returning PR snapshot without required-check metadata"
+                );
+                (Vec::new(), Some(note))
+            }
+        }
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     let now = chrono::Utc::now();
     let quota = pages
         .last()
         .and_then(|page| Quota::parse(&page["data"]["rateLimit"], now));
-    Ok(Fetched {
-        snapshot: from_responses(url, repo.number, &view, &pages, &required),
-        quota,
-    })
+    let mut snapshot = from_responses(url, repo.number, &view, &pages, &required);
+    snapshot.required_checks_error = required_checks_error;
+    Ok(Fetched { snapshot, quota })
 }
 
 /// The GraphQL quota left, from a query that costs no points.
@@ -922,6 +1185,7 @@ pub fn from_responses(
             .filter(|name| !rollup.iter().any(|check| context(check) == name.as_str()))
             .cloned()
             .collect(),
+        required_checks_error: None,
         reviews: first["reviews"]["nodes"]
             .as_array()
             .into_iter()
@@ -1025,8 +1289,12 @@ impl Snapshot {
     }
 
     /// Whether every check that gates the merge has finished: the required
-    /// checks, or every check when the base branch requires none.
+    /// checks, or every check when the base branch requires none. False when
+    /// River Pilot could not read which checks are required.
     pub fn required_checks_settled(&self) -> bool {
+        if self.required_checks_error.is_some() {
+            return false;
+        }
         if !self.has_required_checks() {
             return !self.checks.is_empty()
                 && self
@@ -1067,7 +1335,9 @@ impl Snapshot {
 
     /// The `checks` word the Record pane shows, over the checks that gate the
     /// merge: the required ones, or every check when the base branch requires
-    /// none. An advisory check never changes it.
+    /// none. An advisory check never changes it. Returns `"unknown"` when
+    /// River Pilot could not read which checks are required and no observed
+    /// check has failed, is pending, or was cancelled.
     pub fn checks_word(&self) -> &'static str {
         let required = self.has_required_checks();
         let count = |state| {
@@ -1076,14 +1346,16 @@ impl Snapshot {
                 .filter(|check| (!required || check.required) && check.state == state)
                 .count()
         };
-        if self.checks.is_empty() && self.expected_checks.is_empty() {
-            "none"
-        } else if count(CheckState::Failed) > 0 {
+        if count(CheckState::Failed) > 0 {
             "failed"
         } else if count(CheckState::Pending) > 0 || !self.expected_checks.is_empty() {
             "pending"
         } else if count(CheckState::Cancelled) > 0 {
             "cancelled"
+        } else if self.required_checks_error.is_some() {
+            "unknown"
+        } else if self.checks.is_empty() {
+            "none"
         } else {
             "passed"
         }
@@ -1114,6 +1386,12 @@ impl Snapshot {
             "unresolvedReviews": self.threads.iter().filter(|thread| !thread.resolved).count(),
         });
         if let Some(object) = row.as_object_mut() {
+            if let Some(error) = &self.required_checks_error {
+                object.insert(
+                    "requiredChecksError".to_owned(),
+                    Value::String(error.clone()),
+                );
+            }
             if let Some(body) = &self.body {
                 object.insert("body".to_owned(), Value::String(body.clone()));
             }
@@ -1267,7 +1545,12 @@ impl Snapshot {
             self.count(CheckState::Skipped),
             self.count(CheckState::Cancelled),
         ));
-        if self.has_required_checks() {
+        if let Some(reason) = &self.required_checks_error {
+            out.push_str(&format!(
+                "\nRequired checks: unknown — could not determine which checks are required ({})",
+                clip(reason, 300)
+            ));
+        } else if self.has_required_checks() {
             let required: Vec<&Check> = self.checks.iter().filter(|check| check.required).collect();
             let finished = required
                 .iter()

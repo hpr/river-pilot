@@ -35,17 +35,20 @@ function shownOffer(preset: ProviderPreset, setup = false): Offer | undefined {
   if (!offer?.url) return offer;
   const answer = said.get(preset.id);
   if (answer?.shown !== true) return undefined;
-  // A card for a model is a promise the service has to make: without its list, none shows.
+  // A card for a model is a promise the service has to make, and so is a model listed as
+  // free: without its list, neither shows.
   if (!answer.models?.length)
-    return { ...offer, cards: offer.cards?.filter((card) => !card.model) };
+    return { ...offer, cards: offer.cards?.filter((card) => !card.model), models: undefined };
   // The service decides which models are free. The preset only supplies display names.
   const ids = answer.models;
+  const named = (offer.modelNames ?? []).filter((model) => ids.includes(model.id));
+  const models = named.map((model) => ({ name: model.name, free: true }));
   const [lead, second] = offer.modelNames ?? [];
   const cards = offer.cards?.filter((card) => !card.model || ids.includes(card.model));
-  if (!lead || !ids.includes(lead.id)) return { ...offer, cards };
+  if (!lead || !ids.includes(lead.id)) return { ...offer, cards, models };
   const title = `Free ${lead.name}`;
   const headline = second && ids.includes(second.id) ? [title, `+ ${second.name}`] : [title];
-  return { ...offer, title: setup ? headline.join(' ') : title, headline, cards };
+  return { ...offer, title: setup ? headline.join(' ') : title, headline, cards, models };
 }
 
 /**

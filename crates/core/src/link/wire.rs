@@ -568,6 +568,15 @@ pub const PARKS_MAY_HAVE_RUN: &str = "parks_may_have_run";
 /// they never hold up the small ones on control.
 pub const DATA_CALLS: &str = "data_calls";
 
+/// A data connection's capability: the client names it in its hello over a
+/// transport that does not compress (`Transport::offers_data_zstd`), and the
+/// daemon echoes it in its own to accept. Once both have, everything after
+/// each end's hello is one zstd stream each way (`conn::ZstdReader`,
+/// `conn::ZstdWriter`). A client that names it writes nothing after its
+/// hello until it reads the daemon's, so neither end guesses where the
+/// stream starts.
+pub const DATA_ZSTD: &str = "data_zstd";
+
 /// A daemon capability: a linked host signs it in to a sign-in of its own
 /// by token exchange, and out again (`Request::LinkedSignIn`,
 /// `crate::linked_sign_in`). A daemon without it is never sent one: it
@@ -579,6 +588,9 @@ pub const LINKED_SIGN_IN: &str = "linked_sign_in";
 /// validates bounds, and frames the reply to the model as untrusted page
 /// output. A window falls back to quoting into the composer for older hosts.
 pub const PAGE_REPLY: &str = "page_reply";
+
+/// A daemon capability: supports opt-in Code Mode and `Action::SetCodeMode`.
+pub const CODE_MODE: &str = "code_mode";
 
 /// A daemon capability: every document read, preview, and watch emission
 /// verifies canonical file paths without following ancestor or leaf symlink
@@ -765,6 +777,18 @@ pub struct Hello {
     /// The sender's home directory (`$HOME`); absent from older builds or clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<String>,
+    /// The relays this daemon uses, for a peer that dials it; absent from older
+    /// builds, and while it uses none or its Iroh endpoint does not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh: Option<Box<IrohRoute>>,
+}
+
+/// The relays a daemon can be reached through now.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct IrohRoute {
+    pub endpoint: String,
+    pub relays: Vec<String>,
 }
 
 impl Hello {

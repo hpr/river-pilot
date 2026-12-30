@@ -13,6 +13,7 @@ use crate::{
     app::Core,
     link::{Lane, PULL, SNAPSHOT_SINCE},
     peer_rows::answer,
+    peers::Peer,
     peers_tests::{Pair, link_up, linked},
     projector::backfill,
     projector_tests::{caught_up, thread},
@@ -166,6 +167,129 @@ async fn a_cached_row_is_stamped_with_the_cursor_it_is_current_to() -> Result<()
     };
     assert_eq!(keys(&later), keys(&first));
     stamped_at_as_of(&later);
+    Ok(())
+}
+
+/// A cache current when the link's data half dropped is not read once it
+/// is back: the owner answers until a pass runs over the new connection.
+#[tokio::test]
+async fn a_cache_filled_before_the_data_link_dropped_is_read_from_the_owner_once_it_returns()
+-> Result<()> {
+    let pair = linked(&[SNAPSHOT_SINCE, PULL])?;
+    let id = talked(&pair)?;
+    link_up(&pair).await?;
+    let before = held(&pair.hub, &id).await?;
+    pair.link.data_connection.fetch_add(1, Ordering::Relaxed);
+    let after = backfill(&pair.owner)?;
+    write(
+        &pair.owner,
+        &id,
+        "u9",
+        "user",
+        json!({"text": "asked while the data link was down"}),
+    )?;
+    caught_up(&pair.owner, after)?;
+    let returned = answer(&pair.hub, "turns", read(&id)).await?;
+    assert_eq!(returned["held"], false, "{returned}");
+    assert_eq!(returned["ownerOnline"], true, "{returned}");
+    assert_eq!(
+        keys(&returned).len(),
+        keys(&before).len() + 1,
+        "the owner answers with the turn asked meanwhile: {returned}"
+    );
+    let refilled = held(&pair.hub, &id).await?;
+    assert_eq!(keys(&refilled), keys(&returned));
+    Ok(())
+}
+
+/// A pass queued behind one that took its notice still syncs over the
+/// connections it stamps, so a data reconnect between the two does not
+/// mark the earlier rows current for the new connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_pass_syncs_again_after_a_data_reconnect() -> Result<()> {
+    let pair = linked(&[SNAPSHOT_SINCE, PULL])?;
+    let id = talked(&pair)?;
+    link_up(&pair).await?;
+    held(&pair.hub, &id).await?;
+    let peer = pair
+        .hub
+        .state
+        .peers
+        .get(&pair.host)
+        .expect("the owner is linked");
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let (counted, hub, queued, host) = (
+        syncs.clone(),
+        pair.hub.clone(),
+        peer.clone(),
+        pair.host.clone(),
+    );
+    let owner = Arc::downgrade(&pair.link);
+    *pair.link.before.lock() = Some(Box::new(move |request| {
+        let Request::Pull {
+            call, bulk: true, ..
+        } = request
+        else {
+            return Ok(());
+        };
+        if call != "sync" {
+            return Ok(());
+        }
+        match counted.fetch_add(1, Ordering::Relaxed) {
+            0 => {
+                // spawned from this worker, the pass would wait in its own slot behind the blocked call
+                let (core, peer) = (hub.clone(), queued.clone());
+                std::thread::Builder::new()
+                    .name("peer-rows-queue".to_owned())
+                    .spawn(move || crate::peer_rows::pull(&core, &peer))?
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("queueing the second pass panicked"))?;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !crate::peer_rows::queued(&hub, &host) {
+                    ensure!(Instant::now() < deadline, "the second pass never queued");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            1 => {
+                let owner = owner.upgrade().expect("the owner outlives its link");
+                owner.data_connection.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        Ok(())
+    }));
+    crate::peer_rows::pull(&pair.hub, &peer);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while syncs.load(Ordering::Relaxed) < 2 || crate::peer_rows::queued(&pair.hub, &pair.host) {
+        ensure!(Instant::now() < deadline, "the passes never ran");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    crate::peer_rows::quiet(&pair.hub, &pair.host).await?;
+    ensure!(
+        syncs.load(Ordering::Relaxed) >= 3,
+        "the queued pass asked no sync after the reconnect"
+    );
+    Ok(())
+}
+
+/// A cache filled over a link the hub hung up is not read over the link it
+/// dials next, whose connection counts start again.
+#[tokio::test]
+async fn a_cache_filled_before_a_redial_is_read_from_the_owner_once_it_returns() -> Result<()> {
+    let pair = linked(&[SNAPSHOT_SINCE, PULL])?;
+    let id = talked(&pair)?;
+    link_up(&pair).await?;
+    held(&pair.hub, &id).await?;
+    pair.hub.state.peers.hang_up("owner");
+    pair.hub.state.peers.register(Arc::new(Peer::new(
+        pair.host.clone(),
+        "owner".into(),
+        pair.link.clone(),
+    )))?;
+    let returned = answer(&pair.hub, "turns", read(&id)).await?;
+    assert_eq!(returned["held"], false, "{returned}");
+    assert_eq!(returned["ownerOnline"], true, "{returned}");
+    held(&pair.hub, &id).await?;
     Ok(())
 }
 
@@ -369,7 +493,7 @@ async fn a_cache_a_sync_left_between_pages_is_not_read() -> Result<()> {
     let id = talked(&pair)?;
     let after = backfill(&pair.owner)?;
     let long = thread(&pair.owner, "Long enough to span pages")?;
-    for index in 0..18 {
+    for index in 0..crate::peer_rows::PAGE / 900 {
         let text = format!(
             "{index} {}",
             "a prompt long enough to fill a row ".repeat(26)

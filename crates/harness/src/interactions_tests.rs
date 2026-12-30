@@ -1976,6 +1976,54 @@ async fn keepalive_only_stream_hits_first_event_timeout() {
     }
 }
 
+async fn start_gated_sse_server(
+    preamble: String,
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
+    next_chunk_rx: Arc<
+        parking_lot::Mutex<std::collections::VecDeque<Option<mpsc::UnboundedReceiver<String>>>>,
+    >,
+) -> Endpoint {
+    let app = Router::new().route(
+        "/v1beta/interactions",
+        post(move || {
+            let preamble = preamble.clone();
+            let attempts = attempts.clone();
+            let next_chunk_rx = next_chunk_rx.clone();
+            async move {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let rx = next_chunk_rx.lock().pop_front().flatten();
+                let chunks = futures_util::stream::unfold(
+                    (Some(preamble), rx),
+                    move |(pending, mut rx)| async move {
+                        if let Some(first) = pending {
+                            return Some((Ok::<_, std::io::Error>(first), (None, rx)));
+                        }
+                        match rx.as_mut() {
+                            Some(rx_inner) => rx_inner
+                                .recv()
+                                .await
+                                .map(|chunk| (Ok::<_, std::io::Error>(chunk), (None, rx))),
+                            None => std::future::pending().await,
+                        }
+                    },
+                );
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(chunks))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Endpoint {
+        base_url: format!("http://{address}/v1beta"),
+        auth: AuthScheme::GoogApiKey,
+        credential: Credential::Token("test-key".into()),
+    }
+}
+
 #[tokio::test]
 async fn unknown_status_update_before_step_start_preserves_first_event_timeout() {
     let stream = events(false);
@@ -1984,34 +2032,188 @@ async fn unknown_status_update_before_step_start_preserves_first_event_timeout()
         json!({"event_type":"interaction.status_update","status":"queued"}),
     ]);
     let tail = sse(stream[1..].to_vec());
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let endpoint = start_delayed_keepalive_server(
-        preamble,
-        9,
-        Duration::from_millis(20),
-        tail,
-        attempts.clone(),
-    )
-    .await;
-    let client = InteractionsClient::new(
-        endpoint,
-        RetryPolicy {
-            attempts: 2,
-            base_delay: Duration::ZERO,
-            first_event_timeout: Duration::from_millis(600),
-            idle_timeout: Duration::from_millis(80),
-            ..RetryPolicy::default()
-        },
-    )
-    .unwrap();
-    let (result, retries) = run_retries(&client, &request()).await;
-    let completion = result.unwrap();
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(retries.is_empty(), "{retries:?}");
-    assert_eq!(
-        completion.items[1].assistant_text().as_deref(),
-        Some("Réponse reçue")
-    );
+    let policy = RetryPolicy {
+        attempts: 2,
+        base_delay: Duration::ZERO,
+        first_event_timeout: Duration::from_millis(600),
+        idle_timeout: Duration::from_millis(80),
+        ..RetryPolicy::default()
+    };
+
+    // 1. Advancing simulated time past `idle_timeout` (80 ms) while staying under
+    //    `first_event_timeout` (600 ms) must still complete on attempt 1.
+    {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (chunk_tx, chunk_rx) = mpsc::unbounded_channel();
+        let endpoint = start_gated_sse_server(
+            preamble.clone(),
+            attempts.clone(),
+            Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::from([
+                Some(chunk_rx),
+            ]))),
+        )
+        .await;
+        let client = InteractionsClient::new(endpoint, policy.clone()).unwrap();
+        let (sink, mut receiver) = mpsc::channel(100);
+        let status_seen = Arc::new(tokio::sync::Notify::new());
+        let status_tx = status_seen.clone();
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let finished_tx = finished.clone();
+        let req = request();
+        let (result, retries, ()) = tokio::join!(
+            async {
+                let res = client.stream(&req, sink).await;
+                finished_tx.notify_waiters();
+                res
+            },
+            async {
+                let mut retries = Vec::new();
+                while let Some(event) = receiver.recv().await {
+                    match event {
+                        StreamEvent::Raw(raw)
+                            if raw["event_type"] == "interaction.status_update" =>
+                        {
+                            status_tx.notify_one();
+                        }
+                        StreamEvent::Retry {
+                            retry: Some(retry),
+                            discard,
+                        } => {
+                            assert!(discard, "a retried attempt's output is discarded");
+                            retries.push(retry);
+                        }
+                        _ => {}
+                    }
+                }
+                retries
+            },
+            async {
+                let done = finished.notified();
+                tokio::pin!(done);
+                done.as_mut().enable();
+                tokio::select! {
+                    biased;
+                    () = &mut done => return,
+                    () = status_seen.notified() => {}
+                }
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_millis(200)).await;
+                tokio::time::resume();
+                let _ = chunk_tx.send(format!(": keep-alive\n\n{tail}"));
+                drop(chunk_tx);
+            }
+        );
+        let completion = result.unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(retries.is_empty(), "{retries:?}");
+        assert_eq!(
+            completion.items[1].assistant_text().as_deref(),
+            Some("Réponse reçue")
+        );
+    }
+
+    // 2. Staying silent past `first_event_timeout` (600 ms) after the unknown
+    //    status update must still fire the 600 ms first-event timeout (not fall
+    //    back to the much longer `max_silence()` deadline).
+    {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let endpoint = start_gated_sse_server(
+            format!("{preamble}: keep-alive\n\n"),
+            attempts.clone(),
+            Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::from([
+                None, None,
+            ]))),
+        )
+        .await;
+        let client = InteractionsClient::new(endpoint, policy).unwrap();
+        let (sink, mut receiver) = mpsc::channel(100);
+        let status_seen = Arc::new(tokio::sync::Notify::new());
+        let status_tx = status_seen.clone();
+        let retry_seen = Arc::new(tokio::sync::Notify::new());
+        let retry_tx = retry_seen.clone();
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let finished_tx = finished.clone();
+        let req = request();
+        let (result, retries, elapsed_attempts) = tokio::join!(
+            async {
+                let res = client.stream(&req, sink).await;
+                finished_tx.notify_waiters();
+                res
+            },
+            async {
+                let mut retries = Vec::new();
+                while let Some(event) = receiver.recv().await {
+                    match event {
+                        StreamEvent::Raw(raw)
+                            if raw["event_type"] == "interaction.status_update" =>
+                        {
+                            status_tx.notify_one();
+                        }
+                        StreamEvent::Retry {
+                            retry: Some(retry),
+                            discard,
+                        } => {
+                            assert!(discard, "a retried attempt's output is discarded");
+                            retries.push(retry);
+                            retry_tx.notify_one();
+                        }
+                        _ => {}
+                    }
+                }
+                retries
+            },
+            async {
+                let mut elapsed = Vec::new();
+                let done = finished.notified();
+                tokio::pin!(done);
+                done.as_mut().enable();
+                for attempt in 0..2 {
+                    tokio::select! {
+                        biased;
+                        () = &mut done => break,
+                        () = status_seen.notified() => {}
+                    }
+                    let start = tokio::time::Instant::now();
+                    if attempt == 0 {
+                        let retry = retry_seen.notified();
+                        tokio::pin!(retry);
+                        retry.as_mut().enable();
+                        tokio::time::pause();
+                        let finished_early = tokio::select! {
+                            biased;
+                            () = &mut done => true,
+                            () = retry => false,
+                        };
+                        elapsed.push(start.elapsed());
+                        tokio::time::resume();
+                        if finished_early {
+                            break;
+                        }
+                    } else {
+                        tokio::time::pause();
+                        (&mut done).await;
+                        elapsed.push(start.elapsed());
+                        tokio::time::resume();
+                    }
+                }
+                elapsed
+            }
+        );
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("Gemini stream timed out waiting 600ms for first stream event"),
+            "{error}"
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(retries.len(), 1);
+        assert_eq!(elapsed_attempts.len(), 2, "{elapsed_attempts:?}");
+        for dt in elapsed_attempts {
+            assert!(
+                dt <= Duration::from_secs(1),
+                "first-event timeout should fire at ~600ms simulated time, got {dt:?}"
+            );
+        }
+    }
 }
 
 async fn run_retries(

@@ -7,6 +7,7 @@ import {
   useId,
   useState,
 } from 'react';
+import { ExecBlock } from './ExecBlock';
 import { fileReference } from './fileReference';
 import {
   FileHost,
@@ -273,6 +274,24 @@ function subject(
   const active = state === 'running' || state === 'pending';
   const tense = (present: string, past: string) => (active ? present : past);
   switch (tool.name) {
+    case 'exec': {
+      const desc = str(a.description).trim();
+      const firstLine = preview(a.code)
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => l && !l.startsWith('//'));
+      return {
+        verb: tense('Running JS', 'Ran JS'),
+        object: desc || firstLine?.slice(0, 90) || 'script',
+        detail: preview(a.code),
+      };
+    }
+    case 'cancel_tool':
+      return {
+        verb: tense('Canceling tool', 'Canceled tool'),
+        object: str(a.call_id),
+        detail: '',
+      };
     case 'bash':
     case 'shell': {
       const command = preview(a.command).trim().replace(/\s+/g, ' ');
@@ -782,8 +801,9 @@ export function ToolLine({
   const openThread = useContext(OpenThread);
   const tool = toolOf(item);
   const isShell = !nested && (tool.name === 'bash' || tool.name === 'shell');
-  const initialUrl = isShell ? '' : prUrl(tool);
-  const lazy = useLazyToolOutput(item, !isShell && !initialUrl && expanded);
+  const isExec = !nested && tool.name === 'exec';
+  const initialUrl = isShell || isExec ? '' : prUrl(tool);
+  const lazy = useLazyToolOutput(item, isExec || (!isShell && !initialUrl && expanded));
   const resolvedTool =
     lazy.output !== undefined && tool.output === undefined
       ? { ...tool, output: lazy.output }
@@ -792,9 +812,31 @@ export function ToolLine({
     lazy.output !== undefined && item.tool && item.tool.output === undefined
       ? { ...item, tool: { ...item.tool, output: lazy.output } }
       : item;
-  const url = isShell ? '' : initialUrl || prUrl(resolvedTool);
+  const url = isShell || isExec ? '' : initialUrl || prUrl(resolvedTool);
   const targets = waitTargets(tool);
   if (isShell) return <RunBlock item={item} />;
+  if (isExec) {
+    const a = args(resolvedTool);
+    const code = preview(a.code);
+    const description = str(a.description).trim();
+    const output = stripAnsi(resolvedTool.output ?? '').trimEnd();
+    const execRunning = item.state === 'running' || item.state === 'pending';
+    const label = description || 'Code Mode script';
+    return (
+      <ExecBlock
+        item={resolvedItem}
+        code={code}
+        description={description}
+        output={output}
+        outputLoading={lazy.loading}
+        outputError={lazy.error}
+        onRetryOutput={lazy.retry}
+        running={execRunning}
+        elapsed={<Elapsed items={[resolvedItem]} />}
+        stopButton={<CallStop item={resolvedItem} label={label} />}
+      />
+    );
+  }
   if (url) {
     return (
       <PrToolLine
@@ -1146,7 +1188,14 @@ export function Reasoning({ items }: { items: Item[] }) {
       {open && (
         <div className="reasoning-text markdown">
           {summaries.length ? (
-            summaries.map((item) => <Markdown key={item.id} text={item.text} at={item.at} />)
+            summaries.map((item) => (
+              <Markdown
+                key={item.id}
+                text={item.text}
+                at={item.at}
+                streaming={item.state === 'running' || item.state === 'pending'}
+              />
+            ))
           ) : running ? (
             <span className="reasoning-dots" role="status" aria-label="Thinking">
               <span aria-hidden="true" />

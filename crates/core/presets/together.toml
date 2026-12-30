@@ -1,9 +1,13 @@
 # Together AI's OpenAI-compatible Chat Completions API.
 id = "together"
 name = "Together AI"
-description = "Open models on Together AI, with your API key."
+description = "Together AI's open models, with your API key."
 connect = "key"
 keyUrl = "https://api.together.ai/settings/api-keys"
+# How its project keys start: "Organization keys start with `tgo_v1_` and
+# project keys with `tgp_v1_`", and an organization key runs no inference:
+# https://docs.together.ai/docs/administration/api-keys
+keyPrefixes = ["tgp_v1_"]
 order = 100
 # Its logo in Settings: Together AI's mark, as Lobe Icons draws it
 # (https://github.com/lobehub/lobe-icons: icons/together.svg in

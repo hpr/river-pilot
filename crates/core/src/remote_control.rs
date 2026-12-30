@@ -2581,7 +2581,7 @@ async fn answer_offline_peer(core: &Core, peer: &Peer, call: &str, args: Value) 
             let core_cl = core.clone();
             let peer_host = peer.host.clone();
             tokio::task::spawn_blocking(move || {
-                crate::mobile_dashboard::read_for_host(
+                core_cl.state.dashboard_cache.read_for_host(
                     &core_cl.state.reader.lock(),
                     Some(&peer_host),
                     dash_args,
@@ -3637,7 +3637,9 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
                 .unwrap_or_default();
             let core = core.clone();
             tokio::task::spawn_blocking(move || {
-                crate::mobile_dashboard::read(&core.state.reader.lock(), args)
+                core.state
+                    .dashboard_cache
+                    .read(&core.state.reader.lock(), args)
             })
             .await
             .context("joining the mobile dashboard")?
@@ -3673,7 +3675,8 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
             let args = serde_json::from_value(args)?;
             let core = core.clone();
             let mut reply = tokio::task::spawn_blocking(move || {
-                crate::item_pages::headers(&core.state.reader.lock().conn, args)
+                let reader = core.state.reader.lock();
+                crate::item_pages::headers_with_live(&reader.conn, Some(&reader.live_running), args)
             })
             .await
             .context("joining an items page")??;
@@ -3691,7 +3694,8 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
             let args = serde_json::from_value(args)?;
             let core = core.clone();
             tokio::task::spawn_blocking(move || {
-                crate::item_pages::body(&core.state.reader.lock().conn, args)
+                let reader = core.state.reader.lock();
+                crate::item_pages::body_with_live(&reader.conn, Some(&reader.live_running), args)
             })
             .await
             .context("joining a body chunk")?
@@ -4391,6 +4395,17 @@ impl Store {
 
     /// The text of the thread's most recent item of one of `kinds`.
     pub fn latest_text(&self, thread_id: &str, kinds: &[&str]) -> Result<Option<String>> {
+        Ok(self
+            .latest_kind_and_text(thread_id, kinds)?
+            .map(|(_, text)| text))
+    }
+
+    /// The kind and text of the thread's most recent item of one of `kinds`.
+    pub fn latest_kind_and_text(
+        &self,
+        thread_id: &str,
+        kinds: &[&str],
+    ) -> Result<Option<(String, String)>> {
         if kinds.is_empty() {
             return Ok(None);
         }
@@ -4419,7 +4434,7 @@ impl Store {
                 *slot = first;
             }
             let mut query = self.conn.prepare_cached(
-                "SELECT t.seq, i.rowid, t.dirty, i.id, json_quote(json_extract(i.body,'$.text'))
+                "SELECT t.seq, i.rowid, t.dirty, i.id, t.kind, json_quote(json_extract(i.body,'$.text'))
                  FROM thread_latest_items AS t
                  LEFT JOIN items AS i
                      ON i.thread_id=t.thread_id
@@ -4432,36 +4447,37 @@ impl Store {
             let mut rows_iter = query.query(rusqlite::params![
                 thread_id, slots[0], slots[1], slots[2], slots[3]
             ])?;
-            let mut best: Option<(i64, i64, Option<String>)> = None;
+            let mut best: Option<(i64, i64, String, Option<String>)> = None;
             let mut fallback = false;
             while let Some(row) = rows_iter.next()? {
                 let seq: i64 = row.get(0)?;
                 let item_rowid: Option<i64> = row.get(1)?;
                 let dirty: i64 = row.get(2)?;
                 let found_id: Option<String> = row.get(3)?;
-                let quoted: Option<String> = row.get(4)?;
+                let kind: String = row.get(4)?;
+                let quoted: Option<String> = row.get(5)?;
                 let Some(item_rowid) = item_rowid.filter(|_| dirty == 0 && found_id.is_some())
                 else {
                     fallback = true;
                     break;
                 };
-                if best.as_ref().is_none_or(|(best_seq, best_rowid, _)| {
+                if best.as_ref().is_none_or(|(best_seq, best_rowid, _, _)| {
                     (seq, item_rowid) > (*best_seq, *best_rowid)
                 }) {
-                    best = Some((seq, item_rowid, quoted));
+                    best = Some((seq, item_rowid, kind, quoted));
                 }
             }
             drop(rows_iter);
             if !fallback {
                 return Ok(match best {
-                    Some((_, _, Some(quoted))) => serde_json::from_str::<Value>(&quoted)?
+                    Some((_, _, kind, Some(quoted))) => serde_json::from_str::<Value>(&quoted)?
                         .as_str()
-                        .map(str::to_owned),
+                        .map(|text| (kind, text.to_owned())),
                     _ => None,
                 });
             }
         }
-        self.latest_text_from_items(thread_id, kinds)
+        self.latest_kind_and_text_from_items(thread_id, kinds)
     }
 
     /// Reads the latest item text directly from `items` (used before
@@ -4469,11 +4485,22 @@ impl Store {
     /// non-materialized item kinds). Uses pre-existing `items_thread_kind_seq`
     /// when present on databases upgraded from builds that built it; otherwise
     /// falls back to `items_thread_seq`.
+    #[cfg(test)]
     pub(crate) fn latest_text_from_items(
         &self,
         thread_id: &str,
         kinds: &[&str],
     ) -> Result<Option<String>> {
+        Ok(self
+            .latest_kind_and_text_from_items(thread_id, kinds)?
+            .map(|(_, text)| text))
+    }
+
+    pub(crate) fn latest_kind_and_text_from_items(
+        &self,
+        thread_id: &str,
+        kinds: &[&str],
+    ) -> Result<Option<(String, String)>> {
         if kinds.is_empty() {
             return Ok(None);
         }
@@ -4486,7 +4513,7 @@ impl Store {
                 )?
                 .query_row([], |row| row.get::<_, bool>(0))?;
         if has_legacy_index {
-            let mut best: Option<(i64, i64, String)> = None;
+            let mut best: Option<(i64, i64, &str, String)> = None;
             let mut query = self.conn.prepare_cached(
                 "SELECT seq, rowid, json_quote(json_extract(body,'$.text'))
                  FROM items INDEXED BY items_thread_kind_seq
@@ -4504,28 +4531,42 @@ impl Store {
                             row.get::<_, String>(2)?,
                         ))
                     }),
-                )? && best.as_ref().is_none_or(|(best_seq, best_rowid, _)| {
+                )? && best.as_ref().is_none_or(|(best_seq, best_rowid, _, _)| {
                     (seq, item_rowid) > (*best_seq, *best_rowid)
                 }) {
-                    best = Some((seq, item_rowid, quoted));
+                    best = Some((seq, item_rowid, kind, quoted));
                 }
             }
             return Ok(match best {
-                Some((_, _, quoted)) => serde_json::from_str::<Value>(&quoted)?
+                Some((_, _, kind, quoted)) => serde_json::from_str::<Value>(&quoted)?
                     .as_str()
-                    .map(str::to_owned),
+                    .map(|text| (kind.to_owned(), text.to_owned())),
                 None => None,
             });
         }
         let kinds = serde_json::to_string(kinds)?;
-        Ok(rows(
-            &self.conn,
-            "SELECT json_quote(json_extract(body,'$.text')) FROM items INDEXED BY items_thread_seq WHERE thread_id=?1 AND json_extract(body,'$.kind') IN (SELECT value FROM json_each(?2)) ORDER BY seq DESC LIMIT 1",
+        let mut query = self.conn.prepare_cached(
+            "SELECT json_extract(body,'$.kind'), json_quote(json_extract(body,'$.text'))
+             FROM items INDEXED BY items_thread_seq
+             WHERE thread_id=?1
+               AND json_extract(body,'$.kind') IN (SELECT value FROM json_each(?2))
+             ORDER BY seq DESC LIMIT 1",
+        )?;
+        let row = rusqlite::OptionalExtension::optional(query.query_row(
             rusqlite::params![thread_id, kinds],
-        )?
-        .into_iter()
-        .next()
-        .and_then(|text| text.as_str().map(str::to_owned)))
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
+        ))?;
+        Ok(match row {
+            Some((Some(kind), Some(quoted))) => serde_json::from_str::<Value>(&quoted)?
+                .as_str()
+                .map(|text| (kind, text.to_owned())),
+            _ => None,
+        })
     }
 }
 

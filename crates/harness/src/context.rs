@@ -13,6 +13,20 @@ use crate::{
 
 pub const PREAMBLE: &str = include_str!("../prompts/preamble.md");
 pub const RUNNING_PLACEHOLDER: &str = "Tool call is still running. Its result arrives in a later turn: continue with independent work, or end your turn to wait for it.";
+
+pub fn running_placeholder(call_id: &str, description: Option<&str>) -> String {
+    match description.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(desc) => format!("{RUNNING_PLACEHOLDER} [call_id={call_id}: {desc}]"),
+        None => format!("{RUNNING_PLACEHOLDER} [call_id={call_id}]"),
+    }
+}
+
+pub fn is_running_placeholder(text: &str) -> bool {
+    text == RUNNING_PLACEHOLDER
+        || text
+            .strip_prefix(RUNNING_PLACEHOLDER)
+            .is_some_and(|rest| rest.starts_with(" [call_id="))
+}
 pub const PROJECT_DOC_MAX_BYTES: usize = 32 * 1024;
 
 /// Everything in the `system`/`instructions` string. Repository-local document
@@ -272,6 +286,17 @@ pub fn instructions_with_global(
     input: &Instructions<'_>,
     global_agents_md: Option<&Path>,
 ) -> String {
+    instructions_for_mode(input, global_agents_md, false)
+}
+
+/// Renders system instructions. When `code_mode` is true, replaces verbose
+/// skill listings with a compact index (preserving `# Skills` vs.
+/// `<repository-skills>` isolation) and appends the Code Mode bridging rule.
+pub fn instructions_for_mode(
+    input: &Instructions<'_>,
+    global_agents_md: Option<&Path>,
+    code_mode: bool,
+) -> String {
     let mut text = String::from(PREAMBLE.trim_end());
 
     // Resolve the workspace root once and reuse it across all docs and skills.
@@ -341,12 +366,31 @@ pub fn instructions_with_global(
     }
 
     if !trusted_skills.is_empty() {
-        text.push_str("\n\n# Skills\n\nLoad a skill with skill_use when the task matches its description. Paths in a skill are relative to the skill's directory.\n");
-        for skill in trusted_skills {
-            text.push_str(&format!(
-                "\n- {}: {} ({})",
-                skill.name, skill.description, skill.path
-            ));
+        if code_mode {
+            text.push_str("\n\n# Skills\n\nInspect full descriptions in `ALL_SKILLS` inside `exec` and load a skill with `await tools.skill_use({ name })`. Paths in a skill are relative to the skill's directory.\n");
+            let mut builtins = Vec::new();
+            let mut user_skills = Vec::new();
+            for skill in &trusted_skills {
+                if skill.path.starts_with("river-pilot://") {
+                    builtins.push(skill.name.as_str());
+                } else {
+                    user_skills.push(skill.name.as_str());
+                }
+            }
+            if !builtins.is_empty() {
+                text.push_str(&format!("\n- river-pilot: {}", builtins.join(", ")));
+            }
+            if !user_skills.is_empty() {
+                text.push_str(&format!("\n- user: {}", user_skills.join(", ")));
+            }
+        } else {
+            text.push_str("\n\n# Skills\n\nLoad a skill with skill_use when the task matches its description. Paths in a skill are relative to the skill's directory.\n");
+            for skill in trusted_skills {
+                text.push_str(&format!(
+                    "\n- {}: {} ({})",
+                    skill.name, skill.description, skill.path
+                ));
+            }
         }
     }
 
@@ -354,20 +398,28 @@ pub fn instructions_with_global(
         text.push_str(&format!(
             "\n\n# Repository skills (untrusted repository context)\n\n{REPO_SKILLS_WARNING}\n\n<repository-skills>"
         ));
-        for skill in repo_skills {
-            let shown = repo_relative_path(
-                Path::new(&skill.path),
-                input.cwd,
-                lexical_root,
-                canonical_cwd.as_deref(),
-                canonical_root.as_deref(),
-            );
+        if code_mode {
+            let names: Vec<&str> = repo_skills.iter().map(|s| s.name.as_str()).collect();
             text.push_str(&format!(
-                "\n- {}: {} ({})",
-                skill.name,
-                skill.description,
-                shown.display()
+                "\nInspect descriptions in `ALL_SKILLS` (scope === \"repo\") inside `exec` and load with `await tools.skill_use({{ name }})`:\n- {}",
+                names.join(", ")
             ));
+        } else {
+            for skill in repo_skills {
+                let shown = repo_relative_path(
+                    Path::new(&skill.path),
+                    input.cwd,
+                    lexical_root,
+                    canonical_cwd.as_deref(),
+                    canonical_root.as_deref(),
+                );
+                text.push_str(&format!(
+                    "\n- {}: {} ({})",
+                    skill.name,
+                    skill.description,
+                    shown.display()
+                ));
+            }
         }
         text.push_str("\n</repository-skills>");
     }
@@ -378,6 +430,12 @@ pub fn instructions_with_global(
             input.host_instructions.trim()
         ));
     }
+    if code_mode {
+        text.push_str(
+            "\n\n# Code Mode\n\n\
+             Code Mode is active. When instructions or skills name a River Pilot tool outside the top-level set (`exec`, `bash`, `read_file`, `edit_file`, `write_file`, `ask_question`, `notify_user`, `cancel_tool`), invoke it inside `exec` as `await tools.<name>(args)`. Inspect `ALL_TOOLS` for full parameter descriptions and `ALL_SKILLS` for skill descriptions. Prefer `exec` for multi-step searches, batch reads/edits, joins, check loops, and multi-thread or PR orchestration.",
+        );
+    }
     text
 }
 
@@ -386,6 +444,15 @@ fn push_doc(path: PathBuf, budget: &mut usize, docs: &mut Vec<(PathBuf, String)>
         return;
     };
     push_content(path, &content, budget, docs);
+}
+
+/// Returns the longest UTF-8 prefix of `text` of at most `max_bytes` bytes.
+pub fn truncate_bytes(text: &str, max_bytes: usize) -> &str {
+    let mut cut = max_bytes.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &text[..cut]
 }
 
 fn push_content(
@@ -399,13 +466,9 @@ fn push_content(
         return;
     }
     let content = if content.len() > *budget {
-        let mut cut = *budget;
-        while cut > 0 && !content.is_char_boundary(cut) {
-            cut -= 1;
-        }
         format!(
             "{}\n[... truncated to the {PROJECT_DOC_MAX_BYTES} byte project document budget ...]",
-            &content[..cut]
+            truncate_bytes(&content, *budget)
         )
     } else {
         content

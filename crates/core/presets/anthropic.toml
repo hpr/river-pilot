@@ -4,6 +4,9 @@ name = "Anthropic"
 description = "Claude through Anthropic's API, with your API key."
 connect = "key"
 keyUrl = "https://console.anthropic.com/settings/keys"
+# How its keys start, as Anthropic's guide to getting one writes the key it
+# sets (`sk-ant-...`): https://platform.claude.com/docs/en/get-api-key
+keyPrefixes = ["sk-ant-"]
 default = true
 order = 30
 # Its logo in Settings, from Simple Icons (https://simpleicons.org).

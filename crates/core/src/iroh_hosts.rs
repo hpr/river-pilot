@@ -27,7 +27,7 @@ use river_pilot_net::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::app::Core;
+use crate::{app::Core, link::wire::IrohRoute};
 
 /// Sibling settings file beside `hosts.toml` and `config.toml`.
 pub const FILE: &str = "iroh-hosts.toml";
@@ -566,6 +566,46 @@ impl IrohHosts {
     }
 }
 
+/// The relays this daemon uses, for a linked computer that dials it. Not its
+/// addresses: it may not know the one that works, as behind a router that
+/// forwards a port to it. None while it uses no relay, or is about to change.
+pub fn own_route() -> Option<Box<IrohRoute>> {
+    let (endpoint, relays) = crate::phone_endpoint::serves_on()?;
+    let relays: Vec<_> = relays.iter().map(ToString::to_string).collect();
+    (!relays.is_empty()).then(|| Box::new(IrohRoute { endpoint, relays }))
+}
+
+/// Saves the relays that the computer dialled as `host` says it uses, in place
+/// of those saved for it. The link may run over SSH, which does not prove an
+/// endpoint id, so only one this computer dials already counts, and only while
+/// the link `counts`. The log names no relay, so not what is wrong with one
+/// either.
+pub(crate) fn learn_route(core: &Core, host: &str, route: &IrohRoute, counts: impl Fn() -> bool) {
+    let Ok(relays) = parse_relay_hints(&route.relays) else {
+        tracing::warn!(host, "this computer named a relay that cannot be used");
+        return;
+    };
+    let relays: Vec<_> = relays.iter().map(ToString::to_string).collect();
+    let learned = IrohHosts::update_for(core, |hosts| {
+        let mut dials = hosts.dial.iter_mut();
+        let dial = dials.find(|dial| dial.host == host && dial.endpoint == route.endpoint);
+        let Some(dial) = dial.filter(|_| !relays.is_empty() && counts()) else {
+            return Ok((false, false));
+        };
+        let same = |url| dial.relays.contains(url);
+        let changed = dial.relays.len() != relays.len() || !relays.iter().all(same);
+        if changed {
+            dial.relays = relays;
+        }
+        Ok((changed, changed))
+    });
+    match learned {
+        Ok(true) => tracing::info!(host, "saved the relays this computer uses now"),
+        Ok(false) => {}
+        Err(_) => tracing::warn!(host, "could not save the relays this computer uses now"),
+    }
+}
+
 /// Applies `hosts`'s allowlist and SSH port, and `links`'s native grants, to
 /// `ssh_iroh::allowed()`, immediately closing the live connections of every
 /// removed peer on both ALPNs, and the `river-pilot/link/1` ones of every
@@ -574,6 +614,7 @@ fn sync_allowed_and_revoke(hosts: &IrohHosts, links: &IrohLinks) {
     let allowed = crate::ssh_iroh::allowed();
     let removed = allowed.replace(hosts.allowed_endpoints(), hosts.ssh_port);
     let unlinked = allowed.replace_links(links.grants_in(hosts));
+    crate::relay_access::look_again();
     let (lines, link_lines) = (crate::ssh_iroh::lines(), crate::ssh_iroh::link_lines());
     let disallowed = Close::new(CloseCode::REVOKED, "computer disallowed");
     for peer in &removed {
@@ -965,8 +1006,7 @@ async fn probe_endpoint(
         !core.state.config.lock().shared_daemon.enabled,
         "This daemon is in shared mode; outbound host links are disabled."
     );
-    let _lease = crate::phone_endpoint::acquire_probe_lease(core);
-    let status = crate::phone_endpoint::wait_for_ready(STEP_DEADLINE).await?;
+    let (_lease, status) = for_a_trial(core).await?;
     ensure!(
         status.state == "ready",
         "local Iroh endpoint is not ready ({}): {}",
@@ -1062,6 +1102,20 @@ async fn probe_link(
     })
 }
 
+/// This computer's endpoint for a trial connection, up as long as the lease lasts
+/// and where it stays.
+async fn for_a_trial(
+    core: &Core,
+) -> Result<(
+    crate::phone_endpoint::ProbeLease,
+    crate::phone_endpoint::HostEndpointStatus,
+)> {
+    let lease = crate::phone_endpoint::acquire_probe_lease(core);
+    crate::relay_access::settles().await;
+    let status = crate::phone_endpoint::wait_for_ready(STEP_DEADLINE).await?;
+    Ok((lease, status))
+}
+
 /// Probes `endpoint`'s SSH server through `river-pilot/ssh/1`: its banner,
 /// which `host_iroh_reach` verifies SSH against.
 async fn probe_ssh(
@@ -1078,8 +1132,7 @@ async fn probe_ssh(
         !core.state.config.lock().shared_daemon.enabled,
         "This daemon is in shared mode; outbound host links are disabled."
     );
-    let _lease = crate::phone_endpoint::acquire_probe_lease(core);
-    let status = crate::phone_endpoint::wait_for_ready(STEP_DEADLINE).await?;
+    let (_lease, status) = for_a_trial(core).await?;
     ensure!(
         status.state == "ready",
         "local Iroh endpoint is not ready ({}): {}",
@@ -1210,6 +1263,7 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
             .context("joining host_iroh_allow")??;
 
             crate::phones::configure(core);
+            crate::relay_access::settles().await;
             let mut endpoint = crate::phone_endpoint::wait_for_ready_with_relay(STEP_DEADLINE)
                 .await
                 .unwrap_or_else(|_| crate::phone_endpoint::host_endpoint_status());
@@ -1297,6 +1351,7 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
             .context("joining host_iroh_enable")??;
 
             crate::phones::configure(core);
+            crate::relay_access::settles().await;
             let mut endpoint = crate::phone_endpoint::wait_for_ready(STEP_DEADLINE)
                 .await
                 .unwrap_or_else(|_| crate::phone_endpoint::host_endpoint_status());
@@ -1414,8 +1469,7 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
                 .context("This daemon cannot bootstrap Iroh host links over SSH")?;
 
             // 1. Ensure THIS daemon's endpoint is up with its iroh.key ID.
-            let _lease = crate::phone_endpoint::acquire_probe_lease(core);
-            let local_status = crate::phone_endpoint::wait_for_ready(STEP_DEADLINE).await?;
+            let (_lease, local_status) = for_a_trial(core).await?;
             let my_id = local_status
                 .id
                 .clone()

@@ -264,10 +264,11 @@ On first launch River Pilot asks for a working folder, then for model access, th
 starts a first thread that creates `hello-river-pilot.txt` with the line
 `River Pilot onboarding works.`
 
-For model access, choose **Use your own providers** and add one in
-**Settings → Providers**: an API key for OpenAI, Anthropic, Google, OpenRouter
-or another listed provider, any OpenAI-compatible server by URL and key, or a
-local model in Ollama or LM Studio. The first-run screen may also offer to
+For model access, click a provider under **Your own providers**, or **More
+providers** for the full list: an API key for OpenAI, Anthropic, Google,
+OpenRouter or another listed provider, any OpenAI-compatible server by URL and
+key, or a local model in Ollama or LM Studio. Add as many as you like, then
+click **Continue**. The first-run screen may also offer to
 sign in to a hosted account; that is optional, and the sign-ins a build
 includes are listed in [Connect a model](providers.md). Where that account
 comes with a launch offer, setup asks its service whether the offer is on

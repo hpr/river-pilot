@@ -1,13 +1,24 @@
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { invoke as hostInvoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { isSentAction, KeyConfig, runAction } from './keys';
+import { keyboardNavigationDirection } from './navigationInputs';
 import { useUiZoom } from './uiZoom';
 import type { WorkspaceTab } from './workspace';
+import { listenHere } from './windowEvents';
 
 type BrowserTab = Extract<WorkspaceTab, { kind: 'browser' }>;
 
 /** What the host says changed in a tab's page; see `browser.rs`. */
-type PageChange = { id: string; url?: string; title?: string; loading?: boolean };
+type PageChange = {
+  id: string;
+  url?: string;
+  title?: string;
+  loading?: boolean;
+  steps?: PageSteps;
+};
+
+/** Whether a page has one to go back and one to go forward to. */
+type PageSteps = { back: boolean; forward: boolean };
 
 const BLANK = 'about:blank';
 
@@ -145,8 +156,11 @@ export function BrowserPage({
   const id = tab.id;
   const frame = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
+  const page = useRef<HTMLDivElement>(null);
   const [typed, setTyped] = useState(tab.url);
   const [loading, setLoading] = useState(false);
+  /** Where the page can step, once its host says; a page with no address has nowhere to. */
+  const [steps, setSteps] = useState<PageSteps>();
   /** A picture of the page, shown in its place while something of the window's lies over it. */
   const [picture, setPicture] = useState<string>();
   /** Whether the host has a page for this tab, which a new address then navigates. */
@@ -161,9 +175,10 @@ export function BrowserPage({
     let stop: (() => void) | undefined;
     let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
     let ended = false;
-    void listen<PageChange>('river-pilot-browser-page', ({ payload }) => {
+    void listenHere<PageChange>('river-pilot-browser-page', ({ payload }) => {
       if (payload.id !== id) return;
       if (payload.loading !== undefined) setLoading(payload.loading);
+      if (payload.steps) setSteps(payload.steps);
       // A page that has just loaded is pictured, so a menu opened by a key has one to show.
       if (payload.loading === false) {
         if (snapshotTimer !== undefined) clearTimeout(snapshotTimer);
@@ -231,17 +246,25 @@ export function BrowserPage({
       asked = ask;
       const call = hide
         ? browserCall('browser_hide', id)
-        : browserCall<{ url: string; title?: string } | null>('browser_show', id, {
-            url,
-            frame: {
-              x: box.left * zoom,
-              y: box.top * zoom,
-              width: box.width * zoom,
-              height: box.height * zoom,
+        : browserCall<{ url: string; title?: string; steps?: PageSteps } | null>(
+            'browser_show',
+            id,
+            {
+              url,
+              frame: {
+                x: box.left * zoom,
+                y: box.top * zoom,
+                width: box.width * zoom,
+                height: box.height * zoom,
+              },
             },
-          }).then((seen) => {
+          ).then((seen) => {
             const first = !opened.current;
             opened.current = true;
+            // Only until the page is heard from: it says each change itself, and an answer can
+            // arrive after the change that made it old.
+            const { steps } = seen ?? {};
+            if (steps) setSteps((heard) => heard ?? steps);
             // An address typed while the page was being made is where it goes once it is.
             if (first && latest.current.url !== url)
               return browserCall('browser_navigate', id, { url: latest.current.url });
@@ -309,19 +332,50 @@ export function BrowserPage({
     };
   }, [id, shown, zoom]);
 
+  /**
+   * Ends editing the address. The focus stays in the tab, so the next Back or Forward key is still
+   * the page's.
+   */
+  const leaveField = () => {
+    if (window.document.activeElement === field.current) page.current?.focus();
+  };
   const go = (url: string) => {
     if (!url) return;
     setTyped(url);
     update({ url });
     if (opened.current) browserCall('browser_navigate', id, { url }).catch(fail);
-    field.current?.blur();
+    leaveField();
   };
-  const step = (steps: number) => {
-    if (opened.current) browserCall('browser_step', id, { steps }).catch(fail);
+  const step = (by: number) => {
+    if (opened.current) browserCall('browser_step', id, { steps: by }).catch(fail);
+  };
+  const keys = useContext(KeyConfig);
+  /**
+   * The Back and Forward keys are the page's while it has one to go to, and then the window's. The
+   * menu's Back and Forward are the window's own, as its title bar's buttons are.
+   */
+  const historyKey = (event: React.KeyboardEvent) => {
+    const direction = keyboardNavigationDirection(event.nativeEvent, keys);
+    if (!direction || !opened.current || isSentAction(event.nativeEvent)) return;
+    event.preventDefault();
+    // Left alone, the address being edited would stay over the next page's.
+    leaveField();
+    const back = direction === 'back';
+    browserCall<boolean>('browser_step', id, { steps: back ? -1 : 1 })
+      .then((went) => went || runAction(back ? 'navigate_back' : 'navigate_forward', true))
+      .catch(fail);
   };
 
   return (
-    <div className="browser-page">
+    // A click on its bar focuses it too: WebKit on a Mac focuses no button that is clicked.
+    <div
+      ref={page}
+      className="browser-page"
+      role="group"
+      aria-label={tab.title || 'Browser'}
+      tabIndex={-1}
+      onKeyDown={historyKey}
+    >
       <form
         className="browser-bar"
         onSubmit={(event) => {
@@ -333,7 +387,7 @@ export function BrowserPage({
           type="button"
           aria-label="Back"
           title="Back"
-          disabled={!tab.url}
+          disabled={!tab.url || steps?.back === false}
           onClick={() => {
             step(-1);
           }}
@@ -346,7 +400,7 @@ export function BrowserPage({
           type="button"
           aria-label="Forward"
           title="Forward"
-          disabled={!tab.url}
+          disabled={!tab.url || steps?.forward === false}
           onClick={() => {
             step(1);
           }}

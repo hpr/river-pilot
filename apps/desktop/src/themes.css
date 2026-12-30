@@ -293,7 +293,6 @@
     .palette,
     .file-picker,
     .tab-search,
-    .slash-completer,
     .running-popover,
     .thread-pr-popover,
     .context-usage,
@@ -309,6 +308,12 @@
   background: color-mix(in srgb, var(--surface) 72%, transparent);
   -webkit-backdrop-filter: blur(28px) saturate(180%);
   backdrop-filter: blur(28px) saturate(180%);
+}
+/* Completions update on every keystroke directly over long transcripts: keep the
+   popover translucent without re-blurring the whole transcript each keystroke. */
+:root[data-glass] .slash-completer {
+  border-color: color-mix(in srgb, var(--text) 14%, transparent);
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
 }
 /* Over a picture of any colour, a menu and a toast are solid: they must stay readable. */
 :root[data-glass] .lightbox[data-bare] :is(.context-menu, .toast) {

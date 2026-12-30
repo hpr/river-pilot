@@ -111,6 +111,17 @@ it('renders sent video as a pure metadata-preloaded preview with play badge and 
   expect(player?.getAttribute('src')).toBe(
     'river-pilot-media://0123456789abcdef0123456789abcdef/media.mp4',
   );
+
+  // Its arrows seek; with Alt they are Back and Forward's, which stay put behind a dialog.
+  const press = (init: KeyboardEventInit) =>
+    player!.dispatchEvent(
+      new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true }),
+    );
+  player!.currentTime = 20;
+  press({ key: 'ArrowLeft', altKey: true });
+  expect(player!.currentTime).toBe(20);
+  press({ key: 'ArrowLeft' });
+  expect(player!.currentTime).toBe(15);
 });
 
 it('renders video previews in composer tray, TurnImages, and inline Markdown', async () => {
@@ -249,7 +260,9 @@ it('dispatches open_media_file and save_media_as with cwd for workspace Markdown
       kind: 'tool',
       text: 'bash ffmpeg',
       state: 'complete',
-      attachments: [{ path: '/cap/t1/made-demo.mp4', name: 'made-demo.mp4', mediaType: 'video/mp4' }],
+      attachments: [
+        { path: '/cap/t1/made-demo.mp4', name: 'made-demo.mp4', mediaType: 'video/mp4' },
+      ],
     },
   ];
 
@@ -263,7 +276,9 @@ it('dispatches open_media_file and save_media_as with cwd for workspace Markdown
   );
   await flush();
 
-  const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button.video-thumbnail'));
+  const buttons = Array.from(
+    container.querySelectorAll<HTMLButtonElement>('button.video-thumbnail'),
+  );
   expect(buttons).toHaveLength(2);
 
   await act(async () => {
@@ -301,7 +316,9 @@ it('dispatches open_media_file and save_media_as with cwd for workspace Markdown
     buttons[1]!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
   });
   await flush();
-  const capMenuItems = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+  const capMenuItems = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
+  );
   await act(async () => {
     capMenuItems[0]!.click();
   });

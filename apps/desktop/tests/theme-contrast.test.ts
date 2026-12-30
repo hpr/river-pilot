@@ -2,7 +2,14 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
 import { palettes } from '../src/colorTheme';
 import { baseStyle, paletteStyles } from './themeStyles';
-import { contrast, faintControls, rgb, TEXT_CONTRAST, unreadableText } from '../src/themeContrast';
+import {
+  contrast,
+  CONTROL_CONTRAST,
+  faintControls,
+  rgb,
+  TEXT_CONTRAST,
+  unreadableText,
+} from '../src/themeContrast';
 
 /** `--name: value` pairs of the block for the window, whose first selector is exactly `selector`. */
 function block(css: string, selector: string): Record<string, string> {
@@ -67,6 +74,16 @@ describe.each(palettes)('$name controls', ({ id, forcedMode }) => {
     'the edge of a button or a field stands out from what it sits on in %s',
     (_mode, values) => {
       expect(faintControls(values)).toEqual([]);
+    },
+  );
+
+  // The box of an amount shows the focus by its edge alone (`.wallet-custom-amount`).
+  test.each(cases)(
+    'the edge of a focused amount stands out from its resting one in %s',
+    (_mode, values) => {
+      expect(contrast(rgb(values.text), rgb(values.control))).toBeGreaterThanOrEqual(
+        CONTROL_CONTRAST,
+      );
     },
   );
 

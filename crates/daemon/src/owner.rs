@@ -59,22 +59,42 @@ pub(crate) fn process_creation_time(handle: windows_sys::Win32::Foundation::HAND
 #[cfg(target_os = "windows")]
 pub(crate) fn windows_parents() -> Option<std::collections::HashMap<u32, u32>> {
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE, SetLastError},
         System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         },
     };
-    // SAFETY: taking a read-only process snapshot.
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
-        return None;
-    }
+    let snap = match river_pilot_process::retry_on_bad_length(|| {
+        // SAFETY: taking a read-only process snapshot.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
+            Ok(snap)
+        } else {
+            // SAFETY: immediately follows a failed Win32 call.
+            Err(unsafe { GetLastError() })
+        }
+    }) {
+        Ok(snap) => snap,
+        Err(code) => {
+            // SAFETY: preserves the snapshot error for callers reading `last_os_error`.
+            unsafe { SetLastError(code) };
+            return None;
+        }
+    };
     let mut parents = std::collections::HashMap::new();
     // SAFETY: POD Win32 struct with `dwSize` initialized before calling `Process32FirstW`.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     let mut ok = unsafe { Process32FirstW(snap, &raw mut entry) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        unsafe {
+            let _ = CloseHandle(snap);
+            SetLastError(code);
+        }
+        return None;
+    }
     while ok != 0 {
         parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
         ok = unsafe { Process32NextW(snap, &raw mut entry) };

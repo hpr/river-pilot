@@ -31,7 +31,7 @@ pub const WANT: usize = 512;
 const DEFAULT_BYTES: usize = 16 * 1024;
 const MIN_BYTES: usize = 1024;
 /// The largest `limitBytes`. A reply passes its limit by at most one row.
-const MAX_BYTES: usize = 60 * 1024;
+const MAX_BYTES: usize = 128 * 1024;
 const REPLICA_BOOT_MAX_BYTES: usize = 256 * 1024;
 const ROWS: usize = 512;
 /// How many folds of a thread one `turns` call waits for.
@@ -368,8 +368,13 @@ pub fn turns(core: &Core, args: TurnsArgs) -> Result<Value> {
                     .is_autocommit()
                     .then(|| reader.conn.unchecked_transaction())
                     .transpose()?;
-                let (kept, related) =
-                    restore(&reader.conn, thread, &mut page.entries[first..], limit)?;
+                let (kept, related) = restore(
+                    &reader.conn,
+                    &reader.live_running,
+                    thread,
+                    &mut page.entries[first..],
+                    limit,
+                )?;
                 if first + kept < page.entries.len() {
                     page.entries.truncate(first + kept);
                     before = page.entries.last().map(row_seq).transpose()?;
@@ -482,6 +487,7 @@ fn row_seq(entry: &Entry) -> Result<i64> {
 /// holds a row), and those questions.
 fn restore(
     conn: &Connection,
+    live: &crate::store::LiveRunningItems,
     thread: &str,
     entries: &mut [Entry],
     limit: usize,
@@ -510,6 +516,7 @@ fn restore(
     while let Some(row) = found.next()? {
         let (id, seq, body): (String, i64, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
         let mut item: Value = serde_json::from_str(&body)?;
+        live.resolve(Some(thread), std::slice::from_mut(&mut item));
         crate::store::with_needs(conn, thread, &mut item)?;
         items.insert(id, crate::turns::full_entry(item, seq));
     }
@@ -678,12 +685,13 @@ impl Page {
     }
 }
 
-/// `tail`, read while no fold is half written: `turn_rows::write` writes a
-/// long fold in several holds of the store lock under `turn_rows::FOLDING`,
-/// and a read between two holds would answer with rows of two folds of one
-/// thread. Taken before the reader, in the order a fold takes them. A
-/// wanted thread with no position, such as one a write cut short left with
-/// rows of two folds, is folded first, as `turns` folds the thread it reads.
+/// `tail`, read while no wanted thread is half written: `turn_rows::write`
+/// writes a long fold in several holds of the store lock, and a read between
+/// two holds would answer with rows of two folds of one thread. Only a
+/// write of a thread in `want` holds the read up (`turn_rows::read_whole`).
+/// A wanted thread with no position, such as one a write cut short left
+/// with rows of two folds, is folded first, as `turns` folds the thread it
+/// reads.
 pub(crate) fn tail_folded(core: &Core, args: TailArgs) -> Result<Value> {
     ensure!(
         args.want.len() <= WANT,
@@ -699,8 +707,8 @@ pub(crate) fn tail_folded(core: &Core, args: TailArgs) -> Result<Value> {
             turn_rows::catch_up(core, thread)?;
         }
     }
-    let _folding = turn_rows::FOLDING.lock();
-    tail(&core.state.reader.lock().conn, args)
+    let want = args.want.clone();
+    turn_rows::read_whole(core, &want, |conn| tail(conn, args))
 }
 
 /// The entries of `TABLES`, and of `BY_THREAD` for the threads in `want`,
@@ -740,9 +748,10 @@ pub fn tail(conn: &Connection, args: TailArgs) -> Result<Value> {
 const REPLICA_SEQS: i64 = 5_000_000;
 /// The changed threads one `replica` reply reads at most.
 const REPLICA_THREADS: usize = 256;
-/// A cursor further behind than this is sent the whole of the small
-/// tables (queues, inboxes, requests and warps) rather than their changes,
-/// which would read every entry since it.
+/// Without a read of the log by table (`log::TblIndexMode::Fallback`), a
+/// cursor further behind than this is sent the whole of the small tables
+/// (queues, inboxes, requests and warps) rather than their changes, which
+/// would read every entry since it.
 const SMALL_SCAN: i64 = 100_000;
 /// The tables a reply sends the changed threads' state of, or the whole of.
 const SMALL_TABLES: &[&str] = &["queued_messages", "requests", "peer_inbox", "warps"];
@@ -1107,7 +1116,8 @@ pub(crate) fn replica_for_peer(
         .then(|| changes.last().map(|(seq, ..)| *seq))
         .flatten();
     let mut through = cut.unwrap_or(head.0);
-    let full = args.full || through - after > SMALL_SCAN;
+    let source = log::tbl_index_mode(&tx)?.source(SMALL_TABLES)?;
+    let full = args.full || (source.is_none() && through - after > SMALL_SCAN);
     // Each changed thread at its first change, in the order the changes
     // came: a reply cut short by its bytes ends before the first thread it
     // left out, so the cursor moves past every thread it sent.
@@ -1187,6 +1197,8 @@ pub(crate) fn replica_for_peer(
     let asked: HashSet<&str> = args.refresh.iter().map(String::as_str).collect();
     let small_touches: Vec<(i64, String, Option<String>)> = if full {
         Vec::new()
+    } else if let Some(source) = source {
+        log::first_owned_touches(&tx, source, SMALL_TABLES, (after, through))?
     } else {
         let mut stmt = tx.prepare_cached(
             "SELECT MIN(seq), tbl, thread_id FROM log INDEXED BY log_owned
@@ -2167,10 +2179,11 @@ fn thread_entry(
                     row["maxItemSeq"] = json!(max_seq);
                 }
             }
-            let open: Vec<Value> = crate::store::rows(&store.conn, UNFINISHED, [id])?
+            let mut open: Vec<Value> = crate::store::rows(&store.conn, UNFINISHED, [id])?
                 .into_iter()
                 .filter(open_item)
                 .collect();
+            store.live_running.resolve(Some(id), &mut open);
             row["openItems"] = json!(open);
         }
         None => row["gone"] = json!(true),

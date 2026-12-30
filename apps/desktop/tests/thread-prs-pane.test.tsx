@@ -526,9 +526,9 @@ describe('ThreadPrsPane', () => {
     // Raw stderr/stack string must NEVER render in the UI, and transient failure collapses quietly.
     expect(container.textContent).not.toContain('SECRET_INTERNAL_STDERR_STACK');
     expect(container.textContent).toContain('1 unavailable right now');
-    expect(container.querySelector('.thread-prs-inspector:empty')?.getAttribute('aria-hidden')).toBe(
-      'true',
-    );
+    expect(
+      container.querySelector('.thread-prs-inspector:empty')?.getAttribute('aria-hidden'),
+    ).toBe('true');
   });
 
   it('refills the page when notPr hydration empties the first page and keeps pagination/refresh visible while hasMore is true', async () => {
@@ -2301,5 +2301,127 @@ describe('ThreadPrsPane', () => {
     expect(headline.textContent).toBe('Blocked by conflicts');
     // One whole group needs no heading: the filter already counts it.
     expect(container.querySelector('.thread-prs-group-head')).toBeNull();
+  });
+
+  it('shows Required checks unknown instead of All checks passed when requiredChecksError is present', async () => {
+    const now = new Date().toISOString();
+    mockedWorkflow.mockResolvedValue({
+      repoUrl: 'https://github.com/acme/private',
+      owned: [
+        {
+          url: 'https://github.com/acme/private/pull/910',
+          owner: 'acme',
+          repo: 'private',
+          number: 910,
+          owned: true,
+          mentionCount: 0,
+          mentions: [],
+          needsRefresh: false,
+          pr: {
+            id: 'https://github.com/acme/private/pull/910',
+            threadId: baseThread.id,
+            url: 'https://github.com/acme/private/pull/910',
+            number: 910,
+            title: 'Degraded required checks lookup',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/unknown',
+            headRefOid: 'aaaa111',
+            baseRefName: 'main',
+            checks: 'unknown',
+            requiredChecksError: 'reading the rulesets: HTTP 403',
+            error: 'reading the rulesets: HTTP 403',
+            checkDetails: [
+              { name: 'CI', state: 'passed', link: 'https://github.com/acme/private/actions/1' },
+            ],
+            reviewDecision: 'APPROVED',
+            mergeable: 'MERGEABLE',
+            mergeStateStatus: 'CLEAN',
+            mergedAt: null,
+            lastCheckedAt: now,
+          },
+        },
+      ],
+      mentioned: [],
+      totalMentioned: 0,
+      hasMore: false,
+    } satisfies ThreadPrsReply);
+
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs']}>
+          <ThreadPrsPane thread={baseThread} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    const inspector = container.querySelector('.thread-prs-inspector')!;
+    expect(inspector.textContent).toContain('Required checks unknown');
+    expect(inspector.textContent).not.toContain('Status unavailable');
+    expect(inspector.textContent).not.toContain('All 1 checks passed');
+    expect(inspector.textContent).not.toContain('Checks passed');
+    const rowStatus = container.querySelector(
+      '.thread-prs-row-wrap[data-pr-url$="/910"] .thread-prs-row-status',
+    )!;
+    expect(rowStatus.textContent).toBe('Required checks unknown');
+
+    // A later full PR refresh failure (`Store::pr_error`) updates `error` while
+    // leaving `requiredChecksError`; the inspector must surface `Status unavailable`
+    // rather than masking the fetch failure behind `Required checks unknown`.
+    clearThreadPrsForTest();
+    mockedWorkflow.mockResolvedValue({
+      repoUrl: 'https://github.com/acme/private',
+      owned: [
+        {
+          url: 'https://github.com/acme/private/pull/911',
+          owner: 'acme',
+          repo: 'private',
+          number: 911,
+          owned: true,
+          mentionCount: 0,
+          mentions: [],
+          needsRefresh: false,
+          pr: {
+            id: 'https://github.com/acme/private/pull/911',
+            threadId: baseThread.id,
+            url: 'https://github.com/acme/private/pull/911',
+            number: 911,
+            title: 'Subsequent refresh failure',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/offline',
+            headRefOid: 'aaaa111',
+            baseRefName: 'main',
+            checks: 'unknown',
+            requiredChecksError: 'reading the rulesets: HTTP 403',
+            error: 'gh api graphql failed: offline',
+            checkDetails: [
+              { name: 'CI', state: 'passed', link: 'https://github.com/acme/private/actions/1' },
+            ],
+            reviewDecision: 'APPROVED',
+            mergeable: 'MERGEABLE',
+            mergeStateStatus: 'CLEAN',
+            mergedAt: null,
+            lastCheckedAt: now,
+          },
+        },
+      ],
+      mentioned: [],
+      totalMentioned: 0,
+      hasMore: false,
+    } satisfies ThreadPrsReply);
+
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs']}>
+          <ThreadPrsPane thread={{ ...baseThread, id: 't-refresh-err' }} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    const failedInspector = container.querySelector('.thread-prs-inspector')!;
+    expect(failedInspector.textContent).toContain('Status unavailable');
   });
 });

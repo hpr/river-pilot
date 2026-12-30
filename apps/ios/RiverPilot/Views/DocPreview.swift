@@ -62,6 +62,7 @@ struct DocPreview: Equatable {
     struct Line: Equatable {
         var text: String
         var heading = false
+        var task: MarkdownTaskState?
     }
 
     var steps: [PlanTask] = []
@@ -92,8 +93,13 @@ struct DocPreview: Equatable {
         case .quote(_, let blocks): blocks.flatMap(lines)
         case .list(_, let ordered, let items):
             items.prefix(limit).enumerated().flatMap { index, item in
-                item.flatMap(lines).enumerated().map { at, line in
-                    Line(text: at == 0 ? "\(ordered ? "\(index + 1)." : "•") \(line.text)" : line.text)
+                item.blocks.flatMap(lines).enumerated().map { at, line in
+                    guard at == 0 else { return line }
+                    if let task = item.task {
+                        return Line(text: line.text, heading: line.heading, task: task)
+                    }
+                    if line.task != nil { return line }
+                    return Line(text: "\(ordered ? "\(index + 1)." : "•") \(line.text)", heading: line.heading)
                 }
             }
         case .table(_, let header, let rows): ([header] + rows.prefix(limit)).map { Line(text: $0.map(plain).joined(separator: "  ")) }
@@ -174,19 +180,30 @@ struct DocCardView: View {
             if let preview {
                 ForEach(Array(preview.steps.enumerated()), id: \.offset) { _, step in
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Image(systemName: DocStep.symbol(step.status)).foregroundStyle(DocStep.color(step.status))
+                        if let state = MarkdownTaskState(planStatus: step.status) {
+                            TaskMark(state: state, fixedSize: 9, spins: false)
+                        }
                         Text(step.content)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
-                            .foregroundStyle(step.status == "completed" ? Theme.Palette.muted : .primary)
+                            .foregroundStyle(.primary)
                     }
                 }
                 ForEach(Array(preview.lines.enumerated()), id: \.offset) { _, line in
-                    Text(line.text)
-                        .fontWeight(line.heading ? .semibold : .regular)
-                        .foregroundStyle(.primary.opacity(line.heading ? 1 : 0.8))
-                        // Whole lines, cut by the page's foot and not by an ellipsis.
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let task = line.task {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            TaskMark(state: task, fixedSize: 9, spins: false)
+                            Text(line.text)
+                                .foregroundStyle(.primary.opacity(0.8))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else {
+                        Text(line.text)
+                            .fontWeight(line.heading ? .semibold : .regular)
+                            .foregroundStyle(.primary.opacity(line.heading ? 1 : 0.8))
+                            // Whole lines, cut by the page's foot and not by an ellipsis.
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             } else {
                 ForEach([0.95, 0.8, 0.9, 0.5], id: \.self) { share in
@@ -208,22 +225,14 @@ struct DocCardView: View {
     }
 }
 
-/// How a plan's step is marked, on its card and in the plan.
-enum DocStep {
-    static func symbol(_ status: String?) -> String {
-        switch status {
-        case "completed": "checkmark.circle.fill"
-        case "in_progress": "circle.dotted.circle"
-        case "cancelled": "xmark.circle"
-        default: "circle"
-        }
-    }
-
-    static func color(_ status: String?) -> Color {
-        switch status {
-        case "completed": Theme.Palette.success
-        case "in_progress": Theme.Palette.accent
-        default: Theme.Palette.muted
+extension MarkdownTaskState {
+    /// Maps a `PlanTask.status` string to its shared task-mark state, or `nil` for cancelled tasks.
+    init?(planStatus: String?) {
+        switch planStatus {
+        case "completed", "done": self = .done
+        case "in_progress": self = .inProgress
+        case "cancelled": return nil
+        default: self = .todo
         }
     }
 }

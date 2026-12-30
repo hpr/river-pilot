@@ -8,15 +8,23 @@ import type {
   Config,
   Item,
   KeyAction,
+  ModelOffer,
+  ModelOption,
   NeedsYouNotice,
   PhoneOfferState,
+  PhonePairing,
+  PhoneStatus,
+  ProviderConfig,
+  SharingOffer,
   Snapshot,
   Thread,
 } from '../types';
 import type { WelcomeState } from '../Welcome';
 import { stateScene } from './fixtures/states';
 import {
+  fullStatus,
   goneStatus,
+  hostedStatus,
   movingStatus,
   phonesBackend,
   phonesConnections,
@@ -35,6 +43,7 @@ import palette from './fixtures/palette.json';
 import { inboxItems } from './fixtures/inboxItems';
 import { modelHistory, modelInbox, modelPrs, modelStatus, modelTeam } from './fixtures/modelTeam';
 import { overviewPrs, overviewRows, overviewStatus } from './fixtures/overview';
+import { billingScenes, RECORDS_NOTHING } from './fixtures/billing';
 import exits from './fixtures/exit.json';
 import changes from './fixtures/changes.json';
 import recorded from './fixtures/tidewatch.json';
@@ -143,6 +152,60 @@ const exampleSharing = {
   },
 };
 
+/** `exampleSharing` after an upgrade: to a plan that offers no sharing, and to one that turned it off. */
+const exampleNoSharing = {
+  ...exampleSharing,
+  offered: false,
+  required: false,
+  email: 'sam@example.com',
+  title: '',
+  disclosure: '',
+  policyUrl: undefined,
+  promotion: undefined,
+  notice: RECORDS_NOTHING,
+};
+const exampleSharingStopped = {
+  ...exampleSharing,
+  required: false,
+  email: 'sam@example.com',
+  promotion: undefined,
+  asked: true,
+  notice: 'Turned off when you upgraded. You can turn it back on at any time.',
+  stoppedOnUpgrade: true,
+};
+
+/** One model under each kind of offer the model menu words. */
+const exampleOffers: [string, ModelOffer][] = (
+  [
+    [
+      'deepseek-v4.1-flash',
+      {
+        isPromo: true,
+        offerLabel: 'Free for 1 month',
+        promoEndsAtMs: Date.now() + 30 * 86_400_000,
+        billingMode: 'included_with_payg',
+      },
+    ],
+    [
+      'glm-5.3',
+      { badge: 'Launch week', isPromo: true, promoEndsAtMs: Date.now() + 5 * 86_400_000 },
+    ],
+    ['kimi-3.1-flash', { isFree: true }],
+    ['qwen-4-max', { billingMode: 'payg' }],
+    ['llama-5-large', { billingMode: 'included_with_payg' }],
+    ['mistral-large-4', {}],
+  ] satisfies [string, Partial<ModelOffer>][]
+).map(([model, offer]) => [
+  model,
+  {
+    requiresTraceSharing: false,
+    billingMode: 'included',
+    isFree: false,
+    isPromo: false,
+    ...offer,
+  },
+]);
+
 function scene(
   about: string,
   state: {
@@ -169,6 +232,7 @@ function scene(
       provider_wallets: { accounts: [], wallets: [] },
       provider_sharing: { accounts: [], offers: [] },
       provider_billing: { accounts: [], billing: [] },
+      refresh_provider_billing: { accounts: [], billing: [] },
       web_search: { configured: false, today: 0, dailyLimit: 100, threadDailyLimit: 10 },
       model_route: ({ model }: { model: string }) => ({
         model,
@@ -255,6 +319,234 @@ function withThreads(patches: Partial<Thread>[]) {
     snapshot: { ...snapshot, threads: snapshot.threads.map(patch) },
   };
 }
+/**
+ * Settings → Providers on a host with an account (limits, credit), key
+ * providers and a local server, some of them in trouble when `state` says so.
+ */
+function providersScene(about: string, state: 'connected' | 'attention' | 'empty'): Scene {
+  const trouble = state === 'attention';
+  const example: ModelOption[] = [
+    { id: 'example/kimi-3.1-pro', model: 'kimi-3.1-pro', defaultContextWindow: 262_000 },
+    {
+      id: 'example/deepseek-v4.1-flash',
+      model: 'deepseek-v4.1-flash',
+      defaultContextWindow: 128_000,
+    },
+    {
+      id: 'example/claude-opus-5-5',
+      model: 'claude-opus-5-5',
+      defaultContextWindow: 1_000_000,
+      images: true,
+    },
+  ].map((model) => ({
+    ...model,
+    api: 'responses',
+    endpoint: 'example',
+    provider: 'example',
+    providerName: 'Example',
+    group: 'example',
+    groupName: 'Example',
+    efforts: ['low', 'medium', 'high'],
+  }));
+  const local: ModelOption[] = ['qwen3-coder:30b', 'llama4:8b'].map((model) => ({
+    id: `ollama/${model}`,
+    model,
+    api: 'chat',
+    endpoint: 'ollama',
+    provider: 'ollama',
+    providerName: 'Ollama',
+    group: 'ollama',
+    groupName: 'Ollama',
+  }));
+  const listed = recorded.backend.models.models as ModelOption[];
+  const providers: ProviderConfig[] =
+    state === 'empty'
+      ? []
+      : [
+          {
+            id: 'example',
+            name: 'Example',
+            preset: 'example',
+            api: 'responses',
+            baseUrl: 'https://models.example.com/v1',
+            auth: 'bearer',
+            credential: 'session:example',
+          },
+          ...(snapshot.config.providers as ProviderConfig[]),
+          {
+            id: 'ollama',
+            name: 'Ollama',
+            preset: 'ollama',
+            api: 'chat',
+            baseUrl: 'http://localhost:11434/v1',
+            credential: 'none',
+          },
+        ];
+  const threads = withThreads([
+    { model: 'anthropic/claude-opus-5-5' },
+    { model: 'anthropic/claude-opus-5-5' },
+    { model: 'example/kimi-3.1-pro' },
+    { model: 'openai/gpt-5.5' },
+  ]);
+  return scene(about, {
+    rows: threads.rows,
+    snapshot: {
+      ...threads.snapshot,
+      config: {
+        ...snapshot.config,
+        defaultModel:
+          state === 'empty' ? snapshot.config.defaultModel : 'anthropic/claude-opus-5-5',
+        providers,
+        signIns:
+          state === 'empty'
+            ? {}
+            : {
+                example: {
+                  name: 'Example',
+                  issuer: 'https://auth.example.com',
+                  clientId: 'river-pilot',
+                },
+              },
+      },
+    },
+    selected: finishedFix,
+    settingsPage: 'endpoints',
+    commands: {
+      sign_in_status: {
+        signedIn: state !== 'empty',
+        ready: state === 'connected',
+        requiresReauth: trouble,
+        email: 'sam@example.com',
+        plan: 'pro',
+        pending: false,
+        error: null,
+        codeSignIn: false,
+        awaitingCode: false,
+      },
+    },
+    backend: {
+      ...recorded.backend,
+      // Match setup's fresh install: a sign-in offer and no discovered providers.
+      attach: {
+        ...recorded.backend.attach,
+        daemon: {
+          ...recorded.backend.attach.daemon,
+          capabilities: [
+            ...recorded.backend.attach.daemon.capabilities,
+            state === 'empty' ? 'provider_offer' : 'check_provider',
+          ],
+        },
+      },
+      check_provider: checkedProvider,
+      provider_offer: { shown: true },
+      models:
+        state === 'empty'
+          ? { models: [], errors: [], unavailable: [], providers: [] }
+          : {
+              models: trouble
+                ? listed.filter((model) => model.provider !== 'openai')
+                : [...example, ...listed, ...local],
+              errors: trouble
+                ? [
+                    {
+                      endpoint: 'openai',
+                      error:
+                        'listing models: OPENAI_API_KEY is not set in the environment that launched River Pilot',
+                    },
+                    {
+                      endpoint: 'ollama',
+                      error:
+                        'listing models: request to models failed: error sending request: connection refused',
+                    },
+                  ]
+                : [],
+              unavailable: [],
+              providers: providers.map((provider) => provider.id),
+            },
+      provider_presets: [
+        state === 'empty'
+          ? connectPreset
+          : {
+              id: 'example',
+              name: 'Example',
+              description: 'The models Example serves, with your Example account.',
+              connect: 'sign-in',
+              signIn: 'example',
+              recommendedModel: 'kimi-3.1-pro',
+              icon: 'M3 6.5A2.5 2.5 0 0 1 5.5 4h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 6.5ZM3 17.5A2.5 2.5 0 0 1 5.5 15h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 17.5Z',
+              default: false,
+              order: 5,
+              limits: { url: 'https://models.example.com/limits' },
+              wallet: { url: 'https://models.example.com/wallet' },
+              providers: [],
+            },
+        ...recorded.backend.provider_presets.map((preset) => ({
+          ...preset,
+          keyPrefixes: keyPrefixes[preset.id],
+          keyInEnvironment: state !== 'empty' && preset.id === 'google',
+        })),
+      ],
+      provider_limits:
+        state === 'connected'
+          ? {
+              accounts: ['example'],
+              limits: [
+                {
+                  account: 'example',
+                  name: 'Example',
+                  signIn: 1,
+                  windows: [
+                    {
+                      id: 'five_hour',
+                      label: '5-hour',
+                      usedPercent: 28,
+                      remainingPercent: 72,
+                      resetsAt: new Date(Date.now() + (3 * 60 + 12) * 60_000).toISOString(),
+                      windowSeconds: 18_000,
+                    },
+                    {
+                      id: 'seven_day',
+                      label: 'Weekly',
+                      usedPercent: 16,
+                      remainingPercent: 84,
+                      resetsAt: new Date(Date.now() + (4 * 24 + 6) * 3_600_000).toISOString(),
+                      windowSeconds: 604_800,
+                    },
+                  ],
+                  checkedAt: new Date().toISOString(),
+                },
+              ],
+            }
+          : { accounts: state === 'empty' ? [] : ['example'], limits: [] },
+      provider_wallets:
+        state === 'connected'
+          ? {
+              accounts: ['example'],
+              wallets: [
+                {
+                  account: 'example',
+                  name: 'Example',
+                  signIn: 1,
+                  walletId: 'personal',
+                  walletLabel: 'Personal',
+                  isTeam: false,
+                  balanceMicroUsd: 18_400_000,
+                  creditLimitMicroUsd: 0,
+                  heldMicroUsd: 0,
+                  availableMicroUsd: 18_400_000,
+                  lowBalance: false,
+                  canTopUp: true,
+                  billingRail: 'stripe',
+                  hasSavedCard: false,
+                  minTopupUsd: 5,
+                },
+              ],
+            }
+          : { accounts: [], wallets: [] },
+    },
+  });
+}
+
 /**
  * A signed Main build, as `update_status` answers, with a newer build
  * staged over it when `staged`.
@@ -371,6 +663,27 @@ function withTitled(patches: Record<string, Partial<Thread>>) {
     },
     snapshot: { ...snapshot, threads: snapshot.threads.map(patched) },
   };
+}
+
+/** The finished fix with reminders that came due before its last messages, for the strip above it. */
+function reminded(about: string, texts: string[]) {
+  const id = finishedFix ?? '';
+  const page = transcripts[id];
+  const due = texts.map((text, index): Item => ({
+    id: `lab-reminder-${index}`,
+    threadId: id,
+    seq: index + 1,
+    kind: 'system',
+    state: 'complete',
+    at: '2026-11-17T07:30:00Z',
+    text,
+  }));
+  return scene(about, {
+    rows,
+    snapshot,
+    selected: id,
+    transcripts: { [id]: { ...page, items: [...due, ...page.items] } },
+  });
 }
 
 function emptyPage(destination: Destination, about: string) {
@@ -823,15 +1136,20 @@ function setupScenes() {
 }
 
 /** Settings over the sample project, with Phones answering as `phones.ts` says and its code as `offer`. */
-function phonesScene(about: string, offer: PhoneOfferState, moving?: typeof movingStatus) {
-  const config = moving
-    ? {
-        ...snapshot.config,
-        connections: null,
-        phones: movingStatus.setting,
-        phonesMoving: movingStatus.setting?.address,
-      }
-    : { ...snapshot.config, connections: phonesConnections };
+function phonesScene(
+  about: string,
+  offer: PhoneOfferState,
+  status: PhoneStatus = phonesStatus,
+  code?: Partial<PhonePairing>,
+) {
+  const { connections, setting } = status;
+  const config = {
+    ...snapshot.config,
+    connections,
+    hostedRelays: status.hosted?.chosen,
+    // Only a computer whose move waits still has the older setting.
+    ...(setting && { phones: setting, phonesMoving: setting.address }),
+  };
   return scene(about, {
     rows,
     snapshot: { ...snapshot, config },
@@ -839,10 +1157,180 @@ function phonesScene(about: string, offer: PhoneOfferState, moving?: typeof movi
     settingsPage: 'phones',
     backend: {
       ...recorded.backend,
-      ...phonesBackend(offer, moving),
+      ...phonesBackend(offer, status, code),
     },
   });
 }
+
+/** How each recorded key preset's keys start, as a host that knows would say. */
+const keyPrefixes: Record<string, string[]> = {
+  openai: ['sk-proj-'],
+  anthropic: ['sk-ant-'],
+  google: ['AIza'],
+  openrouter: ['sk-or-'],
+  groq: ['gsk_'],
+  xai: ['xai-'],
+};
+
+/**
+ * What the lab's host answers a check of a provider not yet saved, after a moment so the
+ * check can be watched: Ollama runs and LM Studio does not, a variable in the environment
+ * holds a good key, and a typed key is accepted where it starts as its provider's keys do.
+ */
+function checkedProvider({ provider }: { provider: { baseUrl: string; credential: string } }) {
+  const answer = () => {
+    const { host } = new URL(provider.baseUrl);
+    if (host === 'localhost:11434')
+      return { models: ['qwen-4-coder', 'llama-5-70b', 'kimi-3.1-pro', 'glm-5.3-flash'] };
+    if (host.startsWith('localhost'))
+      return {
+        error: `request to models failed: error sending request for url (${provider.baseUrl}/models)`,
+      };
+    const preset = recorded.backend.provider_presets.find((each) =>
+      each.providers.some((template) => template.baseUrl === provider.baseUrl),
+    );
+    const starts = keyPrefixes[preset?.id ?? ''] ?? [];
+    const accepted =
+      provider.credential.startsWith('env:') ||
+      starts.some((prefix) => provider.credential.startsWith(`token:${prefix}`));
+    if (!accepted) return { error: 'models: HTTP 401 Unauthorized: No auth credentials found' };
+    return {
+      models: ['auto-code', ...[...Array(311).keys()].map((at) => `model-${at + 1}`)],
+    };
+  };
+  return new Promise((resolve) => setTimeout(() => resolve(answer()), 900));
+}
+
+/** The same sign-in is available in setup and in an empty Providers list. */
+const connectPreset = {
+  id: 'example',
+  name: 'Example',
+  description: 'The models Example serves, with your Example account. Signing in is optional.',
+  connect: 'sign-in',
+  signIn: 'example',
+  firstRun: true,
+  offer: {
+    badge: 'Launch offer',
+    title: 'Free tokens',
+    text: 'Sign in with an Example account and use its models at no cost. Limits apply.',
+    ground: ['#0a1433', '#183584', '#1f4196'],
+    mark: ['#ffffff', '#f0f4ff', '#e3ebff'],
+    headline: ['Free tokens'],
+    tagline: 'Use the latest open models',
+    models: [
+      { name: 'Model One', free: true },
+      { name: 'Model Two', free: true },
+      { name: 'Model Three' },
+    ],
+  },
+  // A neutral mark of the lab's own, two rounded bars, for the offer's pattern.
+  icon: 'M3 6.5A2.5 2.5 0 0 1 5.5 4h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 6.5ZM3 17.5A2.5 2.5 0 0 1 5.5 15h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 17.5Z',
+  default: true,
+  order: 5,
+  oauth: { name: 'Example', issuer: 'https://auth.example.com', clientId: 'river-pilot' },
+  providers: [
+    {
+      id: 'example',
+      name: 'Example',
+      api: 'responses',
+      baseUrl: 'https://models.example.com/v1',
+      auth: 'bearer',
+      credential: 'session:example',
+    },
+  ],
+};
+
+/** Setup's Connect step where the sign-in has an offer, in its card: on a fresh install, or
+    with two providers `added` and more found on the computer. */
+function connectOffer(about: string, added: boolean): Scene {
+  return scene(about, {
+    ...none,
+    snapshot: {
+      ...snapshot,
+      config: {
+        ...snapshot.config,
+        providers: added
+          ? snapshot.config.providers.filter((provider) => provider.id !== 'google')
+          : [],
+        signIns: {},
+      },
+      threads: [],
+      welcome: { threadId: null, dismissed: false },
+    },
+    backend: {
+      ...recorded.backend,
+      attach: {
+        ...recorded.backend.attach,
+        daemon: {
+          ...recorded.backend.attach.daemon,
+          // Nothing is found on a fresh install's computer: its host looks for nothing.
+          capabilities: [
+            ...recorded.backend.attach.daemon.capabilities,
+            ...(added ? ['check_provider'] : []),
+            'provider_offer',
+          ],
+        },
+      },
+      check_provider: checkedProvider,
+      // Its service says the offer is on, so its card shows.
+      provider_offer: { shown: true },
+      welcome_connectivity: {
+        __error: 'No provider is ready. default: No model provider is configured',
+      },
+      provider_presets: [
+        connectPreset,
+        ...recorded.backend.provider_presets.map((preset) => ({
+          ...preset,
+          keyPrefixes: keyPrefixes[preset.id],
+          keyInEnvironment: added && preset.id === 'google',
+        })),
+      ],
+    },
+  });
+}
+
+/** Settings open on Privacy, with an account's data sharing in the state `offer`, if it has any. */
+const privacySettings = (about: string, offer?: SharingOffer): Scene =>
+  scene(about, {
+    rows,
+    snapshot: {
+      ...snapshot,
+      config: { ...snapshot.config, updates: { automatic: true } },
+    },
+    selected: finishedFix,
+    settingsPage: 'privacy',
+    commands: { update_status: signedBuild(false) },
+    ...(offer && {
+      backend: {
+        ...recorded.backend,
+        provider_sharing: { accounts: [offer.account], offers: [offer] },
+        provider_sharing_set: {
+          offer: {
+            ...offer,
+            enabled: true,
+            notice: undefined,
+            stoppedOnUpgrade: false,
+            revision: 1,
+          },
+          changed: false,
+        },
+      },
+    }),
+  });
+
+/** Settings open on Providers, with the account's billing in one of its states. */
+const billingSettings = (
+  about: string,
+  state: (typeof billingScenes)[keyof typeof billingScenes],
+): Scene =>
+  scene(about, {
+    rows,
+    snapshot: { ...snapshot, config: { ...snapshot.config, ...state.config } },
+    selected: finishedFix,
+    settingsPage: 'endpoints',
+    commands: state.commands,
+    backend: { ...recorded.backend, ...state.backend },
+  });
 
 export const scenes = {
   threads: opened,
@@ -881,16 +1369,15 @@ export const scenes = {
     about: 'Sharing providers and default audience.',
     settingsPage: 'sharing',
   },
-  'settings-privacy': scene('Privacy and local history, in a build that updates itself.', {
-    rows,
-    snapshot: {
-      ...snapshot,
-      config: { ...snapshot.config, updates: { automatic: true } },
-    },
-    selected: finishedFix,
-    settingsPage: 'privacy',
-    commands: { update_status: signedBuild(false) },
-  }),
+  'settings-privacy': privacySettings('Privacy and local history, in a build that updates itself.'),
+  'settings-privacy-no-sharing': privacySettings(
+    'Privacy for an account on a plan that offers no data sharing: what its provider says, and no switch.',
+    exampleNoSharing,
+  ),
+  'settings-privacy-sharing-stopped': privacySettings(
+    'Privacy after an upgrade turned data sharing off: the switch, off, and why.',
+    exampleSharingStopped,
+  ),
   'settings-keys': { ...opened, about: 'Keyboard shortcuts and bindings.', settingsPage: 'keys' },
   'settings-about': {
     ...opened,
@@ -900,6 +1387,33 @@ export const scenes = {
   phones: phonesScene(
     'Settings → Phones on a computer the update moved to Iroh: the once-only notice, public relays, and two phones, one direct and one relayed.',
     { state: 'open', expiresAt: Date.now() + 10 * 60_000, remaining: 600 },
+  ),
+  'phones-hosted': phonesScene(
+    'Phones in a build that offers River Pilot’s relays, chosen and in use.',
+    { state: 'open', expiresAt: Date.now() + 10 * 60_000, remaining: 600 },
+    hostedStatus,
+  ),
+  'phones-hosted-full': phonesScene(
+    'Phones with River Pilot’s relays chosen but not used, because they take at most 20 phones and linked computers.',
+    { state: 'open', expiresAt: Date.now() + 10 * 60_000, remaining: 600 },
+    fullStatus,
+  ),
+  'phones-direct-only': phonesScene(
+    'Phones, with a code no relay lets a new phone in with, once Pair a phone is clicked: it works only on the same network or VPN.',
+    { state: 'open', expiresAt: Date.now() + 10 * 60_000, remaining: 600 },
+    hostedStatus,
+    { relay: null, directOnly: true },
+  ),
+  'phones-new-code': phonesScene(
+    'Phones, with a code whose relay this computer has left, once Pair a phone is clicked: it may no longer work from other networks, and New code makes another.',
+    {
+      state: 'open',
+      expiresAt: Date.now() + 10 * 60_000,
+      remaining: 540,
+      relay: 'https://relay-b.example./',
+    },
+    hostedStatus,
+    { relay: 'https://relay-a.example./', directOnly: false },
   ),
   'phones-button': scene(
     'The title bar’s phone button, with one phone connected: click it for the popover that allows, pairs and lists phones.',
@@ -1298,7 +1812,7 @@ export const scenes = {
               tagline: 'Use the latest open models',
               models: [
                 { name: 'Model One', free: true },
-                { name: 'Model Two' },
+                { name: 'Model Two', free: true },
                 { name: 'Model Three' },
               ],
             },
@@ -1318,10 +1832,39 @@ export const scenes = {
               },
             ],
           },
+          // An account to sign in to beside its vendor's key, so its button offers both ways.
+          {
+            id: 'chatgpt',
+            name: 'ChatGPT',
+            description: 'OpenAI’s models on your ChatGPT plan. Sign in with your ChatGPT account.',
+            connect: 'sign-in',
+            signIn: 'chatgpt-lab',
+            default: false,
+            order: 10,
+            oauth: { name: 'ChatGPT', issuer: 'https://auth.example.com', clientId: 'river-pilot' },
+            providers: [
+              {
+                id: 'chatgpt',
+                name: 'ChatGPT',
+                api: 'responses',
+                baseUrl: 'https://chat.example.com/v1',
+                auth: 'bearer',
+                credential: 'session:chatgpt-lab',
+              },
+            ],
+          },
           ...recorded.backend.provider_presets,
         ],
       },
     },
+  ),
+  'connect-offer': connectOffer(
+    "Setup's Connect step on a fresh install: the sign-in's offer in its card, a button each for the providers to add, and Set up later.",
+    false,
+  ),
+  'connect-added': connectOffer(
+    "Setup's Connect step with two providers added and more to add: the sign-in's offer in its card, a server found running, a key in the environment, and Continue.",
+    true,
   ),
   'task-list': scene(
     'A reply that tracks its work as a task list: done, under way, and still to do.',
@@ -1507,6 +2050,14 @@ export const scenes = {
     ),
     { closable: [], outstandingRequests: waitingOn },
   ),
+  reminder: reminded('One reminder above a thread, with bold, code and a link.', [
+    'Check the **release build** and the [crash report](https://example.com/crashes/118) before `main` is frozen at 18:00',
+  ]),
+  reminders: reminded('Three reminders above a thread: one short, one with a list, one long.', [
+    '**Ask again** about the yearly price: see `src/format.js`',
+    'Before the release:\n\n1. Run the tests on a phone\n2. Read the [crash report](https://example.com/crashes/118)\n\n| Page | Errors |\n| --- | --- |\n| Home | 2 |',
+    'Look at [tidewatch#482](https://github.com/example/tidewatch/pull/482) once its tests are green. If the station list still flickers, compare it with the build from Monday, and write down which **browser and window size** you used',
+  ]),
   empty: scene('No threads, after the welcome is dismissed.', {
     ...none,
     snapshot: { ...snapshot, threads: [] },
@@ -1530,7 +2081,7 @@ export const scenes = {
     unwritten: [first.id],
   }),
   'model-sharing': scene(
-    'The model menu asking for the data sharing a model needs: open it (⌘/) and pick Example’s Kimi. Apply waits for the box.',
+    'The model menu asking for the data sharing a model needs: open it (⌘/) and pick Example’s Kimi. Apply waits for the box. Example’s other models each have an offer of their own.',
     {
       rows,
       snapshot: {
@@ -1566,6 +2117,16 @@ export const scenes = {
               provider: 'example',
               providerName: 'Example',
             },
+            ...exampleOffers.map(([model, offer]) => ({
+              api: 'responses',
+              efforts: ['low', 'medium', 'high'],
+              endpoint: 'example',
+              id: `example/${model}`,
+              model,
+              provider: 'example',
+              providerName: 'Example',
+              offer,
+            })),
             ...recorded.backend.models.models,
           ],
         },
@@ -1739,6 +2300,107 @@ export const scenes = {
         },
       },
     },
+  ),
+  providers: providersScene(
+    'Settings → Providers with one of each kind: an account with limits and credit, keys, and a server on this machine, with threads on them.',
+    'connected',
+  ),
+  'providers-attention': providersScene(
+    'Settings → Providers when most of them need something: a sign-in that ran out, a key that is not set, a server that is not running.',
+    'attention',
+  ),
+  'providers-empty': providersScene('Settings → Providers before any provider is set up.', 'empty'),
+  'add-provider': scene(
+    '"Add provider" on a host that checks providers: a server found running, a key in the environment, keys known by how they start.',
+    {
+      rows,
+      snapshot: {
+        ...snapshot,
+        config: {
+          ...snapshot.config,
+          providers: snapshot.config.providers.filter((provider) => provider.id !== 'google'),
+        },
+      },
+      selected: finishedFix,
+      settingsPage: 'endpoints',
+      backend: {
+        ...recorded.backend,
+        attach: {
+          ...recorded.backend.attach,
+          daemon: {
+            ...recorded.backend.attach.daemon,
+            capabilities: [...recorded.backend.attach.daemon.capabilities, 'check_provider'],
+          },
+        },
+        check_provider: checkedProvider,
+        provider_presets: [
+          {
+            id: 'example',
+            name: 'Example',
+            description: 'The models Example serves, with your Example account.',
+            connect: 'sign-in',
+            signIn: 'example',
+            oauth: { name: 'Example', issuer: 'https://auth.example.com', clientId: 'river-pilot' },
+            // A neutral mark of the lab's own, two rounded bars.
+            icon: 'M3 6.5A2.5 2.5 0 0 1 5.5 4h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 6.5ZM3 17.5A2.5 2.5 0 0 1 5.5 15h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 17.5Z',
+            default: false,
+            order: 5,
+            providers: [
+              {
+                id: 'example',
+                name: 'Example',
+                api: 'responses',
+                baseUrl: 'https://models.example.com/v1',
+                auth: 'bearer',
+                credential: 'session:example',
+              },
+            ],
+          },
+          ...recorded.backend.provider_presets.map((preset) => ({
+            ...preset,
+            keyPrefixes: keyPrefixes[preset.id],
+            keyInEnvironment: preset.id === 'google',
+            recommendedModel: preset.id === 'openrouter' ? 'auto-code' : undefined,
+          })),
+        ],
+      },
+    },
+  ),
+  billing: billingSettings(
+    'Settings → Providers with prepaid credits, a monthly limit, automatic reload and a refund to ask for.',
+    billingScenes.inUse,
+  ),
+  'billing-new': billingSettings(
+    'Settings → Providers for an account that has never bought credits: only a way to add some.',
+    billingScenes.neverBought,
+  ),
+  'billing-limit': billingSettings(
+    'Settings → Providers with the monthly limit reached, so automatic reload waits.',
+    billingScenes.limitReached,
+  ),
+  'billing-reload': billingSettings(
+    'Settings → Providers with a saved card and automatic reload off. Turn it on to read the terms.',
+    billingScenes.readyToTurnOn,
+  ),
+  'billing-sold': billingSettings(
+    'Settings → Providers where credits and plans are sold.',
+    billingScenes.sold,
+  ),
+  'billing-not-sold': billingSettings(
+    'Settings → Providers where the service does not sell credits or plans.',
+    billingScenes.notSold,
+  ),
+  'billing-plans': billingSettings(
+    'Settings → Providers with plans to upgrade to, and what each means for recording conversations.',
+    billingScenes.plansToBuy,
+  ),
+  'billing-paid': billingSettings(
+    'Settings → Providers on a paid plan that records nothing, with others to switch to.',
+    billingScenes.onPro,
+  ),
+  'billing-paid-sharing': billingSettings(
+    'Settings → Providers on a paid plan that records nothing unless sharing is turned back on.',
+    billingScenes.onPlus,
   ),
   'model-menu-empty': {
     ...scene('The model menu when the only provider is a signed-in account that lists no models.', {

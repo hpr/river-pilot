@@ -875,6 +875,23 @@ export function StatusBar({
 
   const leftItems = renderSection(layout.left);
   const rightItems = renderSection(layout.right);
+  const codeModeActive = thread ? Boolean(thread.codeMode) : Boolean(config.codeMode);
+  const codeModeBadge = codeModeActive ? (
+    <span
+      className="status-code-mode"
+      aria-label="Code Mode active"
+      title={
+        thread
+          ? 'Code Mode active on this thread (minimal RISC toolset + QuickJS exec subprocess)'
+          : 'Code Mode enabled by default for new threads'
+      }
+    >
+      <span className="status-code-mode-tag" aria-hidden="true">
+        JS
+      </span>
+      code mode
+    </span>
+  ) : null;
   const refusedHost = hosts.hosts.find((link) => link.state === 'incompatible' && link.error);
   const hostNoticeText = refusedHost?.error ?? null;
   const hostNotice = hostNoticeText ? (
@@ -898,11 +915,12 @@ export function StatusBar({
       {setupNotice}
       {hostNotice}
       <NoticeLine />
-      {rightItems.length > 0 && (
+      {(rightItems.length > 0 || codeModeBadge) && (
         <div className="status-bar-section status-bar-right">
           {/* Keeps the right-hand widgets at the bar's right end, whichever of them show:
               a margin on a widget that is hidden, or only a box around others, moves nothing. */}
           <span className="status-bar-push" aria-hidden="true" />
+          {codeModeBadge}
           {rightItems}
         </div>
       )}

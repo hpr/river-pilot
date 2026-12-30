@@ -16,6 +16,7 @@ use river_pilot_harness::{
     ChatClient, HeaderPolicy, HttpClient, InteractionsClient, MessagesClient, Preflight,
     ResponsesClient, RetryPolicy, SessionAuth, SharedBackoff,
     dialect::Dialect,
+    request_body::ZstdRequests,
     responses::{
         CLIENT_REQUIRED, Completion, EventSink, ModelEntry, Request, RequestError,
         SHARING_REQUIRED, StreamEvent, TERMS_REQUIRED, TRACE_SHARING_REQUIRED,
@@ -72,6 +73,11 @@ pub trait Account: SessionAuth {
     /// requiring reauthentication (`explicit` when the user pressed Try again).
     fn try_recover(&self, _explicit: bool) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async { Ok(false) })
+    }
+    /// The sign-in it holds now: each sign-in and sign-out moves it, so what
+    /// one person's account was told is never taken for another's.
+    fn sign_in(&self) -> u64 {
+        0
     }
     /// What the account is called where the user signs in.
     fn label(&self) -> String;
@@ -175,6 +181,14 @@ impl Accounts {
             self.left_out.read().contains_key(name)
                 || self.get(name).is_some_and(|account| !account.ready())
         })
+    }
+
+    /// The sign-in `provider`'s account holds now (`Account::sign_in`).
+    fn sign_in(&self, provider: &Provider) -> u64 {
+        provider
+            .account()
+            .and_then(|name| self.get(name))
+            .map_or(0, |account| account.sign_in())
     }
 
     /// What `provider`'s account is called and where it can appeal, if it is
@@ -681,7 +695,7 @@ pub(crate) type Landed = tokio::sync::watch::Receiver<Option<Arc<Result<Value, S
 /// what it lists, its result once it ends, and its task.
 struct Flight {
     id: u64,
-    providers: Vec<(Provider, bool)>,
+    providers: Vec<(Provider, Option<u64>)>,
     mode: ListMode,
     key_generation: u64,
     /// Whether nothing it lists is kept (`Config::supposed`).
@@ -704,9 +718,9 @@ impl Drop for Landing<'_> {
 
 struct Listed {
     loaded: Instant,
-    /// The providers as listed, and which of them were signed out: a
+    /// The providers as listed, each with its sign-in (`listed_for`): a
     /// change to either makes the references stale.
-    providers: Vec<(Provider, bool)>,
+    providers: Vec<(Provider, Option<u64>)>,
     ids: Vec<String>,
     /// The picker rows published with these exact references, unless a
     /// provider failed to answer. Individual provider slots can advance
@@ -728,6 +742,12 @@ struct Listing {
     /// The `anthropic-beta` flags a Messages listing carries
     /// (`Dialect::betas`), which may change what the server lists.
     betas: Vec<String>,
+    /// Fixed custom provider headers from `api-keys/provider-headers.toml`.
+    headers: crate::provider::CustomHeaders,
+    /// The field each model's offer is read from (`offer_field`).
+    offer_field: Option<&'static str>,
+    /// The sign-in it is read on (`Account::sign_in`).
+    sign_in: u64,
 }
 
 struct CachedModels {
@@ -740,6 +760,9 @@ struct CachedModels {
 #[derive(Default)]
 struct Slot {
     cached: RwLock<Option<CachedModels>>,
+    /// Whether the list's server takes zstd requests, as the last list said
+    /// or a request refused since.
+    zstd: ZstdRequests,
     refresh: tokio::sync::Mutex<Option<Failed>>,
 }
 
@@ -991,10 +1014,8 @@ impl Catalog {
     /// results. A warm picker only reads: it must not give old rows another
     /// fifteen minutes of routing life or overwrite a concurrent refresh.
     pub(crate) fn picker_mode(&self, config: &Config) -> ListMode {
-        let listings = self.listings.lock();
         if config.providers.iter().any(|provider| {
-            listings
-                .get(&listing_key(provider))
+            self.slot(provider)
                 .is_some_and(|slot| slot.cached.read().is_some())
         }) {
             ListMode::Picker
@@ -1015,10 +1036,11 @@ impl Catalog {
             return None;
         }
         let mut newest = None;
-        let listings = self.listings.lock();
-        for (provider, signed_out) in &current {
-            if !signed_out && (provider.models.listed() || seat_listing_url(provider).is_some()) {
-                let slot = listings.get(&listing_key(provider))?;
+        for (provider, sign_in) in &current {
+            if sign_in.is_some()
+                && (provider.models.listed() || seat_listing_url(provider).is_some())
+            {
+                let slot = self.slot(provider)?;
                 let loaded = slot.cached.read().as_ref()?.loaded;
                 if loaded.elapsed() >= LISTING_TTL {
                     return None;
@@ -1026,7 +1048,6 @@ impl Catalog {
                 newest = newest.max(Some(loaded));
             }
         }
-        drop(listings);
         let listed = self.listed.lock();
         let list = listed.as_ref()?;
         if list.providers != current
@@ -1041,11 +1062,7 @@ impl Catalog {
     pub(crate) fn recheck_picker(&self, config: &Config) {
         if config.providers.iter().any(|provider| {
             !self.accounts.signed_out(provider)
-                && self
-                    .listings
-                    .lock()
-                    .get(&listing_key(provider))
-                    .is_some_and(|slot| slot.needs_check())
+                && self.slot(provider).is_some_and(|slot| slot.needs_check())
         }) {
             self.flight(config, ListMode::Recheck);
         }
@@ -1142,7 +1159,7 @@ impl Catalog {
     fn known_models(&self, provider: &Provider) -> Option<Vec<ModelEntry>> {
         self.accounts.require_ready(provider).ok()?;
         let cached = || {
-            let slot = self.listings.lock().get(&listing_key(provider)).cloned()?;
+            let slot = self.slot(provider)?;
             let models = slot.cached.read().as_ref()?.models.clone();
             Some(models)
         };
@@ -1187,7 +1204,7 @@ impl Catalog {
         if !provider.open_router() || !provider.models.listed() {
             return None;
         }
-        let slot = self.listings.lock().get(&listing_key(provider)).cloned()?;
+        let slot = self.slot(provider)?;
         let cached = slot.cached.read();
         let entry = cached
             .as_ref()?
@@ -1201,10 +1218,41 @@ impl Catalog {
     /// said last. None when it does not say: a 413 still does. Like
     /// `known_chat`, never waits on a list.
     fn max_request_bytes(&self, provider: &Provider) -> Option<u64> {
-        let slot = self.listings.lock().get(&listing_key(provider)).cloned()?;
+        let slot = self.slot(provider)?;
         let cached = slot.cached.read();
         // One answer for the whole list, so any entry has it.
         cached.as_ref()?.models.first()?.max_request_bytes
+    }
+
+    /// Set while `provider`'s service takes request bodies compressed with
+    /// zstd: its last model list said so, and it has refused none since. Like
+    /// `known_chat`, never waits on a list.
+    fn zstd_requests(&self, provider: &Provider) -> Option<ZstdRequests> {
+        let slot = self.slot(provider)?;
+        slot.zstd.accepted().then(|| slot.zstd.clone())
+    }
+
+    /// Whether `provider`'s last cached listing flagged `id` with
+    /// `prefers_search_tool: true`. Only presets that advertise a server
+    /// model-offer field (`offer_field`) honor the flag, so third-party
+    /// providers never receive it. Like `known_chat`, `max_request_bytes`,
+    /// and `zstd_requests`, never waits on a list or starts a network request.
+    fn known_prefers_search_tool(&self, provider: &Provider, id: &str) -> bool {
+        if offer_field(provider).is_none() || self.accounts.require_ready(provider).is_err() {
+            return false;
+        }
+        let Some(slot) = self.slot(provider) else {
+            return false;
+        };
+        let cached = slot.cached.read();
+        cached
+            .as_ref()
+            .and_then(|listed| {
+                listed.models.iter().find(|entry| {
+                    entry.id == id && provider.models.keeps(&entry.id, entry.owned_by.as_deref())
+                })
+            })
+            .is_some_and(|entry| entry.prefers_search_tool)
     }
 
     /// Use a listed context length as the default only. An explicit choice,
@@ -1228,7 +1276,7 @@ impl Catalog {
         mode: ListMode,
         deadline: &Deadline,
     ) -> Result<Vec<ModelEntry>> {
-        let key = listing_key(provider);
+        let key = self.listing_key(provider);
         let slot = self.listings.lock().entry(key).or_default().clone();
         // A background check holds the refresh lock across the network
         // request. Neither a picker nor a turn with valid metadata waits.
@@ -1290,6 +1338,9 @@ impl Catalog {
                         false,
                     ),
                     Ok(Ok(models)) => {
+                        // One answer for the whole list, so any entry has it.
+                        slot.zstd
+                            .set(models.first().is_some_and(|model| model.accepts_zstd));
                         *slot.cached.write() = Some(CachedModels {
                             loaded: Instant::now(),
                             models: models.clone(),
@@ -1317,15 +1368,23 @@ impl Catalog {
         let endpoint = provider.endpoint();
         let session = self.accounts.session(provider);
         if let Some(url) = provider.models_url() {
-            return river_pilot_harness::auth::list_models_at(endpoint, session, &url).await;
+            return river_pilot_harness::auth::list_models_at_with_headers(
+                endpoint,
+                session,
+                &url,
+                offer_field(provider),
+                provider.headers.iter(),
+            )
+            .await;
         }
         if let Some(url) = seat_listing_url(provider) {
-            let (status, text) = river_pilot_harness::auth::json_at(
+            let (status, text) = river_pilot_harness::auth::json_at_with_headers(
                 endpoint,
                 session,
                 reqwest::Method::GET,
                 &url,
                 None,
+                provider.headers.iter(),
             )
             .await
             .with_context(|| format!("listing models at {url}"))?;
@@ -1340,12 +1399,14 @@ impl Catalog {
         match provider.api {
             Api::Responses => {
                 HttpClient::new(endpoint, retry)?
+                    .with_extra_headers(provider.headers.iter())?
                     .with_session(session)
                     .models()
                     .await
             }
             Api::Messages => {
                 MessagesClient::new(endpoint, retry)?
+                    .with_extra_headers(provider.headers.iter())?
                     .with_dialect(provider.dialect.clone())?
                     .with_session(session)
                     .models()
@@ -1353,12 +1414,14 @@ impl Catalog {
             }
             Api::Interactions => {
                 InteractionsClient::new(endpoint, retry)?
+                    .with_extra_headers(provider.headers.iter())?
                     .with_session(session)
                     .models()
                     .await
             }
             Api::Chat => {
                 ChatClient::new(endpoint, retry)?
+                    .with_extra_headers(provider.headers.iter())?
                     .with_session(session)
                     .models()
                     .await
@@ -1478,13 +1541,57 @@ impl Catalog {
         resolve_in(name, &ids, &order, reviewer.as_deref())
     }
 
-    /// The providers a listing for `config` covers, each with whether its
-    /// account is signed out.
-    fn listed_for(&self, config: &Config) -> Vec<(Provider, bool)> {
+    /// What one listing request for `provider` reads (`Listing`).
+    fn listing_key(&self, provider: &Provider) -> Listing {
+        let mut endpoint = provider.endpoint();
+        let url = provider.models_url().or_else(|| seat_listing_url(provider));
+        if url.is_some() {
+            // Providers at different paths read one `models.url` alike.
+            endpoint.base_url.clear();
+        }
+        let own = url.is_none();
+        Listing {
+            endpoint,
+            api: own.then_some(provider.api),
+            url,
+            betas: if own && provider.api == Api::Messages {
+                provider.dialect.betas.clone()
+            } else {
+                Vec::new()
+            },
+            headers: provider.headers.clone(),
+            offer_field: offer_field(provider),
+            sign_in: self.accounts.sign_in(provider),
+        }
+    }
+
+    /// `provider`'s listing as kept, if it was ever asked for on this sign-in.
+    fn slot(&self, provider: &Provider) -> Option<Arc<Slot>> {
+        let key = self.listing_key(provider);
+        self.listings.lock().get(&key).cloned()
+    }
+
+    /// The providers a listing for `config` covers, each with the sign-in it
+    /// is read on (`Account::sign_in`), none while its account is signed out.
+    fn listed_for(&self, config: &Config) -> Vec<(Provider, Option<u64>)> {
         config
             .providers
             .iter()
-            .map(|provider| (provider.clone(), self.accounts.signed_out(provider)))
+            .map(|provider| {
+                let on = !self.accounts.signed_out(provider);
+                (
+                    provider.clone(),
+                    on.then(|| self.accounts.sign_in(provider)),
+                )
+            })
+            .collect()
+    }
+
+    /// The sign-in each of `config`'s providers would be listed on now.
+    pub(crate) fn sign_ins(&self, config: &Config) -> Vec<u64> {
+        let providers = config.providers.iter();
+        providers
+            .map(|provider| self.accounts.sign_in(provider))
             .collect()
     }
 
@@ -1520,7 +1627,7 @@ impl Catalog {
     fn record_listing(
         &self,
         config: &Config,
-        providers: Vec<(Provider, bool)>,
+        providers: Vec<(Provider, Option<u64>)>,
         models: &[Value],
         failed: &[&str],
         model: Option<String>,
@@ -1869,9 +1976,8 @@ impl Catalog {
     pub(crate) fn only_on(&self, config: &Config, account: &str) -> bool {
         let lacks = |provider: &Provider| {
             // For want of an answer an old one is known, or the fixed models.
-            let listing = || self.listings.lock().get(&listing_key(provider)).cloned();
             let answered = !(provider.models.listed() || seat_listing_url(provider).is_some())
-                || listing().is_some_and(|slot| {
+                || self.slot(provider).is_some_and(|slot| {
                     let cached = slot.cached.read();
                     cached
                         .as_ref()
@@ -2169,26 +2275,39 @@ impl Catalog {
                 provider.display_name()
             );
         }
-        let owned_by = if !provider.owner_dialects.is_empty() {
+        let honor_search_flag = offer_field(provider).is_some();
+        let (owned_by, listing_prefers_search_tool) = if !provider.owner_dialects.is_empty() {
             self.models(provider, false)
                 .await
                 .context("Loading model ownership for request routing")?
                 .into_iter()
                 .find(|entry| entry.id == model)
-                .and_then(|entry| entry.owned_by)
+                .map_or((None, false), |entry| {
+                    (
+                        entry.owned_by,
+                        honor_search_flag && entry.prefers_search_tool,
+                    )
+                })
         } else if provider.needs_preset_owner_lookup() {
             // Best-effort lookup for preset-level owner flags: never fail
             // routing ahead of `accounts.require_ready()` when signed out.
-            self.models(provider, false).await.ok().and_then(|entries| {
-                entries
-                    .into_iter()
-                    .find(|entry| entry.id == model)
-                    .and_then(|entry| entry.owned_by)
-            })
+            self.models(provider, false)
+                .await
+                .ok()
+                .and_then(|entries| entries.into_iter().find(|entry| entry.id == model))
+                .map_or((None, false), |entry| {
+                    (
+                        entry.owned_by,
+                        honor_search_flag && entry.prefers_search_tool,
+                    )
+                })
         } else {
-            None
+            (None, false)
         };
         let mut dialect = provider.dialect_for(model, owned_by.as_deref());
+        if listing_prefers_search_tool {
+            dialect.prefers_search_tool = true;
+        }
         if dialect.open_router
             && dialect.efforts.is_empty()
             && let Some(chat) = self.known_chat(provider, model)
@@ -2200,6 +2319,7 @@ impl Catalog {
             provider: provider.clone(),
             model: model.to_owned(),
             owned_by,
+            listing_prefers_search_tool,
         })
     }
 
@@ -2316,25 +2436,11 @@ fn handle_reference(config: &Config, reference: &str) -> bool {
     crate::app::is_deployment_handle(model)
 }
 
-/// What one listing request for `provider` reads (`Listing`).
-fn listing_key(provider: &Provider) -> Listing {
-    let mut endpoint = provider.endpoint();
-    let url = provider.models_url().or_else(|| seat_listing_url(provider));
-    if url.is_some() {
-        // Providers at different paths read one `models.url` alike.
-        endpoint.base_url.clear();
-    }
-    let own = url.is_none();
-    Listing {
-        endpoint,
-        api: own.then_some(provider.api),
-        url,
-        betas: if own && provider.api == Api::Messages {
-            provider.dialect.betas.clone()
-        } else {
-            Vec::new()
-        },
-    }
+/// The listing field `provider`'s preset reads each model's offer from.
+fn offer_field(provider: &Provider) -> Option<&'static str> {
+    crate::provider::preset(&provider.preset)?
+        .model_offer_field
+        .as_deref()
 }
 
 /// Every catalog the ChatGPT preset (`presets/chatgpt.toml`) shipped before
@@ -2749,8 +2855,9 @@ pub async fn check_connection(core: &Core) -> Result<Value> {
 }
 
 /// Whether any provider answers inference: the default model new threads
-/// take (`Catalog::served_default`), and one listed model of each provider,
-/// at once. The first to answer wins.
+/// take (`Catalog::served_default`), and one listed model of each standalone
+/// provider or sign-in account (its preset's first route), at once. The first
+/// to answer wins.
 async fn check_providers(core: &Core, client: &dyn ResponsesClient) -> Result<Value> {
     let config = core.state.config.lock().clone();
     let catalog = &core.state.catalog;
@@ -2764,18 +2871,24 @@ async fn check_providers(core: &Core, client: &dyn ResponsesClient) -> Result<Va
         probe(client, &model).await?;
         Ok(Some((provider.id.clone(), model)))
     };
+    let probed = providers_to_probe(&config.providers);
+    let mut default_config = config.clone();
+    if !config.default_model_explicit {
+        default_config.providers = probed.iter().map(|provider| (*provider).clone()).collect();
+    }
     let mut checks = FuturesUnordered::new();
     let config = &config;
+    let default_config = &default_config;
     checks.push(Box::pin(async move {
         // Kept under the no-artificial-limits rule (confirmed by the
         // maintainer, 2026-11-24): a hung check fails, and the check can be run
         // again.
         let result = timeout(Duration::from_secs(12), async {
-            let default = catalog.served_default(config, Asking::List).await;
-            if handle_reference(config, &default) {
+            let default = catalog.served_default(default_config, Asking::List).await;
+            if handle_reference(default_config, &default) {
                 bail!("The default model {default:?} is a deployment handle, not a model");
             }
-            let route = catalog.route(config, &default).await?;
+            let route = catalog.route(default_config, &default).await?;
             once(&route.provider, route.reference()).await
         })
         .await
@@ -2784,7 +2897,7 @@ async fn check_providers(core: &Core, client: &dyn ResponsesClient) -> Result<Va
         ("default".to_owned(), result)
     })
         as BoxFuture<'_, (String, Result<Option<(String, String)>>)>);
-    for provider in &config.providers {
+    for provider in probed {
         checks.push(Box::pin(async move {
             // Kept under the no-artificial-limits rule (confirmed by the
             // maintainer, 2026-11-24): a hung check fails, and the check can be
@@ -2822,6 +2935,36 @@ async fn check_providers(core: &Core, client: &dyn ResponsesClient) -> Result<Va
         }
     }
     bail!("No provider is ready. {}", errors.join("; "))
+}
+
+/// One route per sign-in account (first in its preset's order, else configured
+/// order), plus every provider that does not use a sign-in account.
+fn providers_to_probe(providers: &[Provider]) -> Vec<&Provider> {
+    let rank = |p: &Provider, i: usize| {
+        let pos = crate::provider::preset(&p.preset).and_then(|preset| {
+            preset
+                .providers
+                .iter()
+                .position(|e| e.id == p.id)
+                .or_else(|| preset.providers.iter().position(|e| e.api == p.api))
+        });
+        (pos.unwrap_or(usize::MAX), i)
+    };
+    let mut chosen: HashMap<&str, usize> = HashMap::new();
+    for (i, p) in providers.iter().enumerate() {
+        if let Some(account) = p.account() {
+            let best = chosen.entry(account).or_insert(i);
+            if rank(p, i) < rank(&providers[*best], *best) {
+                *best = i;
+            }
+        }
+    }
+    providers
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| p.account().is_none_or(|a| chosen.get(a) == Some(i)))
+        .map(|(_, p)| p)
+        .collect()
 }
 
 async fn probe(client: &dyn ResponsesClient, model: &str) -> Result<String> {
@@ -3074,6 +3217,9 @@ pub struct Route {
     /// The owner the provider's listing names for the model, looked up for
     /// providers with owner dialects or mixed-owner preset flags.
     pub owned_by: Option<String>,
+    /// Whether the provider's listing set `prefers_search_tool: true` for
+    /// this model.
+    pub listing_prefers_search_tool: bool,
 }
 
 impl Route {
@@ -3149,6 +3295,7 @@ fn provider_endpoint_matches(left: &Provider, right: &Provider) -> bool {
         && left.base_url == right.base_url
         && left.auth == right.auth
         && left.credential == right.credential
+        && left.headers == right.headers
 }
 
 impl RoutedClient {
@@ -3228,9 +3375,15 @@ impl RoutedClient {
                     })?;
                 if !provider_endpoint_matches(&route.provider, live) {
                     route.provider = live.clone();
+                    route.listing_prefers_search_tool = state
+                        .catalog
+                        .known_prefers_search_tool(&route.provider, &route.model);
                     route.dialect = route
                         .provider
                         .dialect_for(&route.model, route.owned_by.as_deref());
+                    if route.listing_prefers_search_tool {
+                        route.dialect.prefers_search_tool = true;
+                    }
                 }
                 let scope_key = provider_scope_key(&route.provider);
                 // Capture `(epoch, backoff)` BEFORE reading any pinned secret
@@ -3265,11 +3418,15 @@ impl RoutedClient {
         // that model's dialect, so it gets only the efforts that model takes.
         if let Some(id) = settings.model_id.as_deref() {
             route.dialect = route.provider.dialect_for(id, route.owned_by.as_deref());
+            if route.listing_prefers_search_tool {
+                route.dialect.prefers_search_tool = true;
+            }
         }
         route.dialect.max_request_bytes = state.catalog.max_request_bytes(&route.provider);
+        route.dialect.zstd_requests = state.catalog.zstd_requests(&route.provider);
         let (header_policy, thread_flags, preflight) =
             if let Some(thread_id) = self.thread_id.as_deref() {
-                let thread = state.store.lock().find_thread(thread_id)?.ok_or_else(|| {
+                let thread = state.reader.lock().find_thread(thread_id)?.ok_or_else(|| {
                     RequestError::Terminal(format!(
                         "Thread {thread_id} no longer exists; refusing model request."
                     ))
@@ -3282,6 +3439,8 @@ impl RoutedClient {
                     crate::modules::model_request_policy(&self.core, &thread, &route.provider)?;
                 if let Some(base_url) = policy.base_url {
                     route.provider.base_url = base_url;
+                    // The model list spoke for the provider's own address.
+                    route.dialect.zstd_requests = None;
                 }
                 let expected_flags = thread.flags.clone();
                 let core = self.core.clone();
@@ -3290,7 +3449,7 @@ impl RoutedClient {
                 let preflight: Preflight = Arc::new(move || {
                     let current_flags = core
                         .state
-                        .store
+                        .reader
                         .lock()
                         .find_thread(&tid)
                         .map_err(|err| {
@@ -3447,20 +3606,22 @@ impl ResponsesClient for RoutedClient {
                     .as_deref()
                     .unwrap_or(request.model.as_str())
                     .to_owned();
-                let mut thread_privacy_locked = false;
-                if let Some(thread_id) = self.thread_id.as_deref() {
-                    let thread = self
-                        .core
-                        .state
-                        .store
-                        .lock()
-                        .find_thread(thread_id)?
-                        .ok_or_else(|| {
-                            RequestError::Terminal(format!(
-                                "Thread {thread_id} no longer exists; refusing model request."
-                            ))
-                        })?;
-                    thread_privacy_locked = thread.privacy_locked;
+                let thread = match self.thread_id.as_deref() {
+                    Some(thread_id) => Some(
+                        self.core
+                            .state
+                            .reader
+                            .lock()
+                            .find_thread(thread_id)?
+                            .ok_or_else(|| {
+                                RequestError::Terminal(format!(
+                                    "Thread {thread_id} no longer exists; refusing model request."
+                                ))
+                            })?,
+                    ),
+                    None => None,
+                };
+                if let Some(thread) = &thread {
                     // After a mid-turn privacy-locked overflow, the in-memory harness
                     // session may still hold the pre-overflow trace-shared ref for
                     // subsequent tool-loop calls in the same turn; follow the thread's
@@ -3482,7 +3643,7 @@ impl ResponsesClient for RoutedClient {
                     }
                 }
                 let route = route(&self.core.state, &effective_model).await?;
-                if thread_privacy_locked
+                if thread.as_ref().is_some_and(|thread| thread.privacy_locked)
                     && is_trace_shared_provider(&self.core, &route.provider, presets)
                 {
                     return Err(RequestError::Terminal(
@@ -3491,23 +3652,12 @@ impl ResponsesClient for RoutedClient {
                     )
                     .into());
                 }
-                if let Some(thread_id) = self.thread_id.as_deref() {
-                    let thread = self
-                        .core
-                        .state
-                        .store
-                        .lock()
-                        .find_thread(thread_id)?
-                        .ok_or_else(|| {
-                            RequestError::Terminal(format!(
-                                "Thread {thread_id} no longer exists; refusing model request."
-                            ))
-                        })?;
+                if let Some(thread) = &thread {
                     crate::modules::require_recognized_flags_for_host(
                         &self.core.state.host,
                         &thread.flags,
                     )?;
-                    crate::modules::model_request_policy(&self.core, &thread, &route.provider)?;
+                    crate::modules::model_request_policy(&self.core, thread, &route.provider)?;
                 }
                 let accounts = &self.core.state.catalog.accounts;
                 accounts.try_recover(&route.provider, false).await;
@@ -3744,6 +3894,36 @@ impl ResponsesClient for RoutedClient {
             }
         })
     }
+
+    fn omits_tools_on_read_only(&self, model: &str) -> bool {
+        let config = self.core.state.config.lock().clone();
+        let thread_model = self
+            .thread_id
+            .as_deref()
+            .and_then(|id| self.core.state.reader.lock().find_thread(id).ok().flatten())
+            .filter(|t| t.privacy_locked && !t.model.is_empty() && t.model != model)
+            .filter(|_| {
+                let presets = self.active_presets();
+                match crate::provider::split(&config.providers, model) {
+                    Some((provider, _)) => is_overflow_source(provider, presets),
+                    None => !model.contains('/'),
+                }
+            })
+            .map(|t| t.model);
+        let effective = thread_model.as_deref().unwrap_or(model);
+        if let Some((provider, _)) = crate::provider::split(&config.providers, effective) {
+            return provider.api == Api::Interactions;
+        }
+        if let Some(cached) = self.cached.lock().as_ref()
+            && cached.route.model == effective
+        {
+            return cached.client.omits_tools_on_read_only(&cached.route.model);
+        }
+        matches!(
+            config.providers.as_slice(),
+            [only] if only.api == Api::Interactions
+        )
+    }
 }
 
 /// What a person whose `label` account is blocked is told where only text
@@ -3870,6 +4050,7 @@ pub(crate) fn wire_client_with_policy(
     Ok(match provider.api {
         Api::Responses => Arc::new(
             HttpClient::new(endpoint, retry)?
+                .with_extra_headers(provider.headers.iter())?
                 .with_header(header)?
                 .with_header_policy(header_policy)?
                 .with_preflight(preflight)
@@ -3880,6 +4061,7 @@ pub(crate) fn wire_client_with_policy(
         ),
         Api::Messages => Arc::new(
             MessagesClient::new(endpoint, retry)?
+                .with_extra_headers(provider.headers.iter())?
                 .with_header(header)?
                 .with_header_policy(header_policy)?
                 .with_preflight(preflight)
@@ -3890,6 +4072,7 @@ pub(crate) fn wire_client_with_policy(
         ),
         Api::Interactions => Arc::new(
             InteractionsClient::new(endpoint, retry)?
+                .with_extra_headers(provider.headers.iter())?
                 .with_header(header)?
                 .with_header_policy(header_policy)?
                 .with_preflight(preflight)
@@ -3900,6 +4083,7 @@ pub(crate) fn wire_client_with_policy(
         ),
         Api::Chat => Arc::new(
             ChatClient::new(endpoint, retry)?
+                .with_extra_headers(provider.headers.iter())?
                 .with_header(header)?
                 .with_header_policy(header_policy)?
                 .with_preflight(preflight)
@@ -3913,8 +4097,8 @@ pub(crate) fn wire_client_with_policy(
 
 /// `request` as its provider gets it: the model id that provider serves,
 /// an effort the provider takes, and hosted web search only where the
-/// provider hosts it and its preset does not prefer the `web_search` tool the
-/// request lists.
+/// provider hosts it and neither the preset nor the model's `GET /models`
+/// `prefers_search_tool` flag prefers the `web_search` tool the request lists.
 pub(crate) fn routed_request(request: &Request, model: String, dialect: &Dialect) -> Request {
     let mut request = request.clone();
     request.model = model;

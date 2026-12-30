@@ -18,7 +18,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 
 const { DaemonCapabilities } = await import('../src/hooks');
 const { rowsStore } = await import('../src/rows');
-const { resetTurnPaging, useTurns } = await import('../src/useTurns');
+const { MAX_RETAINED_TURN_ROWS, resetTurnPaging, useTurns } = await import('../src/useTurns');
 
 function item(seq: number, patch: Partial<Item> = {}): Item {
   return {
@@ -135,6 +135,58 @@ describe('a transcript shown from its rows', () => {
     expect(fetchRange).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps the messages its rows lack only for a thread on screen, and no history it may no longer show', async () => {
+    const { cache, fetchRange } = rowsCache();
+    const running = item(20, { kind: 'assistant', state: 'running', text: 'So far' });
+    const inherited = item(10, { kind: 'assistant', text: 'Source', originThreadId: 'source' });
+    rowsStore.holdTurns('a');
+    rowsStore.apply({
+      entries: [
+        {
+          seq: 1,
+          tbl: 'turns',
+          key: JSON.stringify(['a', 10]),
+          row: {
+            thread_id: 'a',
+            seq: 10,
+            through: 20,
+            items: 2,
+            shown: 2,
+            body: {
+              entries: [
+                { ...inherited, textBytes: 4096 },
+                { ...running, text: '' },
+              ],
+            },
+          },
+        },
+      ],
+      through: 1,
+    });
+    try {
+      cache.rows('a');
+      cache.applyRows(changes([inherited, item(15), running]));
+      const off = cache.subscribe('a', () => {});
+      const ids = () => cache.get('a').items.map((entry) => entry.id);
+      cache.reread(['a']);
+      expect(ids()).toEqual(['item-10', 'item-20']);
+      expect(fetchRange).toHaveBeenCalledTimes(2);
+      cache.reread(['a'], true, true);
+      expect(ids()).toEqual(['item-20']);
+      // Read from nothing, the window never hears how a reply it held ended.
+      cache.applyRows({ ...changes([]), everything: true });
+      expect(ids()).toEqual([]);
+      cache.applyRows(changes([running]));
+      off();
+      fetchRange.mockClear();
+      cache.reread(['a']);
+      expect(ids()).toEqual([]);
+      expect(fetchRange).not.toHaveBeenCalled();
+    } finally {
+      rowsStore.releaseTurns('a');
+    }
+  });
+
   it('keeps an item deleted while its span was read out of it', async () => {
     const { cache } = rowsCache();
     cache.rows('a');
@@ -230,6 +282,36 @@ describe('a transcript shown from its rows', () => {
     const { cache, fetchRange } = rowsCache();
     expect(await cache.item('a', 'deep')).toBe(7);
     expect(fetchRange).toHaveBeenCalledWith('a', { item: 'deep' });
+  });
+
+  it('coalesces batched cut-item reads into one store notification and keeps succeeded items on partial failure', async () => {
+    const { cache, fetchRange } = rowsCache();
+    fetchRange.mockImplementation(async (threadId, range) => {
+      if ('item' in range && range.item === 'cut-3') {
+        throw new Error('gone');
+      }
+      const id = 'item' in range ? range.item : 'unknown';
+      const seq = Number(id.replace('cut-', '')) || 1;
+      return {
+        threadId,
+        items: [item(seq, { id, kind: 'assistant', text: `whole-${id}` })],
+        before: null,
+      };
+    });
+    cache.rows('a');
+    let notifications = 0;
+    const off = cache.subscribe('a', () => {
+      notifications += 1;
+    });
+    const errors: string[] = [];
+    const ids = Array.from({ length: 20 }, (_, i) => `cut-${i + 1}`);
+    await cache.items('a', ids, (id) => errors.push(id));
+    expect(fetchRange).toHaveBeenCalledTimes(20);
+    expect(notifications).toBe(1);
+    expect(errors).toEqual(['cut-3']);
+    expect(cache.get('a').items).toHaveLength(19);
+    expect(cache.get('a').items.find((entry) => entry.id === 'cut-20')?.text).toBe('whole-cut-20');
+    off();
   });
 });
 
@@ -571,17 +653,19 @@ describe('useTurns', () => {
 
   function Probe({
     threadId,
+    pinned = false,
     show,
   }: {
     threadId: string;
+    pinned?: boolean;
     show: (rows: ReturnType<typeof useTurns>) => void;
   }) {
-    show(useTurns(threadId, true, true));
+    show(useTurns(threadId, true, true, pinned));
     return null;
   }
 
-  const turnsRow = (threadId: string, seq: number) => ({
-    seq: 1,
+  const turnsRow = (threadId: string, seq: number, logSeq = 1) => ({
+    seq: logSeq,
     tbl: 'turns',
     key: JSON.stringify([threadId, seq]),
     row: {
@@ -690,6 +774,138 @@ describe('useTurns', () => {
     expect(invoke.mock.calls[4][1].args).not.toHaveProperty('before');
     expect(latest?.error).toBeUndefined();
     await act(async () => again.unmount());
+  });
+
+  it('caps held turns on switch-away and background tail appends while preserving loadOlder history', async () => {
+    const initialSeqs = Array.from({ length: 30 }, (_, i) => i + 1);
+    invoke.mockImplementation((command: string, args: { args: { before?: number } }) => {
+      expect(command).toBe('pull');
+      if (args.args.before === undefined) {
+        return Promise.resolve({
+          entries: initialSeqs.map((seq) => turnsRow('trim-a', seq, seq)),
+          before: null,
+        });
+      }
+      const before = args.args.before;
+      const olderSeqs = Array.from({ length: 20 }, (_, i) => before - 20 + i).filter((s) => s >= 1);
+      return Promise.resolve({
+        entries: olderSeqs.map((seq) => turnsRow('trim-a', seq, seq)),
+        before: olderSeqs[0] === 1 ? null : olderSeqs[0],
+      });
+    });
+
+    let latest: ReturnType<typeof useTurns> | undefined;
+    const show = (rows: ReturnType<typeof useTurns>) => {
+      latest = rows;
+    };
+    const root = createRoot(document.createElement('div'));
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <Probe threadId="trim-a" show={show} />
+        </DaemonCapabilities>,
+      ),
+    );
+    expect(latest?.entries).toHaveLength(30);
+    expect(latest?.before).toBe(null);
+
+    // While unpinned (scrolled up), 40 live tail turns arrive -> all 70 stay held so reading does not jump.
+    await act(async () => {
+      rowsStore.apply({
+        entries: Array.from({ length: 40 }, (_, i) => turnsRow('trim-a', 31 + i, 31 + i)),
+        through: 0,
+      });
+    });
+    expect(rowsStore.get().turns.get('trim-a')?.size).toBe(70);
+
+    // Switching away trims held rows down to MAX_RETAINED_TURN_ROWS (50) and updates before cursor.
+    await act(async () => root.unmount());
+    expect(rowsStore.get().turns.get('trim-a')?.size).toBe(MAX_RETAINED_TURN_ROWS);
+    expect([...(rowsStore.get().turns.get('trim-a')?.keys() ?? [])].sort((a, b) => a - b)[0]).toBe(
+      21,
+    );
+
+    // While unshown in the background, 30 more tail turns arrive -> still capped at 50 (seqs 51..100).
+    await act(async () => {
+      rowsStore.apply({
+        entries: Array.from({ length: 30 }, (_, i) => turnsRow('trim-a', 71 + i, 71 + i)),
+        through: 0,
+      });
+    });
+    expect(rowsStore.get().turns.get('trim-a')?.size).toBe(MAX_RETAINED_TURN_ROWS);
+
+    // Returning mounts only the 50 newest rows (51..100) with hasEarlier=true and before=51, no extra pull.
+    const again = createRoot(document.createElement('div'));
+    await act(async () =>
+      again.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <Probe threadId="trim-a" show={show} />
+        </DaemonCapabilities>,
+      ),
+    );
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(latest?.entries).toHaveLength(MAX_RETAINED_TURN_ROWS);
+    expect(latest?.entries?.[0].id).toBe('r51');
+    expect(latest?.entries?.at(-1)?.id).toBe('r100');
+    expect(latest?.hasEarlier).toBe(true);
+    expect(latest?.before).toBe(51);
+
+    // Scrolling up calls loadOlder(before=51) and seamlessly recovers dropped rows (31..50) even with original logSeqs.
+    await act(() => latest!.loadOlder());
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke.mock.calls[1][1].args).toMatchObject({ threadId: 'trim-a', before: 51 });
+    expect(latest?.entries).toHaveLength(70);
+    expect(latest?.entries?.[0].id).toBe('r31');
+    expect(latest?.before).toBe(31);
+    await act(async () => again.unmount());
+  });
+
+  it('caps live tail appends while pinned at the bottom without fighting loadOlder', async () => {
+    invoke.mockImplementation((_command: string, args: { args: { before?: number } }) => {
+      if (args.args.before === undefined) {
+        return Promise.resolve({
+          entries: Array.from({ length: 40 }, (_, i) => turnsRow('pin-a', 21 + i, 21 + i)),
+          before: 21,
+        });
+      }
+      return Promise.resolve({
+        entries: Array.from({ length: 20 }, (_, i) => turnsRow('pin-a', 1 + i, 1 + i)),
+        before: null,
+      });
+    });
+
+    let latest: ReturnType<typeof useTurns> | undefined;
+    const show = (rows: ReturnType<typeof useTurns>) => {
+      latest = rows;
+    };
+    const root = createRoot(document.createElement('div'));
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <Probe threadId="pin-a" pinned show={show} />
+        </DaemonCapabilities>,
+      ),
+    );
+    expect(latest?.entries).toHaveLength(40);
+
+    // Appending 25 tail turns while pinned trims back to 50 (seqs 36..85) and advances before to 36.
+    await act(async () => {
+      rowsStore.apply({
+        entries: Array.from({ length: 25 }, (_, i) => turnsRow('pin-a', 61 + i, 61 + i)),
+        through: 0,
+      });
+    });
+    expect(latest?.entries).toHaveLength(MAX_RETAINED_TURN_ROWS);
+    expect(latest?.entries?.[0].id).toBe('r36');
+    expect(latest?.entries?.at(-1)?.id).toBe('r85');
+    expect(latest?.before).toBe(36);
+
+    // Viewport-fill loadOlder while pinned keeps the expanded window without fighting trim.
+    await act(() => latest!.loadOlder());
+    expect(latest?.entries).toHaveLength(70);
+    await act(async () => root.unmount());
+    // Leaving resets the cap back to 50.
+    expect(rowsStore.get().turns.get('pin-a')?.size).toBe(MAX_RETAINED_TURN_ROWS);
   });
 });
 

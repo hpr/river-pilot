@@ -1,5 +1,5 @@
 import { useContext, useLayoutEffect, useRef } from 'react';
-import { AddProvider } from './AddProvider';
+import { AddProvider, type SheetOpening } from './AddProvider';
 import type { ChatgptAccount } from './ChatgptControls';
 import { DaemonCapabilities, OpenSettings } from './hooks';
 import { useModelCatalog } from './model-catalog';
@@ -9,11 +9,12 @@ import type { Config, ProviderPreset } from './types';
 /**
  * "Add provider" straight from the setup wizard, with no Settings under it: the same sheet,
  * fed from the configuration as it stands, and saving through `setUp`, as the wizard's own
- * sign-in does. Whatever it adds, the wizard's connection check sees in the configuration.
+ * sign-in does. Whatever it adds, the wizard's Connect step lists, with the rest to add.
  */
 export function SetupAddProvider({
   config,
   presets,
+  opening = {},
   chatgpt,
   setUp,
   close,
@@ -22,6 +23,8 @@ export function SetupAddProvider({
   config: Config;
   /** The presets the host offers; the sheet lists those that can be added here. */
   presets: ProviderPreset[];
+  /** What the step opened it on: one way to connect or one provider; its whole list if neither. */
+  opening?: SheetOpening;
   chatgpt: ChatgptAccount;
   /** Applies a configuration patch. */
   setUp(patch: Record<string, unknown>): Promise<void>;
@@ -56,6 +59,7 @@ export function SetupAddProvider({
       canCheck={capabilities.includes('check_provider')}
       models={catalog.list}
       loading={catalog.loading}
+      first={opening.first}
       add={(added, signIn) =>
         save({
           ...(signIn ? { signIns: { [signIn.account]: signIn.config } } : {}),
@@ -65,7 +69,7 @@ export function SetupAddProvider({
       remove={(ids) =>
         save({ providers: latest.current.filter((provider) => !ids.includes(provider.id)) })
       }
-      // A new provider advances the wizard. An existing account needs its settings instead.
+      // A new provider shows on the wizard's step. An existing account needs its settings instead.
       show={(providerId, source) => {
         close();
         if (source === 'existing') openSettings?.({ page: 'endpoints', providerId });

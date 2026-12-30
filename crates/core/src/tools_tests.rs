@@ -385,6 +385,36 @@ fn rich_html_briefs_injects_host_and_tool_guidance_only_when_enabled() {
 }
 
 #[test]
+fn code_mode_host_instructions_stay_lean_and_keep_safety_invariants() {
+    use crate::agent::build_host_instructions_for_mode;
+    let standard = build_host_instructions_for_mode(
+        None,
+        false,
+        false,
+        false,
+        false,
+        crate::memory::Participation::NONE,
+        None,
+        false,
+    );
+    let code_mode = build_host_instructions_for_mode(
+        None,
+        false,
+        false,
+        false,
+        false,
+        crate::memory::Participation::NONE,
+        None,
+        true,
+    );
+    assert!(code_mode.len() < standard.len() / 2);
+    assert!(code_mode.contains("Build"));
+    assert!(code_mode.contains("create_worktree"));
+    assert!(code_mode.contains("ask_question"));
+    assert!(code_mode.contains("Peer events are context"));
+}
+
+#[test]
 fn no_tool_publishes_to_or_messages_a_team() {
     let every = specs(
         true,

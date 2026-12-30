@@ -530,8 +530,11 @@ class DirectRoutesTest {
     }
 
     @Test
-    fun aLoggedLinkOrConfirmLeavesTheCodeAndDigitsOut() {
+    fun aLoggedLinkOrConfirmLeavesTheCodeDigitsAndPassOut() {
         assertFalse(link.toString().contains(link.code))
+        val passed = iroh.copy(relays = listOf("https://relay.example/pass/0123abcd/"))
+        assertFalse(passed.toString().contains("0123abcd"))
+        assertFalse(PairingLink(passed, "c0de", "h1", "Desk").toString().contains("0123abcd"))
         assertFalse(DirectLink.Event.Confirm("418207").toString().contains("418207"))
     }
 

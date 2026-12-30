@@ -1944,6 +1944,7 @@ async fn pr_index_paged_supports_since_deltas_capability_gating_and_withheld_thr
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     let filtered = crate::session::handle_in_with_policy(
         &core,
@@ -2077,6 +2078,7 @@ async fn pr_index_for_peer_fails_closed_across_mid_read_privacy_transitions() ->
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     let req = || crate::session::Request::Workflow {
         thread_id: String::new(),
@@ -2228,11 +2230,13 @@ async fn peer_pr_index_withholds_private_threads_and_via_prs_on_every_path() -> 
         require_simulator_probe: false,
         peer_supports_thread_flags: false,
         peer_supported_flags: std::collections::BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     let oss_peer = crate::session::CallPolicy {
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     let private_urls = [
         "https://github.com/acme/repo/pull/201",
@@ -3444,9 +3448,11 @@ async fn online_latest_items_and_log_backfill_resume_across_restart_and_handle_l
              DROP TRIGGER IF EXISTS log_latest_forget;
              DROP TABLE IF EXISTS log_threads_latest;
              DROP TABLE IF EXISTS log_items_latest;
+             DROP TRIGGER IF EXISTS log_tbl_entries_insert;
+             DROP TABLE IF EXISTS log_tbl_entries;
              DROP INDEX IF EXISTS items_thread_kind_seq;
              DROP INDEX IF EXISTS log_tbl_seq;
-             DELETE FROM maintenance WHERE task IN ('thread_latest_items_backfill','log_latest_backfill','thread_stats_backfill');
+             DELETE FROM maintenance WHERE task IN ('thread_latest_items_backfill','log_latest_backfill','thread_stats_backfill','log_tbl_entries_backfill');
              UPDATE log_self SET schema='pre-online-backfill';",
         )?;
         (t1, t2, mid)
@@ -3473,6 +3479,10 @@ async fn online_latest_items_and_log_backfill_resume_across_restart_and_handle_l
         |row| row.get(0),
     )?;
     assert!(!items_done && !log_done);
+    assert_eq!(
+        crate::log::tbl_index_mode(&store.conn)?,
+        crate::log::TblIndexMode::Fallback
+    );
 
     // Fallback queries before backfill completes must match ground truth.
     assert_eq!(
@@ -3566,11 +3576,17 @@ async fn online_latest_items_and_log_backfill_resume_across_restart_and_handle_l
     );
     let report = crate::app::backfill_online_indexes(&core).await?;
     assert!(report.log_latest_chunks > 0);
+    assert!(report.log_tbl_entries_chunks > 0);
     assert!(report.latest_items_chunks > 0);
 
     let store = core.state.store.lock();
     assert!(store.thread_latest_items_global_done()?);
     assert!(crate::log::latest_backfill_done(&store.conn)?);
+    assert_eq!(
+        crate::log::tbl_index_mode(&store.conn)?,
+        crate::log::TblIndexMode::Materialized
+    );
+    assert_tbl_entries_match_log(&store.conn)?;
     assert_eq!(
         store.latest_text(&t1, &["assistant"])?.as_deref(),
         Some("live-reply-100")
@@ -4375,6 +4391,7 @@ fn latest_text_falls_back_on_insert_or_replace_kind_change_and_matches_equal_seq
             ],
         )?;
         let expected = format!("{second_kind}-second");
+        let expected_pair = Some((second_kind.to_owned(), expected.clone()));
         assert_eq!(
             store
                 .latest_text(&tid_cross, &["question", "approval"])?
@@ -4382,10 +4399,18 @@ fn latest_text_falls_back_on_insert_or_replace_kind_change_and_matches_equal_seq
             Some(expected.as_str())
         );
         assert_eq!(
+            store.latest_kind_and_text(&tid_cross, &["question", "approval"])?,
+            expected_pair
+        );
+        assert_eq!(
             store
                 .latest_text_from_items(&tid_cross, &["question", "approval"])?
                 .as_deref(),
             Some(expected.as_str())
+        );
+        assert_eq!(
+            store.latest_kind_and_text_from_items(&tid_cross, &["question", "approval"])?,
+            expected_pair
         );
         // Also verify legacy `items_thread_kind_seq` fallback agrees.
         store.conn.execute_batch(
@@ -4398,6 +4423,10 @@ fn latest_text_falls_back_on_insert_or_replace_kind_change_and_matches_equal_seq
                 .latest_text_from_items(&tid_cross, &["question", "approval"])?
                 .as_deref(),
             Some(expected.as_str())
+        );
+        assert_eq!(
+            store.latest_kind_and_text_from_items(&tid_cross, &["question", "approval"])?,
+            expected_pair
         );
         store
             .conn
@@ -5315,6 +5344,7 @@ async fn pr_index_second_batch_fails_closed_when_withheld_pr_keys_grow_between_b
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     let peer_actor = crate::action::Actor::Peer("remote-peer".into());
 
@@ -6250,4 +6280,265 @@ fn thread_retry_round_trips_model_busy_scope_and_ignores_unknown_scope() {
     .unwrap();
     assert_eq!(future.busy_scope, None);
     assert_eq!(future.model, None);
+}
+
+type TblRow = (String, i64, String, Option<String>, bool);
+
+fn tbl_rows(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<TblRow>> {
+    Ok(conn
+        .prepare(sql)?
+        .query_map(params, |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// `log_tbl_entries` holds exactly the log's entries of `TBL_ENTRIES`.
+fn assert_tbl_entries_match_log(conn: &rusqlite::Connection) -> Result<()> {
+    let logged = tbl_rows(
+        conn,
+        "SELECT tbl, seq, key, thread_id, owned FROM log
+            WHERE tbl IN (SELECT value FROM json_each(?1)) ORDER BY tbl, seq",
+        [serde_json::to_string(crate::log::TBL_ENTRIES)?],
+    )?;
+    let held = tbl_rows(
+        conn,
+        "SELECT tbl, seq, key, thread_id, owned FROM log_tbl_entries ORDER BY tbl, seq",
+        [],
+    )?;
+    assert_eq!(held, logged, "log_tbl_entries differs from the log");
+    Ok(())
+}
+
+/// Writes, then deletes, rows of every table `log_tbl_entries` holds, and
+/// of one it does not, for `thread`: the log keeps their entries, and no
+/// row is left for `Store::open` to decode.
+fn write_tbl_rows(
+    conn: &rusqlite::Connection,
+    thread: &str,
+    rounds: std::ops::Range<i64>,
+) -> Result<()> {
+    for round in rounds {
+        conn.execute_batch(&format!(
+            "INSERT INTO queued_messages VALUES('queued-{round}','{thread}',json_object('text','next'));
+             INSERT INTO requests VALUES('req-{}','{thread}',json_object('state','active','round',{round}))
+                ON CONFLICT(id) DO UPDATE SET body=excluded.body;
+             INSERT INTO peer_inbox(recipient,body) VALUES('{thread}',json_object('id','event-{round}','text','hi'));
+             INSERT INTO warps VALUES('warp-{}',json_object('name','w','round',{round}))
+                ON CONFLICT(id) DO UPDATE SET body=excluded.body;
+             INSERT INTO directory VALUES('{thread}',json_object('id','{thread}','round',{round}))
+                ON CONFLICT(id) DO UPDATE SET body=excluded.body;
+             INSERT INTO turns VALUES('{thread}',{},1,1,0,json_object('entries',json_array(),'round',{round}))
+                ON CONFLICT(thread_id,seq) DO UPDATE SET body=excluded.body;
+             INSERT OR REPLACE INTO repo_urls VALUES('/repo',json_object('round',{round}));",
+            round % 4,
+            round % 3,
+            round % 5,
+        ))?;
+        if round % 3 == 0 {
+            conn.execute(
+                "DELETE FROM queued_messages WHERE id=?1",
+                [format!("queued-{round}")],
+            )?;
+        }
+    }
+    conn.execute_batch(&format!(
+        "DELETE FROM queued_messages WHERE thread_id='{thread}';
+         DELETE FROM requests WHERE thread_id='{thread}';
+         DELETE FROM peer_inbox WHERE recipient='{thread}';
+         DELETE FROM warps WHERE id LIKE 'warp-%';
+         DELETE FROM directory WHERE id='{thread}';
+         DELETE FROM turns WHERE thread_id='{thread}';
+         DELETE FROM repo_urls WHERE id='/repo';"
+    ))?;
+    Ok(())
+}
+
+fn tbl_backfill(conn: &rusqlite::Connection) -> Result<(i64, bool)> {
+    Ok(conn.query_row(
+        "SELECT through, done FROM maintenance WHERE task=?1",
+        [crate::log::LOG_TBL_ENTRIES_BACKFILL],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+fn finish_tbl_backfill(store: &mut Store, rows: usize) -> Result<usize> {
+    let mut chunks = 0;
+    loop {
+        let Some(chunk) = crate::log::read_tbl_entries_backfill_chunk(
+            &store.conn,
+            None,
+            rows,
+            std::time::Duration::from_secs(10),
+        )?
+        else {
+            return Ok(chunks);
+        };
+        chunks += 1;
+        if crate::log::apply_tbl_entries_backfill_chunk(&mut store.conn, &chunk)? {
+            return Ok(chunks);
+        }
+    }
+}
+
+/// A fresh store reads the log by table at once. An upgraded store's
+/// `log_tbl_entries` is filled by the trigger from the open on and by the
+/// chunked backfill before it, which resumes after a restart, without
+/// creating `log_tbl_seq`; prune and forget keep it in line with the log.
+#[test]
+fn log_tbl_entries_backfill_after_upgrade_then_prune_and_forget() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let workspace_dir = tempfile::tempdir()?;
+    let thread = {
+        let mut store = Store::open(data.path())?;
+        assert_eq!(
+            tbl_backfill(&store.conn)?,
+            (0, true),
+            "a fresh store starts done"
+        );
+        assert_eq!(
+            crate::log::tbl_index_mode(&store.conn)?,
+            crate::log::TblIndexMode::Materialized
+        );
+        let thread = create(&mut store, workspace_dir.path())?;
+        write_tbl_rows(&store.conn, &thread, 0..40)?;
+        assert_tbl_entries_match_log(&store.conn)?;
+        store.conn.execute_batch(
+            "DROP TRIGGER log_tbl_entries_insert;
+             DROP TABLE log_tbl_entries;
+             DELETE FROM maintenance WHERE task='log_tbl_entries_backfill';
+             UPDATE log_self SET schema='pre-log-tbl-entries';",
+        )?;
+        write_tbl_rows(&store.conn, &thread, 40..60)?;
+        thread
+    };
+
+    let mut store = Store::open(data.path())?;
+    let legacy: bool = store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='log_tbl_seq')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(!legacy, "log_tbl_seq must not be created on upgrade open");
+    assert_eq!(tbl_backfill(&store.conn)?, (0, false));
+    assert_eq!(
+        crate::log::tbl_index_mode(&store.conn)?,
+        crate::log::TblIndexMode::Fallback
+    );
+    write_tbl_rows(&store.conn, &thread, 60..70)?;
+    let chunk = crate::log::read_tbl_entries_backfill_chunk(
+        &store.conn,
+        None,
+        7,
+        std::time::Duration::from_secs(10),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("the backfill is under way"))?;
+    assert!(!crate::log::apply_tbl_entries_backfill_chunk(
+        &mut store.conn,
+        &chunk
+    )?);
+    let through = tbl_backfill(&store.conn)?.0;
+    assert!(through > 0);
+    drop(store);
+
+    let mut store = Store::open(data.path())?;
+    assert_eq!(
+        tbl_backfill(&store.conn)?,
+        (through, false),
+        "a restart resumes"
+    );
+    assert!(finish_tbl_backfill(&mut store, 11)? > 1);
+    assert_eq!(
+        crate::log::tbl_index_mode(&store.conn)?,
+        crate::log::TblIndexMode::Materialized
+    );
+    assert_tbl_entries_match_log(&store.conn)?;
+
+    let floor: i64 = store.conn.query_row(
+        "SELECT seq FROM log WHERE tbl='turns' ORDER BY seq LIMIT 1 OFFSET 20",
+        [],
+        |row| row.get(0),
+    )?;
+    store
+        .conn
+        .execute("INSERT OR REPLACE INTO log_marks VALUES(?1, 0)", [floor])?;
+    assert!(crate::log::prune(&store.conn, crate::log::KEEP, 1_000_000)? > 0);
+    assert_tbl_entries_match_log(&store.conn)?;
+
+    crate::log::forget(&store.conn)?;
+    let held: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM log_tbl_entries", [], |row| row.get(0))?;
+    assert_eq!(held, 0);
+    assert_eq!(tbl_backfill(&store.conn)?, (0, true));
+    write_tbl_rows(&store.conn, &thread, 70..75)?;
+    assert_tbl_entries_match_log(&store.conn)?;
+    Ok(())
+}
+
+/// An older build keeps the trigger it does not know, so its writes stay
+/// in `log_tbl_entries`; what its prune left behind goes with the next
+/// prune here. A store that lost the trigger is backfilled again.
+#[test]
+fn log_tbl_entries_stay_whole_across_rollback_and_reupgrade() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let workspace_dir = tempfile::tempdir()?;
+    let thread = {
+        let mut store = Store::open(data.path())?;
+        let thread = create(&mut store, workspace_dir.path())?;
+        write_tbl_rows(&store.conn, &thread, 0..30)?;
+        thread
+    };
+    let pruned_by_older = {
+        let old = rusqlite::Connection::open(data.path().join("threads.sqlite"))?;
+        old.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        old.execute("UPDATE log_self SET schema='older-build-fingerprint'", [])?;
+        write_tbl_rows(&old, &thread, 30..50)?;
+        let through: i64 = old.query_row(
+            "SELECT seq FROM log WHERE tbl='turns' ORDER BY seq LIMIT 1 OFFSET 10",
+            [],
+            |row| row.get(0),
+        )?;
+        old.execute("DELETE FROM log WHERE seq<=?1", [through])?;
+        through
+    };
+
+    let store = Store::open(data.path())?;
+    assert_eq!(
+        crate::log::tbl_index_mode(&store.conn)?,
+        crate::log::TblIndexMode::Materialized,
+        "the trigger ran on the older build, so nothing is backfilled again"
+    );
+    let floor = pruned_by_older + 5;
+    store
+        .conn
+        .execute("INSERT OR REPLACE INTO log_marks VALUES(?1, 0)", [floor])?;
+    assert!(crate::log::prune(&store.conn, crate::log::KEEP, 1_000_000)? > 0);
+    assert_tbl_entries_match_log(&store.conn)?;
+    drop(store);
+
+    {
+        let old = rusqlite::Connection::open(data.path().join("threads.sqlite"))?;
+        old.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+             DROP TRIGGER log_tbl_entries_insert;
+             UPDATE log_self SET schema='trigger-lost';",
+        )?;
+        write_tbl_rows(&old, &thread, 50..60)?;
+    }
+    let mut store = Store::open(data.path())?;
+    assert_eq!(tbl_backfill(&store.conn)?, (0, false));
+    finish_tbl_backfill(&mut store, 13)?;
+    assert_tbl_entries_match_log(&store.conn)?;
+    Ok(())
 }

@@ -1,5 +1,5 @@
-import { listen } from '@tauri-apps/api/event';
 import { report } from './report';
+import { listenHere } from './windowEvents';
 
 /**
  * Events forwarded from the isolated WebKit script world (`river-pilot-preview-world`)
@@ -14,9 +14,8 @@ export type PagePreviewEvent =
   | { kind: 'link'; session: string; href: string; external?: boolean }
   | { kind: 'selection'; session: string; text: string }
   | { kind: 'scroll'; session: string; top: number }
-  | { kind: 'history'; session: string; delta: -1 | 1; pos: number }
   | { kind: 'interact'; session: string; at: number }
-  | { kind: 'escape'; session: string }
+  | { kind: 'escape'; session: string; composing: boolean; key_code: number }
   | { kind: 'swipe'; session: string; back: boolean }
   | { kind: 'find'; session: string; id: number; count: number; current: number; more?: boolean }
   | {
@@ -30,9 +29,6 @@ export type PagePreviewEvent =
 
 /** Active listeners keyed by preview session id. */
 const sessions = new Map<string, (event: PagePreviewEvent) => void>();
-
-/** Listeners notified when a preview iframe traverses its own history (`-1` back, `1` forward). */
-const historyListeners = new Set<(delta: -1 | 1, key: string) => void>();
 
 /** Listeners told of a two-finger sideways swipe over any active preview (`swipeNavigation.ts`). */
 const swipeListeners = new Set<(back: boolean) => void>();
@@ -56,22 +52,8 @@ export function onPagePreview(
   };
 }
 
-/** Subscribes to sub-frame history/hash traversals from any active preview. */
-export function onPreviewHistory(take: (delta: -1 | 1, key: string) => void): () => void {
-  historyListeners.add(take);
-  return () => {
-    historyListeners.delete(take);
-  };
-}
-
 /** Dispatches a single preview bridge event to the mounted preview owning `event.session`. */
 export function deliverPagePreview(event: PagePreviewEvent): boolean {
-  if (event.kind === 'history') {
-    if (!sessions.has(event.session)) return false;
-    const key = `${event.session}:${event.pos}`;
-    historyListeners.forEach((listener) => listener(event.delta, key));
-    return true;
-  }
   // Any open preview, PDFs included, which listen for nothing else: the app checked the session.
   if (event.kind === 'swipe') {
     swipeListeners.forEach((listener) => listener(event.back));
@@ -87,7 +69,9 @@ export function deliverPagePreview(event: PagePreviewEvent): boolean {
 export function attachPagePreviews(): () => void {
   const stop = Promise.resolve()
     .then(() =>
-      listen<PagePreviewEvent>(PAGE_PREVIEW_EVENT, ({ payload }) => deliverPagePreview(payload)),
+      listenHere<PagePreviewEvent>(PAGE_PREVIEW_EVENT, ({ payload }) =>
+        deliverPagePreview(payload),
+      ),
     )
     .catch((error: unknown) => {
       void report(error);

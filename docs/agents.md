@@ -547,6 +547,12 @@ repository and branch. Each check in `checkDetails` carries `required`, and a
 required check that has not reported yet is listed as expected.
 `watch_pr`'s `required_checks_settled` fires once every required check has
 finished, ignoring advisory checks; with none required, every check counts.
+On private repositories whose GitHub plan does not include branch rulesets
+(such as GitHub Free), GitHub's plan-gated HTTP 403 from the rulesets endpoint
+counts as known empty rulesets; any other error reading rulesets or branch
+protection (missing rights, SAML, rate limit, 404) still returns the PR with
+a note that required checks are unknown and keeps `merge_pr` from treating
+them as passed.
 
 `watch_pr`'s `conflict` fires while the open PR conflicts with its base
 (`mergeable` `CONFLICTING` or `mergeStateStatus` `DIRTY`), and `pr_status` and

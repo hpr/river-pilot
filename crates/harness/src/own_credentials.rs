@@ -119,7 +119,10 @@ pub(crate) fn refusal(cwd: &Path, operation: &Operation) -> Option<String> {
             let path = named(cwd, command, |name| std::env::var_os(name), own)?;
             return Some(format!("The command did not run. {}", explain(&path)));
         }
-        Operation::SkillUse { .. } | Operation::Compact => None,
+        Operation::Exec { .. }
+        | Operation::CancelTool { .. }
+        | Operation::SkillUse { .. }
+        | Operation::Compact => None,
     };
     path.map(|path| explain(&path))
 }
@@ -554,6 +557,26 @@ mod tests {
         ] {
             assert_eq!(home.named(command), None, "{command}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn provider_headers_file_is_held_and_blocked_in_shell() -> Result<()> {
+        let home = Home::new()?;
+        let api_keys = home.root.join("api-keys");
+        fs_err::create_dir_all(&api_keys)?;
+        let file = api_keys.join("provider-headers.toml");
+        fs_err::write(&file, "[providers.custom]\nx-token = \"secret\"\n")?;
+        assert!(home.own(&file));
+        assert!(home.own(&api_keys.join("provider-headers.5b1c.tmp")));
+        assert!(
+            home.named(&format!("cat '{}'", file.display())).is_some(),
+            "shell command reading api-keys/provider-headers.toml must be refused"
+        );
+        assert!(
+            !home.own(&home.project.join("api-keys/provider-headers.toml")),
+            "unrelated file with same name in project must stay allowed"
+        );
         Ok(())
     }
 }

@@ -150,6 +150,21 @@ textarea:focus-visible {
 :root[data-input='pointer'] [tabindex]:not(a, button, input, select, textarea):focus {
   outline: none;
 }
+/* A click focuses the control it lands on, and a sheet the one it opens on: neither is where
+   the keyboard is, so neither draws a ring, whatever rule of its own the control has. Tab and
+   the arrow keys draw it again. */
+:root[data-input='pointer'] :is(a, button, summary, select, [role='button']):focus-visible {
+  outline: none !important;
+}
+/* A field says where typing goes with its caret and a lighter edge, never a ring: whatever
+   rule of its own the field has. */
+:is(
+  input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file']),
+  textarea
+):focus-visible {
+  outline: none !important;
+  border-color: color-mix(in srgb, var(--text) 40%, var(--border));
+}
 input,
 select,
 textarea {
@@ -260,12 +275,14 @@ kbd {
   margin: 0;
 }
 .thread-instructions textarea,
+.thread-standing-orders textarea,
 .thread-scratchpad textarea {
   width: 100%;
   margin: 16px 0;
   font-family: var(--mono);
 }
 .thread-instructions header,
+.thread-standing-orders header,
 .thread-scratchpad header {
   justify-content: space-between;
 }
@@ -884,6 +901,16 @@ nav {
 .task-mark[data-spinning='true'] {
   animation: spinner-turn 800ms linear infinite;
 }
+/* WebKitGTK draws the whole window again for each frame of a turn, which costs more the
+   larger the window: a turn there takes about ten frames a second, not the screen's rate. */
+:root[data-linux] .thread-spinner-arc[data-spinning='true'] {
+  animation-timing-function: steps(12);
+}
+:root[data-linux] .running-spinner[data-spinning='true'],
+:root[data-linux] .plan-task-mark[data-spinning='true'],
+:root[data-linux] .task-mark[data-spinning='true'] {
+  animation-timing-function: steps(8);
+}
 .thread-spinner-arc[data-spinner-paused='true'],
 .running-spinner[data-spinner-paused='true'],
 .plan-task-mark[data-spinner-paused='true'],
@@ -1459,6 +1486,7 @@ nav {
   min-width: 0;
   flex: 1;
   overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 .error-detail {
   margin: 6px 0;
@@ -1943,6 +1971,140 @@ nav {
 .run-block.open .run-output {
   max-height: 320px;
   overflow: auto;
+}
+.exec-icon {
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.exec-badge {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  text-transform: uppercase;
+}
+.exec-badge.error {
+  color: var(--danger, #e5534b);
+  background: color-mix(in srgb, var(--danger, #e5534b) 14%, transparent);
+}
+.exec-badge.halted {
+  color: var(--warning, #d29922);
+  background: color-mix(in srgb, var(--warning, #d29922) 16%, transparent);
+}
+.exec-code {
+  border-top: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  max-height: 310px;
+  overflow: auto;
+  padding: 4px 0;
+  background: var(--bg);
+}
+.exec-line {
+  display: flex;
+  flex-direction: column;
+}
+.exec-line-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 0 10px 0 6px;
+  min-width: 0;
+}
+.exec-line-running,
+.exec-line-waiting_approval {
+  background: color-mix(in srgb, var(--accent, #3b82f6) 13%, transparent);
+  box-shadow: inset 2px 0 0 var(--accent, #3b82f6);
+}
+.exec-line-error {
+  background: color-mix(in srgb, var(--danger, #e5534b) 12%, transparent);
+  box-shadow: inset 2px 0 0 var(--danger, #e5534b);
+}
+.exec-line-halted {
+  background: color-mix(in srgb, var(--warning, #d29922) 14%, transparent);
+  box-shadow: inset 2px 0 0 var(--warning, #d29922);
+}
+.exec-gutter {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  width: 34px;
+  flex: none;
+  color: var(--subtle);
+  user-select: none;
+  font-size: 10.5px;
+}
+.exec-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+.exec-dot.active {
+  background: var(--accent, #3b82f6);
+  animation: exec-pulse 1.1s ease-in-out infinite;
+}
+.exec-dot.done {
+  background: var(--ok, #3fb950);
+  opacity: 0.65;
+}
+.exec-dot.error {
+  background: var(--danger, #e5534b);
+}
+.exec-dot.halted {
+  background: var(--warning, #d29922);
+}
+@keyframes exec-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+.exec-src {
+  flex: 1 1 auto;
+  white-space: pre;
+  min-width: 0;
+}
+.exec-line-meta {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--subtle);
+  white-space: nowrap;
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.exec-line-meta.running,
+.exec-line-meta.waiting_approval {
+  color: var(--accent, #3b82f6);
+}
+.exec-line-meta.error {
+  color: var(--danger, #e5534b);
+}
+.exec-line-meta.halted {
+  color: var(--warning, #d29922);
+}
+.exec-line-callout {
+  margin: 2px 10px 4px 48px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.exec-line-callout.error {
+  color: var(--danger, #e5534b);
+  background: color-mix(in srgb, var(--danger, #e5534b) 10%, transparent);
+}
+.exec-line-callout.halted {
+  color: var(--warning, #d29922);
+  background: color-mix(in srgb, var(--warning, #d29922) 12%, transparent);
 }
 .tool-line.nested > summary {
   padding: 1px 0;
@@ -2892,7 +3054,18 @@ code.markdown-math-block {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* The form under the table wraps as the table does: held to one line, it widened the
+ * page, and the table with it, until a host's actions were out of view. */
+.hosts-add {
+  flex-wrap: wrap;
+}
+.hosts-add > input {
+  flex-basis: 170px;
+  min-width: 0;
+}
 .hosts-allowed {
+  /* A long computer name shortens, and does not widen the page. */
+  min-width: 0;
   margin-top: 12px;
   padding-top: 10px;
   border-top: 1px solid var(--border);
@@ -6163,10 +6336,14 @@ body,
 }
 .window-controls-modal {
   position: fixed;
-  top: 0;
-  right: 0;
+  inset: 0 0 auto auto;
   z-index: 100;
   height: max(36px, calc(36px / var(--ui-zoom, 1)));
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  overflow: visible;
 }
 .window-control {
   display: inline-flex;
@@ -6784,6 +6961,23 @@ body,
 .status-bar .status-build {
   flex: none;
 }
+.status-bar .status-code-mode {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--unread);
+  background: color-mix(in srgb, var(--unread) 12%, transparent);
+}
+.status-bar .status-code-mode-tag {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+}
 .status-bar .copy-value {
   min-width: 0;
 }
@@ -7321,9 +7515,13 @@ body,
   padding-top: 8px;
   border-top: 1px solid var(--border);
 }
-.billing-switch-item {
+.billing-plan-item {
   display: grid;
   gap: 4px;
+}
+/* What is said under a plan stays closer to it than to the next one. */
+.billing-plan-item + .billing-plan-item {
+  margin-top: 4px;
 }
 .billing-switch-note {
   margin: 0;
@@ -7877,6 +8075,7 @@ body,
   max-height: min(290px, 55vh);
 }
 .quick-model li[role='option'] {
+  justify-content: flex-start;
   align-items: baseline;
   gap: 6px;
   padding: 6px 8px;
@@ -7928,6 +8127,86 @@ body,
 .quick-add-provider > span {
   color: var(--text);
   font-weight: 500;
+}
+/* More providers can be added: one line over the list, until it is dismissed or used. It
+   has the logos of two still to add, what pressing it does, and a way to be rid of it. */
+.quick-promo {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  /* As wide as a row's highlight under it, its logos over the rows' names and its cross
+     over their tick. */
+  margin: 6px 6px 2px;
+  padding: 3px 3px 3px 1px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+/* Barely lifted off the list until the pointer is on it, then lit as one thing. */
+.quick-promo:hover {
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+}
+.quick-model .quick-promo button {
+  min-height: 0;
+  border: 0;
+  background: none;
+}
+.quick-model .quick-promo-add {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 9px;
+  min-width: 0;
+  padding: 4px 6px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+}
+/* The line lights up whole, not the button inside it. */
+.quick-model .quick-promo-add:hover {
+  background: none;
+}
+/* The logos overlap, with no line round any of them: each is a disc of its own colour. */
+.quick-promo-pile {
+  display: flex;
+  flex: none;
+}
+.quick-promo-pile .provider-icon {
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 50%;
+}
+.quick-promo-pile .provider-icon + .provider-icon {
+  margin-left: -5px;
+}
+.quick-promo-pile .provider-icon svg {
+  width: 12px;
+  height: 12px;
+}
+.quick-model .quick-promo-dismiss {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 5px;
+  color: var(--muted);
+}
+.quick-model .quick-promo-dismiss:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.quick-promo-dismiss svg {
+  width: 10px;
+  height: 10px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
 }
 .quick-status:not(:empty) {
   padding: 6px 14px;
@@ -8250,9 +8529,14 @@ body,
 .palette li.unserved {
   cursor: default;
 }
-/* A model a sign-in's offer is for: free while its account shares (`ModelSharingAsk`). */
+/* A model a sign-in's offer is for: free while its account shares (`ModelSharingAsk`), or
+   under the offer its service lists it with (`modelOffer.ts`), in the service's words. */
 .palette .model-free {
   flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .palette li.unserved strong,
 .palette .model-free {
@@ -8292,6 +8576,12 @@ body,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.palette-footer .palette-offer {
+  grid-column: 1 / -1;
+  margin-top: -8px;
+  color: var(--muted);
+  font-size: 12px;
 }
 .palette-footer .segmented {
   width: max-content;
@@ -8610,6 +8900,16 @@ body,
   color: var(--muted);
   font-style: italic;
   font-weight: 500;
+}
+/* Raised over its dialog (`raise`), it keeps its own look and not a popover's. WebKit gives a
+   popover's own height, `fit-content`, all of the window. */
+.context-menu[popover],
+.toast[popover] {
+  right: auto;
+  bottom: auto;
+  height: auto;
+  margin: 0;
+  color: var(--text);
 }
 .context-menu hr {
   border: 0;
@@ -9389,7 +9689,9 @@ body,
   background: var(--hover);
   box-shadow: -6px 0 6px var(--hover);
 }
-.editor-tab:not(:hover, :has(:focus-visible)) .close-tab:not(.dirty) {
+/* Its buttons are its children. `:has(:focus-visible)`, at any depth, has WebKit style the
+   whole page again for each character typed anywhere. */
+.editor-tab:not(:hover):not(:has(> :focus-visible)) .close-tab:not(.dirty) {
   display: none;
 }
 .editor-tab:has(> .close-tab.dirty) [role='tab'] {
@@ -9658,6 +9960,9 @@ body,
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+}
+.browser-page[tabindex='-1']:focus {
+  outline: none;
 }
 .browser-bar {
   display: flex;
@@ -10034,6 +10339,19 @@ body,
 }
 .pdf-tool-btn:hover:not(:disabled) {
   background: var(--hover);
+}
+.history-button {
+  /* A finger that holds the button slides on to the list. */
+  touch-action: none;
+}
+.context-menu.history-places {
+  max-width: min(360px, 100vw - 16px);
+}
+.context-menu.history-places button {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .context-menu.pdf-action-menu {
   min-width: min(180px, 100vw - 16px);
@@ -10654,12 +10972,13 @@ body,
   margin-inline-start: 15px;
   border-inline-start: 1px solid var(--border);
 }
+/* Anchored rightmost so hover actions expand to its left without shifting it under the pointer. */
 .thread-subthreads-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 2px;
-  order: 1;
+  order: 6;
   flex-shrink: 0;
   min-width: 18px;
   height: 18px;
@@ -10673,6 +10992,9 @@ body,
   line-height: 1;
   font-variant-numeric: tabular-nums;
   opacity: 0.65;
+}
+.thread-row:has(.thread-subthreads-toggle) .thread-host:empty {
+  display: none;
 }
 .thread-row:hover .thread-subthreads-toggle,
 .thread-row:focus-within .thread-subthreads-toggle,
@@ -13409,6 +13731,10 @@ article.notice-card {
 /* Settings draws `.check` as a right-aligned toggle switch, not a left checkbox. */
 .sharing-provider .sharing-switch p.muted {
   margin-left: 0;
+}
+/* Where sharing stands is one thing, what is shared another. */
+.sharing-switch p.sharing-notice + p.sharing-disclosure {
+  margin-top: 10px;
 }
 
 .sharing-provider h4 {

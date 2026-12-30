@@ -2463,3 +2463,250 @@ it('keeps a delegate thread report above the composer across a switch away and b
     setReportOverComposer(false);
   }
 });
+
+it('skips activePipeline groupWork in rowsMode and coalesces multiple cut tail reads into one commit', async () => {
+  const thread = makeThread();
+  const fullText = (index: number) => `Reply ${index}: ${'x'.repeat(1500)}`;
+  const entries = Array.from({ length: 10 }, (_, index) => {
+    const seq = index * 2 + 1;
+    return {
+      seq: seq + 100,
+      tbl: 'turns',
+      key: JSON.stringify([thread.id, seq]),
+      row: {
+        thread_id: thread.id,
+        seq,
+        through: seq + 1,
+        items: 2,
+        shown: 1,
+        body: {
+          entries: [
+            { kind: 'work', id: `w-${index}`, seq, through: seq, events: 2, unfinished: 0 },
+            {
+              kind: 'assistant',
+              id: `cut-${index}`,
+              seq: seq + 1,
+              state: 'complete',
+              text: fullText(index).slice(0, 1024),
+              textBytes: fullText(index).length,
+            },
+          ],
+        },
+      },
+    };
+  });
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull' ? { entries, before: null, related: [] } : null,
+  );
+  const pendingReads: { id: string; resolve: (page: TranscriptPage) => void }[] = [];
+  const fetchRange = vi.fn<(threadId: string, range: TranscriptRange) => Promise<TranscriptPage>>(
+    (_threadId, range) =>
+      new Promise((resolve) =>
+        pendingReads.push({ id: 'item' in range ? range.item : '', resolve }),
+      ),
+  );
+  const transcripts = createTranscriptCache(
+    vi.fn(),
+    undefined,
+    () => false,
+    () => false,
+    fetchRange,
+  );
+  let transcriptCommits = 0;
+  const onRender: ProfilerOnRenderCallback = () => {
+    transcriptCommits += 1;
+  };
+  vi.mocked(groupWork).mockClear();
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <Profiler id="rows-cut-batch" onRender={onRender}>
+            <ThreadChat
+              thread={thread}
+              transcripts={transcripts}
+              controlItems={[]}
+              queued={[]}
+              detailsError=""
+              save={vi.fn(async () => thread)}
+              fail={fail}
+              fork={fork}
+              config={defaultConfig}
+              openPalette={openPalette}
+            />
+          </Profiler>
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    // In rowsMode with unread collapsed spans, groupWork must not run over all rows.
+    expect(groupWork).not.toHaveBeenCalled();
+    expect(fetchRange).toHaveBeenCalledTimes(10);
+
+    // Resolving all 10 cut-item fetches coalesces into one store update (not 10 back-to-back renders).
+    transcriptCommits = 0;
+    await act(async () => {
+      for (const { id, resolve } of pendingReads.splice(0)) {
+        const index = Number(id.replace('cut-', ''));
+        resolve({
+          threadId: thread.id,
+          items: [
+            {
+              id,
+              threadId: thread.id,
+              kind: 'assistant',
+              state: 'complete',
+              seq: index * 2 + 2,
+              text: fullText(index),
+            },
+          ],
+          before: null,
+        });
+      }
+    });
+    expect(transcriptCommits).toBe(1);
+    expect(container.querySelector('[data-item-id="cut-9"]')?.textContent).toContain(fullText(9));
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
+});
+
+it('does not resurrect consumed dock answers at the tail when older turn rows are trimmed', async () => {
+  const thread = makeThread();
+  const question: Item = {
+    id: 'q1',
+    threadId: thread.id,
+    kind: 'question',
+    text: 'Ship PR 1?',
+    state: 'resolved',
+    seq: 1,
+    doneAt: '2026-12-28T10:00:00Z',
+    request: {
+      id: 'q1',
+      question: true,
+      questions: [
+        {
+          id: 'q1',
+          question: 'Ship PR 1?',
+          options: ['Yes', 'No'],
+          answer: { selected: ['Yes'], text: '' },
+        },
+      ],
+    },
+  };
+  const answerEntry = {
+    kind: 'user' as const,
+    id: 'answer-q1',
+    answerTo: 'q1',
+    seq: 2,
+    state: 'complete' as const,
+    text: 'Yes',
+    message: {
+      type: 'answer' as const,
+      question: 'q1',
+      questions: question.request!.questions!,
+      via: 'question' as const,
+    },
+  };
+  const makeRow = (seq: number, entries: object[]) => ({
+    seq: seq + 10,
+    tbl: 'turns',
+    key: JSON.stringify([thread.id, seq]),
+    row: {
+      thread_id: thread.id,
+      seq,
+      through: seq,
+      items: entries.length,
+      shown: entries.length,
+      body: { entries },
+    },
+  });
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull'
+      ? {
+          entries: [
+            makeRow(2, [answerEntry]),
+            ...Array.from({ length: 20 }, (_, i) =>
+              makeRow(3 + i, [
+                {
+                  kind: 'assistant',
+                  id: `r-${3 + i}`,
+                  seq: 3 + i,
+                  state: 'complete',
+                  text: `Msg ${3 + i}`,
+                },
+              ]),
+            ),
+          ],
+          before: null,
+          related: [question],
+        }
+      : null,
+  );
+  const transcripts = createTranscriptCache(vi.fn());
+  const renderRowsChat = () =>
+    act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+  try {
+    await renderRowsChat();
+    await act(async () => {});
+    // Also retain the resolved question in the transcript cache (as happens after live streaming or unheldQuestions fetch).
+    await act(async () => {
+      transcripts.applyRows({
+        items: [question],
+        deletedItems: [],
+        deletedThreads: [],
+        threads: [],
+        queued: [],
+        events: [],
+        touched: new Map(),
+      });
+    });
+    expect(container.querySelectorAll('.messages [data-item-id="answer-q1"]')).toHaveLength(1);
+
+    // Switch away, then 60 newer turns arrive in the background -> trims answer-q1 out of the 50-row window.
+    await act(async () => root.render(null));
+    await act(async () => {
+      rowsStore.apply({
+        entries: Array.from({ length: 60 }, (_, i) =>
+          makeRow(23 + i, [
+            {
+              kind: 'assistant',
+              id: `r-${23 + i}`,
+              seq: 23 + i,
+              state: 'complete',
+              text: `Msg ${23 + i}`,
+            },
+          ]),
+        ),
+        through: 0,
+      });
+    });
+
+    // Switch back: answer-q1 was trimmed out and must NOT be resurrected at the transcript tail.
+    await renderRowsChat();
+    await act(async () => {});
+    expect(container.querySelectorAll('.messages [data-item-id="answer-q1"]')).toHaveLength(0);
+    expect(container.querySelector('[data-item-id="r-82"]')?.textContent).toContain('Msg 82');
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
+});

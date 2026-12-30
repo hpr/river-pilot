@@ -16,6 +16,7 @@ import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.Item
 import ai.river.pilot.kit.ItemKind
+import ai.river.pilot.kit.ModelChangeState
 import ai.river.pilot.kit.PendingSend
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.PullUpRefresh
@@ -81,6 +82,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.ui.focus.FocusRequester
 import kotlinx.coroutines.Dispatchers
@@ -461,7 +463,7 @@ fun ThreadScreen(
     work?.let { opened ->
         ThreadLinks(model, key, reportMessageLinks = true) { WorkSheet(model, key, opened, inspectedStep.value, onDismiss = { work = null; inspectedStep.value = null }) }
     }
-    if (choosingModel && thread != null && host.hasRow(key.thread)) ModelSheet(model, key, thread, onDismiss = { choosingModel = false })
+    if (choosingModel && thread != null && host.hasRow(key.thread)) ThreadModelSheet(model, key, thread, onDismiss = { choosingModel = false })
     if (forceStopping) {
         ForceStopDialog(onDismiss = { forceStopping = false }) { tools ->
             forceStopping = false
@@ -1496,7 +1498,10 @@ private fun ColumnScope.Conversation(
                             if (thread.canResume || failed != null) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     if (thread.canResume) {
-                                        HostActionButton(stringResource(R.string.conversation_resume), stringResource(R.string.conversation_resuming), "resume-thread", enabled = online) {
+                                        HostActionButton(
+                                            stringResource(R.string.conversation_resume), stringResource(R.string.conversation_resuming), "resume-thread",
+                                            enabled = online && !switchingModel(store, key),
+                                        ) {
                                             store.act(key.host, Action.Resume(key.thread, UUID.randomUUID().toString()))
                                         }
                                     }
@@ -1775,34 +1780,92 @@ private fun ConversationComposerBar(
         keyboard?.hide()
     }
     val canShowModel = snapshot.capabilities?.modelSettings == true && host.hasRow(key.thread)
-    val defaultModelLabel = stringResource(R.string.conversation_model_default)
-    val modelLabel = remember(thread.model, thread.effort, thread.chosenWindow, defaultModelLabel) {
-        composerModelLabel(thread.model, thread.effort, thread.chosenWindow, defaultModelLabel)
+    val modelChange by remember(store, key) { store.observeModelChange(key) }.collectAsStateWithLifecycle(remember(store, key) { store.modelChange(key) })
+    val pendingModel = when (val state = modelChange) {
+        is ModelChangeState.Saving -> state.requested
+        is ModelChangeState.Unconfirmed -> state.requested
+        is ModelChangeState.Refused, null -> null
     }
-    ConversationComposer(
-        text = draft, writtenAnswer = false, editable = editable, dictation = dictation,
-        onChange = ::change,
-        stop = stop.takeIf { thread.isRunning }, canStop = online, onStop = onStop,
-        canSend = sendable,
-        onSend = { sendMessage(thread.sendDelivery) },
-        onQueueAfterTurn = if (thread.isRunning && snapshot.capabilities?.queueAfterTurn == true) {
-            { sendMessage(Delivery.QueueAfterTurn) }
-        } else null,
-        // The file goes to the computer when it is picked, so there must be one to take it.
-        attacher = attacher.takeIf { canAttach }, canAttach = draftState.ready && online,
-        modelLabel = modelLabel.takeIf { canShowModel },
-        canChooseModel = online,
-        onChooseModel = {
-            keyboard?.hide()
-            onChooseModel()
-        }.takeIf { canShowModel },
-        modelPickerOpen = choosingModel,
-        composerFocus = composerFocus,
-        onFocusChange = { if (it) onComposerFocused() },
-        attachments = {
-            ComposerAttachments(attached, attacher) { draftState.attachments = draftState.attachments - it }
-        },
-    )
+    val defaultModelLabel = stringResource(R.string.conversation_model_default)
+    val displayedModel = pendingModel?.model ?: thread.model
+    val displayedEffort = pendingModel?.effort ?: thread.effort
+    val displayedWindow = if (pendingModel != null) pendingModel.contextWindow else thread.chosenWindow
+    val modelLabel = remember(displayedModel, displayedEffort, displayedWindow, defaultModelLabel) {
+        composerModelLabel(displayedModel, displayedEffort, displayedWindow, defaultModelLabel)
+    }
+    val modelChangePending = pendingModel != null
+    // Stays open through a lost connection, so what was adjusted there is not lost with it.
+    var modelMenu by remember(key, canShowModel) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth()) {
+        val refused = modelChange as? ModelChangeState.Refused
+        if (refused != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 18.dp, end = 10.dp, top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    refused.message,
+                    Modifier.weight(1f).testTag("model-change-error").semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                IconButton(
+                    onClick = { store.clearModelChangeNotice(key) },
+                    modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("dismiss-model-error"),
+                ) {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = stringResource(R.string.model_dismiss_error),
+                        modifier = Modifier.size(16.dp),
+                        tint = RiverPilotPalette.muted,
+                    )
+                }
+            }
+        }
+        ConversationComposer(
+            text = draft, writtenAnswer = false, editable = editable, dictation = dictation,
+            onChange = ::change,
+            stop = stop.takeIf { thread.isRunning }, canStop = online, onStop = onStop,
+            canSend = sendable && !modelChangePending,
+            onSend = { if (!modelChangePending) sendMessage(thread.sendDelivery) },
+            onQueueAfterTurn = if (thread.isRunning && snapshot.capabilities?.queueAfterTurn == true && !modelChangePending) {
+                { if (!modelChangePending) sendMessage(Delivery.QueueAfterTurn) }
+            } else null,
+            // The file goes to the computer when it is picked, so there must be one to take it.
+            attacher = attacher.takeIf { canAttach }, canAttach = draftState.ready && online,
+            modelLabel = modelLabel.takeIf { canShowModel },
+            canChooseModel = online,
+            onChooseModel = {
+                keyboard?.hide()
+                modelMenu = true
+            }.takeIf { canShowModel },
+            modelPickerOpen = choosingModel || modelMenu,
+            modelSaving = modelChangePending,
+            modelMenu = { pill ->
+                // A question can take the pill's place. The menu must not return with it.
+                DisposableEffect(Unit) { onDispose { modelMenu = false } }
+                ModelMenu(
+                    expanded = modelMenu,
+                    onDismiss = { modelMenu = false },
+                    catalog = rememberModelCatalog(store, key.host, modelMenu),
+                    settings = pendingModel ?: thread.modelSettings,
+                    pinned = model.pinnedModels,
+                    recent = remember(key, modelMenu) { store.recentModels(key.host) },
+                    onAll = onChooseModel,
+                    onChoose = { store.setModel(key.host, key.thread, it) },
+                    enabled = online && !modelChangePending,
+                    running = thread.isRunning,
+                    button = pill,
+                )
+            },
+            composerFocus = composerFocus,
+            onFocusChange = { if (it) onComposerFocused() },
+            attachments = {
+                ComposerAttachments(attached, attacher) { draftState.attachments = draftState.attachments - it }
+            },
+        )
+    }
 }
 
 @Composable
@@ -1869,6 +1932,14 @@ private fun TranscriptWorkRow(
     }
 }
 
+/** Whether `key` awaits a model change, when no message may be sent to it. */
+@Composable
+internal fun switchingModel(store: ai.river.pilot.kit.ThreadStore, key: ThreadKey): Boolean {
+    val change by remember(store, key) { store.observeModelChange(key) }
+        .collectAsStateWithLifecycle(remember(store, key) { store.modelChange(key) })
+    return change?.isPending == true
+}
+
 @Composable
 private fun PendingSendRow(
     send: PendingSend,
@@ -1880,6 +1951,7 @@ private fun PendingSendRow(
     onRestored: () -> Unit,
 ) {
     val afterTurn = send.delivery == Delivery.QueueAfterTurn
+    val switchingModel = switchingModel(store, key)
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         UserBubble(
             send.item.text,
@@ -1902,9 +1974,9 @@ private fun PendingSendRow(
             Row {
                 if (send.commandId != null || send.delivery != Delivery.Queue) {
                     TextButton(
-                        enabled = if (afterTurn) {
+                        enabled = !switchingModel && if (afterTurn) {
                             capabilities?.queueAfterTurn == true && (store.queuesSends(key) || send.commandId == null && online)
-                        } else send.commandId != null || online || store.queuesSends(key),
+                        } else (send.commandId != null || online || store.queuesSends(key)),
                         onClick = { store.retryPending(key, send.id) },
                         modifier = Modifier.testTag("retry-send"),
                     ) { Text(stringResource(R.string.inbox_retry)) }
@@ -2009,7 +2081,8 @@ private fun QueuedBubble(
                 onSave = save, problem = { MessageDraftProblem(draft) },
             )
     } else {
-        QueuedBubbleContent(message, enabled, change, onChange, onEdit = draft?.let {
+        val canSend = !switchingModel(model.store, key)
+        QueuedBubbleContent(message, enabled, change, onChange, canSend = canSend, onEdit = draft?.let {
             { holdRefused = false; it.openQueuedEdit() }
         })
     }
@@ -2063,6 +2136,7 @@ internal fun QueuedBubbleContent(
     enabled: Boolean,
     change: QueuedChange?,
     onChange: (QueuedChange) -> Unit,
+    canSend: Boolean = true,
     onEdit: (() -> Unit)?,
 ) {
     val actionable = enabled && change == null && !message.isSending
@@ -2093,7 +2167,7 @@ internal fun QueuedBubbleContent(
                 ) { Text(stringResource(R.string.conversation_edit)) }
             }
             TextButton(
-                enabled = actionable,
+                enabled = actionable && canSend,
                 modifier = Modifier.testTag("send-queued-${message.id}"),
                 onClick = { onChange(QueuedChange.Sending) },
             ) { Text(stringResource(R.string.conversation_send_now)) }

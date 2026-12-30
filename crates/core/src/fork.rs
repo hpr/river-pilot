@@ -228,6 +228,7 @@ impl Store {
         thread.scroll_anchor = None;
         thread.instructions.clear();
         thread.instructions_file = None;
+        thread.standing_orders.clear();
         thread.style = crate::style::ThreadStyle::default();
         thread.unread = false;
         thread.untitled = false;
@@ -495,7 +496,8 @@ impl Store {
                 "SELECT json_extract(body,'$.item.call_id') FROM temp.fork_events
                  WHERE json_extract(body,'$.kind')='modelItem'
                    AND json_extract(body,'$.item.type')='function_call_output'
-                   AND json_extract(body,'$.item.output') NOT IN (?1, ?2)",
+                   AND json_extract(body,'$.item.output') NOT IN (?1, ?2)
+                   AND json_extract(body,'$.item.output') NOT LIKE (?2 || ' [call_id=%')",
             )?;
             stmt.query_map(
                 params![
@@ -529,7 +531,7 @@ impl Store {
                 {
                     let out = item["output"].as_str().unwrap_or_default();
                     if out != river_pilot_harness::compaction::NOT_YET_AVAILABLE
-                        && out != river_pilot_harness::context::RUNNING_PLACEHOLDER
+                        && !river_pilot_harness::context::is_running_placeholder(out)
                     {
                         compaction_done.insert(call_id);
                     }
@@ -556,6 +558,7 @@ impl Store {
                         WHERE json_extract(body,'$.kind')='modelItem'
                         AND json_extract(body,'$.item.type')='function_call_output'
                         AND json_extract(body,'$.item.output') NOT IN (?1, ?2)
+                        AND json_extract(body,'$.item.output') NOT LIKE (?2 || ' [call_id=%')
                 ) ORDER BY call.n",
             params![
                 river_pilot_harness::compaction::NOT_YET_AVAILABLE,
@@ -2573,10 +2576,12 @@ impl ForkConnection {
             pending_share_revokes: Default::default(),
             nudge_after_secs: crate::config::Nudge::default().after_secs(),
             ticks: crate::config::Ticks::default(),
+            background_replies: crate::config::BackgroundReplies::default(),
             replicas: self.replicas,
             shared_pin_epochs: self.shared_pin_epochs,
             boot_tail_key: std::sync::Arc::new(crate::sync::BootTailKey::random()),
             store_id,
+            live_running: crate::store::LiveRunningItems::default(),
         })
     }
 }
@@ -2616,6 +2621,7 @@ pub(crate) fn fresh_identity(thread: &mut Thread) {
     thread.delegation = None;
     thread.request_id = None;
     thread.peer_only = false;
+    thread.background_turn = false;
     thread.publication = None;
     thread.published = None;
     thread.role = None;

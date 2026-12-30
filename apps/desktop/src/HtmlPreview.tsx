@@ -2124,7 +2124,13 @@ export function HtmlPreview({
       } else if (event.kind === 'escape') {
         if (frame.current && document.activeElement === frame.current) {
           window.dispatchEvent(
-            new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+            new KeyboardEvent('keydown', {
+              key: 'Escape',
+              isComposing: event.composing,
+              keyCode: event.key_code,
+              bubbles: true,
+              cancelable: true,
+            }),
           );
         }
       } else if (event.kind === 'find') {

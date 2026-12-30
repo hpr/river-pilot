@@ -758,6 +758,93 @@ describe('linked-host transcript open without flicker or fast scroll', () => {
     expect(transcript()).toContain('Said 4');
   });
 
+  it('rereads the shown thread of a host the moment its link returns, and its other threads once it has synced', async () => {
+    const shown = makeThread('shown', { title: 'Shown', host: 'peer-host' });
+    const other = makeThread('other', { title: 'Other', host: 'peer-host' });
+    const link = (state: 'connected' | 'reconnecting') => ({
+      id: 'peer-host',
+      name: 'vm-remote',
+      state,
+    });
+    const hosts = {
+      self: { id: 'self', name: 'local-mac' },
+      hosts: [link('connected')],
+      config: { defaultHost: '', hosts: [] },
+    };
+    native.invoke.mockImplementation((command, args) => {
+      if (command === 'rows')
+        return Promise.resolve({
+          entries: [shown, other].map((thread) =>
+            rowEntry('threads', thread.id, thread.id, { id: thread.id, body: thread }),
+          ),
+          through: 1,
+        });
+      if (command === 'snapshot')
+        return Promise.resolve({
+          warps: [],
+          welcome: { threadId: null, dismissed: true },
+          config: { ...defaultConfig, defaultWorkspace: '/tmp/project' },
+          configPath: '/tmp/config.toml',
+          home: '/tmp',
+          project: null,
+          launchThreads: null,
+          error: null,
+          closableTables: [],
+        });
+      if (command === 'views') return Promise.resolve({ outstandingRequests: [], closable: [] });
+      if (command === 'transcript_page') {
+        const threadId = String(args?.threadId);
+        return Promise.resolve({
+          threadId,
+          items: [
+            {
+              id: `said-${threadId}`,
+              threadId,
+              seq: 1,
+              kind: 'assistant',
+              state: 'complete',
+              text: `Said in ${threadId}`,
+            },
+          ],
+          before: null,
+        });
+      }
+      if (command === 'backend' && args?.method === 'hosts') return Promise.resolve(hosts);
+      if (command === 'usage_state')
+        return Promise.resolve({ epoch: 1, reporting: false, pending: false, host: '' });
+      return Promise.resolve();
+    });
+    setHostsForTest(hosts);
+    await act(async () => root.render(<App />));
+    await vi.waitFor(() =>
+      expect(container.querySelector('[data-thread="shown"] .thread-select')).not.toBeNull(),
+    );
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-thread="shown"] .thread-select')!.click();
+    });
+    await vi.waitFor(() =>
+      expect(container.querySelector('.messages')?.textContent).toContain('Said in shown'),
+    );
+    const cache = vi.mocked(createTranscriptCache).mock.results[0].value as ReturnType<
+      typeof createTranscriptCache
+    >;
+    const reread = vi.spyOn(cache, 'reread');
+    const rereadIds = () =>
+      reread.mock.calls.map(([threadIds]) => (threadIds ? [...threadIds] : ['every thread']));
+    const update = (state: 'connected' | 'reconnecting') =>
+      act(async () => setHostsForTest({ ...hosts, hosts: [link(state)] }));
+
+    await update('connected');
+    expect(rereadIds()).toEqual([]);
+    await update('reconnecting');
+    await update('connected');
+    expect(rereadIds()).toEqual([['shown']]);
+    await act(async () =>
+      native.listeners.get('river-pilot-peer-synced')?.({ payload: { host: 'peer-host' } }),
+    );
+    expect(rereadIds().at(-1)).toEqual(expect.arrayContaining(['shown', 'other']));
+  });
+
   it('fork replaceAll drops inherited items at once while keeping own items across commit/unsubscribe/offline failure, and sets resetPending when no own items remain', async () => {
     const owned = Array.from({ length: 100 }, (_, i): Item => ({
       id: `owned-${i + 101}`,

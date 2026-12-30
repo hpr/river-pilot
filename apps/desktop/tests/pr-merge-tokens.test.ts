@@ -171,3 +171,24 @@ it('counts only required checks when required checks are present, including lean
   expect(gatingChecks({ ...pr, ...unprotected }).map((c) => c.name)).toEqual(['Lint']);
   expect(labels(unprotected)).toEqual(['1 failing']);
 });
+
+it('shows required checks unknown when legacy error mirrors requiredChecksError, and status unavailable when a distinct fetch error occurs', () => {
+  expect(
+    labels({
+      checks: 'unknown',
+      requiredChecksError: 'reading the rulesets: HTTP 403',
+      error: 'reading the rulesets: HTTP 403',
+    }),
+  ).toEqual(['required checks unknown']);
+
+  const distinct = prMergeTokens({
+    ...pr,
+    checks: 'unknown',
+    requiredChecksError: 'reading the rulesets: HTTP 403',
+    error: 'gh api graphql failed: network unreachable',
+  });
+  expect(distinct.find((t) => t.kind === 'error')).toMatchObject({
+    label: 'status unavailable',
+    detail: 'gh api graphql failed: network unreachable',
+  });
+});

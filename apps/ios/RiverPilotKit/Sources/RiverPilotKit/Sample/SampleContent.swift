@@ -146,7 +146,18 @@ enum SampleContent {
             ],
             music: [
                 item(music, "music-1", .user, "Add music, and a splash when the ship hits a rock.", minutesAgo: 22),
-                item(music, "music-2", .assistant, "The theme and the splash are done. The oars are next.", minutesAgo: 6),
+                item(
+                    music, "music-2", .assistant,
+                    """
+                    Here is where the sound effects pass stands:
+
+                    - [x] Compose the title theme and verify smooth looping on every bend
+                    - [x] Add the rock splash with volume scaled to ship speed
+                      - [x] Tune low-pass filter for glancing hits
+                      - [x] Check [audio spec](https://example.com/rapids/audio)
+                    - [/] Mix the oar strokes and water ambience so they stay clear during fast stretches without drowning out rock warnings
+                    - [ ] Run a full ten-lap playtest and verify peak levels
+                    """, minutesAgo: 6),
                 item(music, musicTool, .tool, minutesAgo: 1, state: .running, tool: shell("npm run sounds -- oars")),
             ],
             uploads: [

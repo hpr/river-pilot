@@ -65,13 +65,13 @@ class ComposerModelPickerTest {
             composerModelLabel(model, effort, window, "Model").full
         assertEquals("Model", label("", null, null))
         assertEquals("Model", label("   ", "", 0L))
-        assertEquals("gpt-6-astra", label("gpt-6-astra", "", null))
-        assertEquals("gpt-6-astra · medium", label("openai/gpt-6-astra", "medium", null))
+        assertEquals("GPT-6 Astra", label("gpt-6-astra", "", null))
+        assertEquals("GPT-6 Astra · Medium", label("openai/gpt-6-astra", "medium", null))
         assertEquals(
-            "claude-opus-5 · xhigh · 1M",
+            "Claude Opus 5 · Extra High · 1M",
             label("anthropic/claude-opus-5", "xhigh", 1_000_000L),
         )
-        assertEquals("Model · high · 200K", label("", "high", 200_000L))
+        assertEquals("Model · High · 200K", label("", "high", 200_000L))
         assertEquals("provider/", label("provider/", null, -100L))
     }
 

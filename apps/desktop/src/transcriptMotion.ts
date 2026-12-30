@@ -14,7 +14,9 @@ export function transcriptMotion(
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const offsets = new WeakMap<Element, number>();
   const heights = new WeakMap<Element, number>();
+  const epochs = new WeakMap<Element, number>();
   const held = new Map<HTMLElement, { width: string; boxSizing: string }>();
+  let layoutEpoch = 0;
   let resizing = false;
   let overflowX = '';
   let following = initialFollowing;
@@ -37,6 +39,90 @@ export function transcriptMotion(
   let reflowTimer = 0;
   let target = 0;
   let anchorRemainder = 0;
+  let prevContentHeight = -1;
+  let prevChildCount = -1;
+  let trackedTail: Element | undefined;
+
+  function lastTrackedChild(): Element | undefined {
+    for (let i = content.children.length - 1; i >= 0; i--) {
+      const child = content.children[i];
+      if (!child.classList.contains('status-slot')) return child;
+    }
+    return undefined;
+  }
+
+  function recordChildOffset(
+    child: Element,
+    contentTop: number,
+    epoch = layoutEpoch,
+  ): { top: number; previous?: number; previousHeight?: number } {
+    const rect = child.getBoundingClientRect();
+    // Native page zoom rounds scrollTop separately from rendered coordinates.
+    // Measure within the content so scrolling cannot look like a row reflow.
+    const measured = rect.top - contentTop;
+    const fresh = epochs.get(child) === layoutEpoch;
+    const previous = fresh ? offsets.get(child) : undefined;
+    const previousHeight = fresh ? heights.get(child) : undefined;
+    // Keep the last accepted offset through rectangle rounding noise. Real
+    // subpixel changes accumulate until they exceed this layout-unit tolerance.
+    const top =
+      previous !== undefined && Math.abs(measured - previous) < 1 / 64 ? previous : measured;
+    heights.set(child, rect.height);
+    offsets.set(child, top);
+    epochs.set(child, epoch);
+    return { top, previous, previousHeight };
+  }
+
+  function measureTail(contentTop: number, computeShift: boolean, nextEpoch: number): number {
+    let tailShift = 0;
+    const tail = lastTrackedChild();
+    if (!tail) {
+      trackedTail = undefined;
+      return 0;
+    }
+    if (
+      computeShift &&
+      trackedTail &&
+      trackedTail !== tail &&
+      (trackedTail.parentElement === content ||
+        content.children[content.children.length - 2] === trackedTail)
+    ) {
+      const { top, previous } = recordChildOffset(trackedTail, contentTop, nextEpoch);
+      if (previous !== undefined) tailShift = Math.max(tailShift, top - previous);
+    }
+    const { top, previous } = recordChildOffset(tail, contentTop, nextEpoch);
+    if (computeShift && previous !== undefined) tailShift = Math.max(tailShift, top - previous);
+    trackedTail = tail;
+    return tailShift;
+  }
+
+  function seedVisibleAnchor() {
+    const count = content.children.length;
+    if (count === 0) return;
+    const bounds = viewport.getBoundingClientRect();
+    const contentTop = content.getBoundingClientRect().top;
+    // Binary search for the first child extending into the viewport.
+    let lo = 0;
+    let hi = count;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const rect = content.children[mid].getBoundingClientRect();
+      if (rect.bottom <= bounds.top) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < count; i++) {
+      const child = content.children[i];
+      const rect = child.getBoundingClientRect();
+      const measured = rect.top - contentTop;
+      const previous = epochs.get(child) === layoutEpoch ? offsets.get(child) : undefined;
+      const top =
+        previous !== undefined && Math.abs(measured - previous) < 1 / 64 ? previous : measured;
+      heights.set(child, rect.height);
+      offsets.set(child, top);
+      epochs.set(child, layoutEpoch);
+      if (rect.bottom >= bounds.bottom) break;
+    }
+  }
 
   function restoreRow(row: HTMLElement) {
     const style = held.get(row);
@@ -118,6 +204,7 @@ export function transcriptMotion(
     anchorRemainder = 0;
     if (!padded) holding = false;
     following = atBottom();
+    if (!following) seedVisibleAnchor();
     changed(position, following);
     return true;
   }
@@ -180,51 +267,67 @@ export function transcriptMotion(
     }
     let shift = 0;
     let anchorShift: number | undefined;
-    const bounds = viewport.getBoundingClientRect();
     const contentBounds = content.getBoundingClientRect();
-    for (const child of content.children) {
-      const rect = child.getBoundingClientRect();
-      // Native page zoom rounds scrollTop separately from rendered coordinates.
-      // Measure within the content so scrolling cannot look like a row reflow.
-      const measured = rect.top - contentBounds.top;
-      const previous = offsets.get(child);
-      // Keep the last accepted offset through rectangle rounding noise. Real
-      // subpixel changes accumulate until they exceed this layout-unit tolerance.
-      const top =
-        previous !== undefined && Math.abs(measured - previous) < 1 / 64 ? previous : measured;
-      const previousHeight = heights.get(child);
-      if (
-        anchorShift === undefined &&
-        previous !== undefined &&
-        previousHeight !== undefined &&
-        previous + previousHeight > bounds.top - contentBounds.top &&
-        previous < bounds.bottom - contentBounds.top
-      )
-        anchorShift = top - previous;
-      heights.set(child, rect.height);
-      if (previous !== undefined && !child.classList.contains('status-slot')) {
-        shift = Math.max(shift, top - previous);
+    const contentHeight = contentBounds.height;
+    const childCount = content.children.length;
+    if (following) {
+      // O(1) pinned-to-bottom fast path: avoid scanning every transcript child with
+      // getBoundingClientRect() on mount, dock spacer resizes, or tail updates.
+      // Advancing `layoutEpoch` invalidates any unmeasured history anchors in O(1)
+      // when layout or content changes while pinned, so returning to history later
+      // never diffs against stale pre-reflow offsets.
+      if (first) {
+        measureTail(contentBounds.top, false, layoutEpoch);
+      } else if (
+        resized ||
+        reset ||
+        contentHeight !== prevContentHeight ||
+        childCount !== prevChildCount
+      ) {
+        const nextEpoch = layoutEpoch + 1;
+        shift = measureTail(contentBounds.top, !resized && !reset, nextEpoch);
+        layoutEpoch = nextEpoch;
       }
-      offsets.set(child, top);
+    } else {
+      const bounds = viewport.getBoundingClientRect();
+      for (const child of content.children) {
+        const { top, previous, previousHeight } = recordChildOffset(child, contentBounds.top);
+        if (
+          anchorShift === undefined &&
+          previous !== undefined &&
+          previousHeight !== undefined &&
+          previous + previousHeight > bounds.top - contentBounds.top &&
+          previous < bounds.bottom - contentBounds.top
+        )
+          anchorShift = top - previous;
+      }
     }
+    prevContentHeight = contentHeight;
+    prevChildCount = childCount;
     if (first || resized || reset || following) anchorRemainder = 0;
     if (first || resized || reset || !following) shift = 0;
     const readingShift = !first && !resized && !reset && !following ? (anchorShift ?? 0) : 0;
     const reflowing =
       reset || width !== viewport.clientWidth || contentWidth !== content.clientWidth;
     const hold = preserveAnchor || (holding && !reflowing);
-    const style = getComputedStyle(viewport);
-    if (first || width !== viewport.clientWidth) {
-      const innerWidth = Math.max(
-        0,
-        viewport.clientWidth -
-          (parseFloat(style.paddingLeft) || 0) -
-          (parseFloat(style.paddingRight) || 0),
-      );
-      if (innerWidth > 0) viewport.style.setProperty?.('--transcript-width', `${innerWidth}px`);
+    const needsWidthVar = first || width !== viewport.clientWidth;
+    const needsPadding = !first && !following && hold;
+    let padding = 0;
+    if (needsWidthVar || needsPadding) {
+      const style = getComputedStyle(viewport);
+      if (needsWidthVar) {
+        const innerWidth = Math.max(
+          0,
+          viewport.clientWidth -
+            (parseFloat(style.paddingLeft) || 0) -
+            (parseFloat(style.paddingRight) || 0),
+        );
+        if (innerWidth > 0) viewport.style.setProperty?.('--transcript-width', `${innerWidth}px`);
+      }
+      if (needsPadding) {
+        padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+      }
     }
-    const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-    const contentHeight = contentBounds.height;
     extent = Math.max(
       contentHeight,
       first || following || !hold
@@ -237,12 +340,17 @@ export function transcriptMotion(
               Math.min(contentHeight, viewport.clientHeight) / 2,
           ),
     );
-    floor.style.minHeight = `${Math.ceil(extent)}px`;
-    const natural = Array.from(floor.children).reduce(
-      (sum, child) => sum + child.getBoundingClientRect().height,
-      0,
-    );
-    padded = Math.ceil(extent) > Math.ceil(natural);
+    const nextMinHeight = `${Math.ceil(extent)}px`;
+    if (floor.style.minHeight !== nextMinHeight) floor.style.minHeight = nextMinHeight;
+    if (extent <= contentHeight) {
+      padded = false;
+    } else {
+      const natural = Array.from(floor.children).reduce(
+        (sum, child) => sum + child.getBoundingClientRect().height,
+        0,
+      );
+      padded = Math.ceil(extent) > Math.ceil(natural);
+    }
     if (first) {
       viewport.scrollTop = initialScroll;
       position = scrollPosition();

@@ -8,13 +8,13 @@
 //! is still the pairing its connection was welcomed under.
 //!
 //! The endpoint starts again when its settings change, telling connected
-//! phones the new relays first, and closes when phones are turned off. A
+//! phones first where it will be, and closes when phones are turned off. A
 //! saved port that is taken is reported (`EndpointState::Failed`), never
 //! swapped for another; the endpoint starts again once the settings change.
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc, LazyLock,
         atomic::{AtomicU16, AtomicUsize, Ordering},
@@ -231,6 +231,12 @@ impl Default for HostEndpointStatus {
 }
 
 impl HostEndpointStatus {
+    /// Whether it runs and is connected to no relay.
+    pub(crate) fn lost(&self) -> bool {
+        let mut relays = self.relays.iter();
+        self.id.is_some() && !relays.any(|relay| relay.state == RelayConnection::Connected)
+    }
+
     fn from_endpoint_state(state: &EndpointState) -> Self {
         match state {
             EndpointState::Off => Self {
@@ -519,6 +525,13 @@ pub(crate) fn has_probe_lease() -> bool {
 struct Wanted {
     revision: u64,
     needs: Option<EndpointNeeds>,
+    /// A change is held back. It shows as one that is being applied.
+    held: bool,
+}
+
+/// What the endpoint is to serve, if anything.
+pub(crate) fn needs() -> Option<EndpointNeeds> {
+    CONTROL.wanted.borrow().needs.clone()
 }
 
 /// The published endpoint state paired with the [`Wanted::revision`] that
@@ -574,9 +587,9 @@ static CONTROL: LazyLock<Control> = LazyLock::new(|| Control {
 /// Updates what the unified Iroh endpoint should serve: phones, inbound SSH,
 /// outbound SSH, or `None` to stop it completely.
 ///
-/// Holds `CONTROL.state` across updating `CONTROL.wanted`, clearing stale
-/// `offer`/`reach`, and transitioning stale `Ready`/`Failed` to `Starting`
-/// (following the single lock order `CONTROL.state` -> `CONTROL.wanted` ->
+/// Holds `CONTROL.state` across updating `CONTROL.wanted`, clearing a stale
+/// `offer`, and transitioning stale `Ready`/`Failed` to `Starting` (following
+/// the single lock order `CONTROL.state` -> `CONTROL.wanted` ->
 /// `CONTROL.reach`/`CONTROL.offer`), so a concurrent `want()` or `supervise`
 /// transition can never wedge `Starting` or overwrite a newer revision's
 /// `reach`/`state`. `Off` is never published here — only after
@@ -615,6 +628,19 @@ where
     (Some(requested), None)
 }
 
+/// Holds a change of settings back until the next [`want`], if an endpoint
+/// runs. Without one, no phone is connected that could miss it.
+pub(crate) fn hold(core: &Core) -> bool {
+    let slot = CONTROL.state.lock();
+    let runs = matches!(slot.state, EndpointState::Ready { .. });
+    if runs {
+        CONTROL.wanted.send_modify(|wanted| wanted.held = true);
+        drop(slot);
+        crate::phones::changed(core);
+    }
+    runs
+}
+
 fn want_with_resolver<F>(core: &Core, needs: Option<EndpointNeeds>, resolve: F)
 where
     F: Fn(
@@ -638,11 +664,13 @@ where
         let was_phones = slot.phones_serving;
         let mut was_want_phones = false;
         let mut needs_transition = false;
+        let mut was_held = false;
         let mut ssh_affected = needs.as_ref().is_some_and(EndpointNeeds::uses_ssh);
         CONTROL.wanted.send_if_modified(|current| {
             was_want_phones = current.needs.as_ref().is_some_and(|n| n.phones);
+            was_held = std::mem::take(&mut current.held);
             if current.needs == needs {
-                return false;
+                return was_held;
             }
             ssh_affected |= current.needs.as_ref().is_some_and(EndpointNeeds::uses_ssh);
             let same_runtime_endpoint = match (&current.needs, &needs) {
@@ -663,7 +691,6 @@ where
         });
         if needs_transition {
             CONTROL.offer.send_replace(None);
-            clear_reach();
             if slot.state == EndpointState::Off && !turning_on {
                 (false, false)
             } else if slot.state == EndpointState::Starting {
@@ -687,7 +714,7 @@ where
                 (want_phones || was_phones, ssh_affected)
             }
         } else {
-            (false, false)
+            (was_held, false)
         }
     };
     if phones_changed {
@@ -739,14 +766,21 @@ pub(crate) fn snapshot() -> (EndpointState, u64, u64) {
         }
         return (EndpointState::Off, wanted.revision, wanted.revision);
     }
-    let state = if slot.revision != wanted.revision
+    let state = if wanted.held
+        || slot.revision != wanted.revision
         || (!slot.phones_serving && slot.state != EndpointState::Off)
     {
         EndpointState::Starting
     } else {
         slot.state.clone()
     };
-    (state, wanted.revision, slot.revision)
+    let wanted_revision = wanted.revision + u64::from(wanted.held);
+    (state, wanted_revision, slot.revision)
+}
+
+/// [`host_endpoint_status`] as it changes.
+pub(crate) fn host_status() -> watch::Receiver<HostEndpointStatus> {
+    CONTROL.host_state.subscribe()
 }
 
 /// Unified endpoint status for host-link RPCs (`host_iroh_status`, `hosts`),
@@ -808,36 +842,7 @@ pub(crate) fn dialer_for_team() -> Option<TeamDialLease> {
     })
 }
 
-async fn wait_until<T>(limit: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = tokio::time::Instant::now() + limit;
-    loop {
-        if let Some(v) = f() {
-            return Some(v);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return None;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
-/// Waits up to `limit` for the unified endpoint to expose an outbound team dialer and Ready info.
-pub(crate) async fn wait_for_team_dialer(limit: Duration) -> Option<TeamDialLease> {
-    wait_until(limit, || {
-        team_endpoint_info().and_then(|_| dialer_for_team())
-    })
-    .await
-}
-
-/// Waits up to `limit` for the unified endpoint to report `(id, relays, addrs)`.
-pub(crate) async fn wait_for_team_endpoint_info(
-    limit: Duration,
-) -> Option<(EndpointId, Vec<String>, Vec<String>)> {
-    wait_until(limit, team_endpoint_info).await
-}
-
-/// Returns `(endpoint_id, relays, direct_addrs)` for team pairing offers while the
-/// unified Iroh endpoint is `Ready`.
+/// Returns `(endpoint_id, relays, direct_addrs)` while the unified Iroh endpoint is `Ready`.
 pub(crate) fn team_endpoint_info() -> Option<(EndpointId, Vec<String>, Vec<String>)> {
     let slot = CONTROL.state.lock();
     let EndpointState::Ready {
@@ -1327,6 +1332,7 @@ pub(crate) fn ready_for_pairing() -> Option<(String, Reach)> {
     let slot = CONTROL.state.lock();
     let wanted = CONTROL.wanted.borrow();
     if slot.revision != wanted.revision
+        || wanted.held
         || !slot.phones_serving
         || !wanted.needs.as_ref().is_some_and(|n| n.phones)
     {
@@ -1336,6 +1342,31 @@ pub(crate) fn ready_for_pairing() -> Option<(String, Reach)> {
         return None;
     };
     Some((id.clone(), CONTROL.reach.borrow().clone()))
+}
+
+/// The endpoint's id and the relays it uses, unless a change is under way.
+pub(crate) fn serves_on() -> Option<(String, Vec<RelayUrl>)> {
+    let slot = CONTROL.state.lock();
+    let wanted = CONTROL.wanted.borrow();
+    let EndpointState::Ready { id, .. } = &slot.state else {
+        return None;
+    };
+    let needs = wanted.needs.as_ref().filter(|_| !wanted.held)?;
+    let settings = effective_settings(&needs.settings).ok()?;
+    (slot.revision == wanted.revision).then(|| (id.clone(), settings.relays.urls()))
+}
+
+/// The relay this computer is connected to, where phones reach it.
+pub(crate) fn home_relay() -> Option<String> {
+    let EndpointState::Ready {
+        home_relay, relays, ..
+    } = snapshot().0
+    else {
+        return None;
+    };
+    home_relay.filter(|home| {
+        (relays.iter()).any(|relay| relay.url == *home && relay.state == RelayConnection::Connected)
+    })
 }
 
 /// Waits up to `wait` for the endpoint to be `Ready` and serving phones for
@@ -1373,19 +1404,6 @@ pub(crate) async fn wait_for_pairing_ready(wait: Duration) -> Result<(String, Re
             wait.as_secs()
         )
     })?
-}
-
-/// Clears the endpoint's relays, lookup, and direct addresses from `reach`
-/// (preserving `wss` and `fallback`, which belong to the `wss://` path and
-/// rollback state).
-fn clear_reach() {
-    CONTROL.reach.send_if_modified(|reach| {
-        let changed = !reach.relays.is_empty() || reach.lookup != "none" || !reach.addrs.is_empty();
-        reach.relays.clear();
-        reach.lookup = "none".into();
-        reach.addrs.clear();
-        changed
-    });
 }
 
 /// The offer for the `wss://` welcome, while the endpoint serves.
@@ -1654,7 +1672,7 @@ pub(crate) async fn supervise(core: Core) {
             retry_state = Some((rev, LOST_RETRY_FIRST, true));
             logged_failure = None;
         }
-        // Immediately drop out of `Ready`, clear stale offer/reach, and drain
+        // Immediately drop out of `Ready`, clear the stale offer, and drain
         // the outbound dialer + warm SSH pool BEFORE awaiting
         // `endpoint.shut(close).await`, so no caller observes a dying endpoint
         // and no pooled connection keeps the UDP port bound past `shut`.
@@ -1823,29 +1841,30 @@ pub(crate) static DIRECT_ONLY: std::sync::atomic::AtomicBool =
 pub(crate) static TEST_RELAY_ROOT: parking_lot::Mutex<Option<Vec<u8>>> =
     parking_lot::Mutex::new(None);
 
-/// Computes the `(relays, lookup)` control update to push to connected phones
-/// when saved `connections.toml` changes, or `Ok(None)` if effective reach is
-/// unchanged. Returns `Err` when `new_settings` is incompatible with active
-/// runtime overrides so callers refuse to broadcast unstartable settings and
-/// preserve the last working discovery configuration.
-fn settings_push_for_change<F>(
-    old_settings: &Connections,
-    new_settings: &Connections,
-    resolve: F,
-) -> std::result::Result<Option<(Vec<String>, String)>, river_pilot_net::settings::Invalid>
-where
-    F: Fn(
-        &Connections,
-    ) -> std::result::Result<ResolvedConnections, river_pilot_net::settings::Invalid>,
-{
-    let old_effective = resolve(old_settings)?;
-    let new_effective = resolve(new_settings)?;
-    let (relays, lookup) = (relays_of(&new_effective), lookup_of(&new_effective));
-    if relays != relays_of(&old_effective) || lookup != lookup_of(&old_effective) {
-        Ok(Some((relays, lookup)))
-    } else {
-        Ok(None)
+/// Where this computer can be dialled across a restart with `next`: at
+/// `direct`, where it is now, and where `next` will put it. Phones keep both,
+/// for a next port that is taken is changed back. The port the system would
+/// pick is known only once the endpoint has started.
+fn addrs_across_restart(direct: Vec<String>, next: &Connections) -> Vec<String> {
+    use river_pilot_net::settings::Listen;
+    if next.port == 0 {
+        return direct;
     }
+    let ips: Vec<IpAddr> = match &next.listen {
+        Listen::Addresses(chosen) => chosen.clone(),
+        Listen::All => (direct.iter())
+            .filter_map(|at| at.parse::<SocketAddr>().ok())
+            .map(|at| at.ip())
+            .collect(),
+    };
+    let mut addrs = direct;
+    for ip in ips {
+        let at = SocketAddr::new(ip, next.port).to_string();
+        if !addrs.contains(&at) {
+            addrs.push(at);
+        }
+    }
+    addrs
 }
 
 fn effective_settings(
@@ -1900,7 +1919,8 @@ async fn save_picked_port(core: &Core, settings: &Connections, bound: u16, revis
                 if !crate::phones::phone_test_owns(&core) {
                     return false;
                 }
-                config.connections.as_ref() == Some(&expected)
+                let saved = crate::relay_access::read(config);
+                saved.map(crate::relay_access::usable).as_ref() == Some(&expected)
             },
         )
     })
@@ -1973,6 +1993,7 @@ async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endp
             .context("joining the connection key")??;
     let secret_key = SecretKey::from_bytes(key.bytes());
     drop(key);
+    crate::relay_access::look_again();
     #[cfg(test)]
     {
         let gate = START_GATE.lock().take();
@@ -1983,7 +2004,12 @@ async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endp
     }
     let mut options = Options::new(settings.clone(), secret_key).resolved(effective.clone());
     if needs.phones {
-        set_phone_reach(&effective, Vec::new(), revision);
+        // Settings that changed meanwhile start anew: a phone must not be
+        // welcomed here with what an endpoint before this one told.
+        anyhow::ensure!(
+            set_phone_reach(&effective, Vec::new(), revision),
+            "the settings changed as the Iroh endpoint started"
+        );
         options = options.protocol(build_phone_protocol(core));
     }
     if needs.ssh_inbound {
@@ -2151,20 +2177,19 @@ async fn handle_wanted_change(
         ));
         return Some(Close::restarting());
     }
-    // Phones hear new relays or lookup before the switch, then come back to
-    // the new endpoint at once. Incompatible edits while running are rejected
-    // up front in `want()` before clearing `CONTROL.reach`; if an invalid
-    // resolution ever reaches this path anyway, skip broadcasting broken
-    // settings and fall through to `Close::restarting()` so `serve` never
-    // spins on an unapplied revision.
+    // Phones hear where it will be before the restart, then come back to the
+    // new endpoint at once. One that comes back while others are still told is
+    // welcomed with the same. Incompatible edits while running are rejected up
+    // front in `want()`; if one ever reaches this path anyway, phones keep what
+    // they know, and the restart surfaces the error.
     if needs.phones && now_needs.phones {
-        match settings_push_for_change(&needs.settings, &now_needs.settings, effective_settings) {
-            Ok(Some((relays, lookup))) => {
-                let told = river_pilot_relay_protocol::phone::DaemonControl::Settings {
-                    relays,
-                    lookup,
-                    addrs: direct_addrs(),
-                };
+        match effective_settings(&now_needs.settings) {
+            Ok(effective) => {
+                let addrs = addrs_across_restart(direct_addrs(), &now_needs.settings);
+                if !set_phone_reach(&effective, addrs, now.revision) {
+                    return None;
+                }
+                let told = CONTROL.reach.borrow().to_tell();
                 let push = async {
                     #[cfg(test)]
                     {
@@ -2174,9 +2199,11 @@ async fn handle_wanted_change(
                             resume.notified().await;
                         }
                     }
-                    crate::phones::lines()
-                        .tell_all_then_close(&told, &Close::restarting())
-                        .await;
+                    if let Some(told) = told {
+                        crate::phones::lines()
+                            .tell_all_then_close(&told, &Close::restarting())
+                            .await;
+                    }
                 };
                 tokio::pin!(push);
                 // A halt while phones are told (a reset, an unpair of every phone)
@@ -2189,7 +2216,9 @@ async fn handle_wanted_change(
                             let state = halt.borrow_and_update().clone();
                             match changed {
                                 Ok(()) if state.close.is_some() || state.generation != started_generation => {
-                                    return Some(state.close.unwrap_or_else(Close::restarting));
+                                    let close = state.close.unwrap_or_else(Close::restarting);
+                                    crate::phones::lines().hang_up_all(&close);
+                                    return Some(close);
                                 }
                                 Ok(()) => {}
                                 Err(_) => return Some(Close::restarting()),
@@ -2199,7 +2228,6 @@ async fn handle_wanted_change(
                     }
                 }
             }
-            Ok(None) => {}
             Err(error) => {
                 warn!(
                     %error,
@@ -2215,6 +2243,16 @@ async fn handle_wanted_change(
     }
     Some(Close::restarting())
 }
+
+/// How long the endpoint can take to run with new settings, or to say why it
+/// cannot. The service hosted relays belong to answers first, after a request to
+/// it that is under way. Then phones hear of the change, and it stops and starts.
+pub const SETTLES_WITHIN: Duration = Duration::from_secs(
+    2 * crate::relay_access::REQUEST_LIMIT.as_secs()
+        + crate::phone_iroh::LAST_FRAME.as_secs()
+        + crate::phone_server::DRAIN.as_secs()
+        + 5,
+);
 
 /// The first wait before starting again after a start failed while
 /// replacing an endpoint iroh ended ([`Endpoint::lost`]); each wait after it
@@ -2391,30 +2429,28 @@ fn lookup_of(effective: &ResolvedConnections) -> String {
 
 fn publish_offer(id: &str) {
     let reach = CONTROL.reach.borrow().clone();
-    let offer = IrohOffer {
+    let offer = (!reach.names_nothing()).then(|| IrohOffer {
         endpoint: id.to_owned(),
         relays: reach.relays,
         lookup: reach.lookup,
         addrs: reach.addrs,
-    };
+    });
     CONTROL.offer.send_if_modified(|current| {
-        let changed = current.as_ref() != Some(&offer);
-        *current = Some(offer);
+        let changed = *current != offer;
+        *current = offer;
         changed
     });
 }
 
-/// Atomically tears down the active outbound dialer/pool, clears
-/// `offer`/`reach`, resets `active_port`, and moves `CONTROL.state` out of
-/// `Ready`/`Failed` to `Starting` before `endpoint.shut(close).await` (under
-/// `CONTROL.state` lock).
+/// Atomically tears down the active outbound dialer/pool, clears `offer`,
+/// resets `active_port`, and moves `CONTROL.state` out of `Ready`/`Failed` to
+/// `Starting` before `endpoint.shut(close).await` (under `CONTROL.state` lock).
 fn begin_shutdown(core: &Core) -> Option<Arc<ActiveEndpoint>> {
     let (active, phones_changed, hosts_changed) = {
         let mut current = CONTROL.state.lock();
         let active = CONTROL.active.lock().take();
         let was_phones = current.phones_serving;
         CONTROL.offer.send_replace(None);
-        clear_reach();
         CONTROL.active_port.store(0, Ordering::Release);
         let changed = if current.state == EndpointState::Starting {
             false
@@ -2529,7 +2565,6 @@ fn publish_ready(
             publish_offer(id);
         } else {
             CONTROL.offer.send_replace(None);
-            clear_reach();
         }
         let changed = if current.revision == revision
             && current.phones_serving == phones_serving
@@ -2958,7 +2993,7 @@ mod tests {
         // Incompatible `connections.toml` change (custom relay without lookup,
         // or `lookup = "none"`) under an active `RELAYS_ENV=hosted` override:
         // 1. Editing only `settings` preserves the last working settings so
-        //    `CONTROL.wanted` sees no change and never clears `CONTROL.reach`.
+        //    `CONTROL.wanted` sees no change.
         // 2. Disabling phones (`phones = false`) while host links stay active
         //    and the incompatible file remains on disk STILL applies
         //    `phones = false` so `PHONES_OFF` runs while keeping valid settings.
@@ -3031,12 +3066,10 @@ mod tests {
         assert!(err.is_none());
         assert_eq!(startup.unwrap().settings, incompatible);
 
-        assert!(settings_push_for_change(&raw_settings, &incompatible, resolve_hosted).is_err());
-
         // When an active relay override masks a saved `relays` edit (while
         // keeping `lookup = "public"`), effective settings are unchanged, so
         // `same_runtime_settings_with` returns `true` and avoids a spurious
-        // restart / `clear_reach()` broadcast to connected phones.
+        // restart.
         let masked_relay_edit = Connections {
             relays: river_pilot_net::settings::Relays::custom(&["https://other.relay.example.com"])
                 .unwrap(),
@@ -3049,6 +3082,127 @@ mod tests {
             0,
             resolve_hosted
         ));
+    }
+
+    #[test]
+    fn phones_hear_where_the_endpoint_is_and_will_be() {
+        use river_pilot_net::settings::Listen;
+        let across = |direct: &[&str], port, listen| {
+            let next = Connections {
+                port,
+                listen,
+                ..Connections::default()
+            };
+            addrs_across_restart(direct.iter().map(ToString::to_string).collect(), &next)
+        };
+        // A first start gives IPv4 and IPv6 a port each; one is saved.
+        assert_eq!(
+            across(&["10.0.0.2:4000", "[fd00::2]:4001"], 4000, Listen::All),
+            ["10.0.0.2:4000", "[fd00::2]:4001", "[fd00::2]:4000"]
+        );
+        // Only the addresses chosen get the next port.
+        let chosen = Listen::Addresses(vec!["100.64.0.1".parse().unwrap()]);
+        assert_eq!(
+            across(&["10.0.0.2:4000"], 5000, chosen.clone()),
+            ["10.0.0.2:4000", "100.64.0.1:5000"]
+        );
+        // The system picks the port as the endpoint starts.
+        assert_eq!(across(&["10.0.0.2:4000"], 0, chosen), ["10.0.0.2:4000"]);
+        assert!(across(&[], 5000, Listen::All).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_endpoint_without_a_way_to_it_is_not_offered() {
+        let _guard = crate::phones::lock_for_test().await;
+        // A lookup names only the relay an endpoint is on.
+        let reach = |addrs: Vec<String>| Reach {
+            lookup: "public".into(),
+            addrs,
+            ..Reach::default()
+        };
+        CONTROL
+            .reach
+            .send_replace(reach(vec!["10.0.0.2:4000".into()]));
+        publish_offer("id");
+        assert_eq!(offer().unwrap().addrs, ["10.0.0.2:4000"]);
+        CONTROL.reach.send_replace(reach(Vec::new()));
+        publish_offer("id");
+        assert!(offer().is_none());
+    }
+
+    /// Also where the endpoint is told a lookup that nobody set.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picked_port_is_saved_with_a_build_s_own_relays() -> Result<()> {
+        let _guard = crate::phones::lock_for_test().await;
+        crate::relay_access::reset_for_test();
+        let root = tempfile::tempdir()?;
+        let core = crate::projector_tests::core(root.path())?;
+        crate::phones::own_core_for_test(&core);
+        let relay = "https://us.relay.example.com/";
+        *crate::relay_access::TEST_ACCESS.lock() = Some(crate::relay_access::Access {
+            url: "https://service.example.com".into(),
+            relays: vec![relay.parse()?],
+        });
+        let chosen = serde_json::json!({"phones": true, "relays": "hosted", "port": 0});
+        crate::config::patch(&core, serde_json::json!({"connections": chosen})).await?;
+        let settings = needs().context("no endpoint is wanted")?.settings;
+        assert_eq!(settings.lookup, Some(Lookup::Public));
+        let revision = CONTROL.wanted.borrow().revision;
+        save_picked_port(&core, &settings, 51234, revision).await;
+        crate::relay_access::reset_for_test();
+        let config = core.state.config.lock();
+        let saved = config.connections.clone().unwrap();
+        assert_eq!((saved.port, saved.lookup), (51234, None));
+        assert!(config.hosted_relays);
+        Ok(())
+    }
+
+    /// The window compares it with the relay that the code names. That can be one
+    /// of the owner's, which needs no registration.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_code_says_which_relay_this_computer_is_on() -> Result<()> {
+        let _guard = crate::phones::lock_for_test().await;
+        crate::relay_access::reset_for_test();
+        let root = tempfile::tempdir()?;
+        let core = crate::projector_tests::core(root.path())?;
+        crate::phones::own_core_for_test(&core);
+        let (hosted, own) = (
+            "https://us.relay.example.com/",
+            "https://relay.example.org/",
+        );
+        *crate::relay_access::TEST_ACCESS.lock() = Some(crate::relay_access::Access {
+            url: "https://service.example.com".into(),
+            relays: vec![hosted.parse()?],
+        });
+        let chosen = serde_json::json!({"phones": true, "relays": [hosted, own]});
+        crate::config::patch(&core, serde_json::json!({"connections": chosen})).await?;
+        let connected = RelayState {
+            url: own.into(),
+            state: RelayConnection::Connected,
+            error: None,
+        };
+        let ready = EndpointState::Ready {
+            id: "id".into(),
+            port: 4000,
+            home_relay: Some(own.into()),
+            addrs: Vec::new(),
+            missing: Vec::new(),
+            relays: vec![connected],
+            network: None,
+        };
+        let revision = CONTROL.wanted.borrow().revision;
+        let (none, team) = (Vec::new(), &mut Vec::new());
+        publish_ready(
+            &core, revision, true, false, false, "id", none, ready, &mut None, team,
+        );
+        assert!(!crate::relay_access::registered());
+        let code = serde_json::json!({"offer": crate::phones::offers().open()?.id});
+        let state = || crate::phones::backend(&core, "phone_pair_state", &code);
+        let says = state().await?["relay"].clone();
+        crate::relay_access::reset_for_test();
+        assert_eq!(says, own);
+        assert!(state().await?.get("relay").is_none(), "this build has none");
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { followPrIndex } from './prIndex';
+import { hasPrFetchError } from './prMergeTokens';
 import { useEscape } from './hooks';
 import { openWebUrl, safeWebUrl } from './openLink';
 import type { PullRequest } from './types';
@@ -222,7 +223,7 @@ export function pullRequestStatus(
   const observed = observedStatus(pr);
   if (
     unavailable ||
-    pr.error ||
+    hasPrFetchError(pr) ||
     !Number.isFinite(Date.parse(pr.lastCheckedAt)) ||
     now - Date.parse(pr.lastCheckedAt) > 120_000
   )
@@ -242,5 +243,6 @@ function observedStatus(pr: PullRequest): { tone: string; label: string } {
   if (pr.checks === 'passed') return { tone: 'passed', label: 'Checks passed' };
   if (pr.checks === 'pending') return { tone: 'pending', label: 'Checks pending' };
   if (pr.checks === 'cancelled') return { tone: 'unknown', label: 'Checks cancelled' };
+  if (pr.checks === 'unknown') return { tone: 'unknown', label: 'Required checks unknown' };
   return { tone: 'unknown', label: 'No check results' };
 }

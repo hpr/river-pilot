@@ -381,6 +381,7 @@ fn settings(dir: &std::path::Path) -> Settings {
         web_search: None,
         read_only: false,
         release_after: None,
+        code_mode: false,
     }
 }
 
@@ -6549,7 +6550,9 @@ async fn a_slow_compaction_after_a_context_limit_recovers_with_its_summary() {
         host(),
         tx,
     );
-    say(&handle, "continue").await;
+    // The new turn must exceed SUMMARY_PROMPT so the summary call actually
+    // shrinks below the rejected request.
+    say(&handle, &format!("continue {}", "details ".repeat(100))).await;
     let started = tokio::time::Instant::now();
     let turn = drain_until_within(&mut events, Duration::from_secs(3600), idle).await;
     assert!(started.elapsed() >= Duration::from_secs(600));
@@ -7706,7 +7709,13 @@ async fn chosen_context_window_controls_error_retry_threshold() {
         cfg.window = window;
         cfg.compaction_threshold = 0.8;
         cfg.reserved_output_tokens = 20_000;
-        let handle = spawn(cfg, History::default(), client.clone(), host(), tx);
+        let old = vec![
+            Item::user_text("earlier"),
+            call("old", "update_record", json!({})),
+            Item::function_call_output("old", "x".repeat(2_000)),
+            assistant("earlier answer"),
+        ];
+        let handle = spawn(cfg, History::from(old), client.clone(), host(), tx);
         say(&handle, "first").await;
         drain_until(&mut events, idle).await;
         *client.stream_failures.lock() = 1;
@@ -7745,7 +7754,13 @@ async fn a_failed_model_call_near_the_limit_compacts_and_retries_once() {
     let mut cfg = settings(dir.path());
     cfg.window = 20_000;
     cfg.compaction_threshold = 0.9;
-    let handle = spawn(cfg, History::default(), client.clone(), host(), tx);
+    let old = vec![
+        Item::user_text("earlier"),
+        call("old", "update_record", json!({})),
+        Item::function_call_output("old", "x".repeat(2_000)),
+        assistant("earlier answer"),
+    ];
+    let handle = spawn(cfg, History::from(old), client.clone(), host(), tx);
     say(&handle, "first").await;
     drain_until(&mut events, idle).await;
     *client.stream_failures.lock() = 1;
@@ -7886,12 +7901,10 @@ async fn burst_retry_includes_one_steer_and_one_late_result_without_replaying_th
             _ => None,
         })
         .collect();
+    let expected_placeholder = river_pilot_harness::context::running_placeholder("check", None);
     assert_eq!(
         results,
-        [
-            river_pilot_harness::context::RUNNING_PLACEHOLDER,
-            &outputs(&all)[0].1
-        ]
+        [expected_placeholder.as_str(), &outputs(&all)[0].1]
     );
     let steers = input.iter().filter(|item| {
         matches!(item, Item::Message(msg) if matches!(
@@ -9026,7 +9039,9 @@ async fn a_context_limit_on_the_first_request_compacts_once_and_recovers() {
         host(),
         tx,
     );
-    say(&handle, "continue").await;
+    // The new turn must exceed SUMMARY_PROMPT so the summary call actually
+    // shrinks below the rejected request.
+    say(&handle, &format!("continue {}", "details ".repeat(100))).await;
     let turn = drain_until(&mut events, idle).await;
     assert!(matches!(turn.last(), Some(Event::Status(Status::Idle))));
     assert!(
@@ -9069,7 +9084,7 @@ async fn each_later_context_limit_in_one_turn_gets_its_own_compaction_retry() {
         host(),
         tx,
     );
-    say(&handle, "continue").await;
+    say(&handle, &format!("continue {}", "details ".repeat(100))).await;
     let turn = drain_until(&mut events, idle).await;
     assert!(
         matches!(turn.last(), Some(Event::Status(Status::Idle))),
@@ -12494,4 +12509,1351 @@ async fn a_long_thread_of_text_is_summarized_before_it_is_too_large_to_send() {
         );
         handle.kill();
     }
+}
+
+/// Streams distinct text deltas continuously until dropped, signaling
+/// `aborted` the moment the spawned model task is aborted.
+struct FloodStream {
+    sent: std::sync::atomic::AtomicUsize,
+    aborted: tokio::sync::watch::Sender<bool>,
+}
+
+impl FloodStream {
+    fn new() -> Arc<Self> {
+        let (aborted, _) = tokio::sync::watch::channel(false);
+        Arc::new(Self {
+            sent: std::sync::atomic::AtomicUsize::new(0),
+            aborted,
+        })
+    }
+
+    async fn wait_aborted(&self) {
+        let mut rx = self.aborted.subscribe();
+        let _ = rx.wait_for(|&v| v).await;
+    }
+}
+
+impl ResponsesClient for FloodStream {
+    fn stream<'a>(
+        &'a self,
+        _: &'a Request,
+        sink: EventSink,
+    ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+        Box::pin(async move {
+            struct OnDrop<'a>(&'a FloodStream);
+            impl Drop for OnDrop<'_> {
+                fn drop(&mut self) {
+                    let _ = self.0.aborted.send(true);
+                }
+            }
+            let _guard = OnDrop(self);
+            let mut i = 0usize;
+            loop {
+                i += 1;
+                if sink
+                    .send(StreamEvent::TextDelta {
+                        item_id: "msg_flood".into(),
+                        delta: format!("line {i}\n"),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+            Ok(Completion::default())
+        })
+    }
+}
+
+#[tokio::test]
+async fn stop_aborts_producing_stream_while_event_receiver_is_backed_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = FloodStream::new();
+    let config = settings(dir.path());
+    let executor = local(&config.cwd);
+    let (tx, mut events) = mpsc::channel(4);
+    let tx_probe = tx.clone();
+    let handle = river_pilot_harness::spawn(
+        config,
+        History::default(),
+        client.clone(),
+        host(),
+        executor,
+        tx,
+    );
+    say(&handle, "stream forever").await;
+    // Ack Persist until the model starts streaming, then stop reading so the
+    // loop's event channel fills completely and `Loop::forward` blocks on `events.send`.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            if let Event::Persist { receipt, .. } | Event::Held { receipt, .. } = event {
+                let _ = receipt.send(Ok(()));
+                continue;
+            }
+            if matches!(event, Event::TextDelta { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("first streaming delta should arrive");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tx_probe.capacity() > 0 || client.sent.load(std::sync::atomic::Ordering::SeqCst) < 16
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("event channel should fill while consumer is paused");
+
+    let stop_at = std::time::Instant::now();
+    handle.stop();
+
+    // The upstream stream must be aborted immediately without waiting for the consumer to drain.
+    tokio::time::timeout(Duration::from_millis(500), client.wait_aborted())
+        .await
+        .expect("stop should abort the active stream even while the event channel is full");
+
+    // Once the consumer drains slowly, Stop finishes cleanly well under 1 second
+    // and forwards no more than the 4 already-buffered deltas.
+    let mut stopped = false;
+    let mut deltas_after_stop = 0usize;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(event) = events.recv().await {
+            if let Event::Persist { receipt, .. } | Event::Held { receipt, .. } = event {
+                let _ = receipt.send(Ok(()));
+                continue;
+            }
+            if matches!(event, Event::TextDelta { .. }) {
+                deltas_after_stop += 1;
+            }
+            if matches!(event, Event::Status(Status::Stopped)) {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("turn should reach Status::Stopped within 1s after stop");
+    assert!(stopped);
+    assert!(
+        deltas_after_stop <= 4,
+        "stop should not forward extra deltas past the 4-slot channel buffer, got {deltas_after_stop}"
+    );
+    assert!(stop_at.elapsed() < Duration::from_secs(1));
+    handle.kill();
+}
+
+#[tokio::test]
+async fn kill_aborts_producing_stream_while_event_receiver_is_backed_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = FloodStream::new();
+    let config = settings(dir.path());
+    let executor = local(&config.cwd);
+    let (tx, mut events) = mpsc::channel(4);
+    let tx_probe = tx.clone();
+    let handle = river_pilot_harness::spawn(
+        config,
+        History::default(),
+        client.clone(),
+        host(),
+        executor,
+        tx,
+    );
+    say(&handle, "stream forever").await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            if let Event::Persist { receipt, .. } | Event::Held { receipt, .. } = event {
+                let _ = receipt.send(Ok(()));
+                continue;
+            }
+            if matches!(event, Event::TextDelta { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("first streaming delta should arrive");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tx_probe.capacity() > 0 || client.sent.load(std::sync::atomic::Ordering::SeqCst) < 16
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("event channel should fill while consumer is paused");
+
+    handle.kill();
+
+    // Must abort the stream AND exit the loop immediately without waiting out
+    // the 5s KILL_GRACE, even while the event receiver stays undrained.
+    tokio::time::timeout(Duration::from_millis(500), client.wait_aborted())
+        .await
+        .expect(
+            "kill should abort the active stream immediately even when the event channel is full",
+        );
+    tokio::time::timeout(Duration::from_millis(500), handle.exited())
+        .await
+        .expect("kill should unblock and exit the loop without waiting out KILL_GRACE");
+}
+
+#[tokio::test]
+async fn stop_while_draining_completed_stream_does_not_commit_or_run_tools() {
+    struct FastCompleteWithTool {
+        finished: tokio::sync::watch::Sender<bool>,
+    }
+    impl ResponsesClient for FastCompleteWithTool {
+        fn stream<'a>(
+            &'a self,
+            _: &'a Request,
+            sink: EventSink,
+        ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+            Box::pin(async move {
+                for i in 0..16 {
+                    let _ = sink
+                        .send(StreamEvent::TextDelta {
+                            item_id: "msg_done".into(),
+                            delta: format!("chunk {i}\n"),
+                        })
+                        .await;
+                }
+                let _ = self.finished.send(true);
+                Ok(Completion {
+                    items: vec![call("c_after_stop", "update_record", json!({}))],
+                    ..Completion::default()
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (finished_tx, mut finished_rx) = tokio::sync::watch::channel(false);
+    let client = Arc::new(FastCompleteWithTool {
+        finished: finished_tx,
+    });
+    let test_host = Arc::new(TestHost {
+        approve: true,
+        approvals: Mutex::new(vec![]),
+        calls: Mutex::new(vec![]),
+        policy: Policy::default(),
+    });
+    let config = settings(dir.path());
+    let executor = local(&config.cwd);
+    let (tx, mut events) = mpsc::channel(4);
+    let tx_probe = tx.clone();
+    let handle = river_pilot_harness::spawn(
+        config,
+        History::default(),
+        client,
+        test_host.clone(),
+        executor,
+        tx,
+    );
+    say(&handle, "complete then stop").await;
+    // Ack Persist and pause once the first delta arrives.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            if let Event::Persist { receipt, .. } | Event::Held { receipt, .. } = event {
+                let _ = receipt.send(Ok(()));
+                continue;
+            }
+            if matches!(event, Event::TextDelta { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("first delta should arrive");
+
+    // Wait for the model task to return Ok(Completion) while `events` is full
+    // so buffered deltas remain in `run.sink` and `recv_event(sink)` parks in
+    // `forward` -> `emit_streaming` when Stop arrives.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let _ = finished_rx.wait_for(|&v| v).await;
+        while tx_probe.capacity() > 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+    })
+    .await
+    .expect("model task should finish while events channel is full");
+
+    handle.stop();
+
+    let mut seen = Vec::new();
+    let mut deltas_after_stop = 0usize;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            if let Event::Persist { receipt, .. } | Event::Held { receipt, .. } = event {
+                let _ = receipt.send(Ok(()));
+                continue;
+            }
+            if matches!(event, Event::TextDelta { .. }) {
+                deltas_after_stop += 1;
+            }
+            let done = matches!(
+                event,
+                Event::Status(Status::Stopped | Status::Idle | Status::Failed)
+            );
+            seen.push(event);
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn should settle after stop");
+
+    assert!(matches!(seen.last(), Some(Event::Status(Status::Stopped))));
+    assert!(
+        deltas_after_stop <= 4,
+        "stop must preempt the blocked delta send rather than emitting extra buffered deltas, got {deltas_after_stop}"
+    );
+    assert!(
+        !seen.iter().any(|e| matches!(e, Event::ToolCall { .. })),
+        "stop while draining a completed stream must not dispatch its tool calls"
+    );
+    assert!(
+        test_host.calls.lock().is_empty(),
+        "tool call must not execute after stop"
+    );
+    handle.kill();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_then_next_turn_completes_without_aborting_new_stream() {
+    struct AlternatingClient {
+        requests: std::sync::atomic::AtomicUsize,
+        first_started: tokio::sync::watch::Sender<usize>,
+    }
+    impl ResponsesClient for AlternatingClient {
+        fn stream<'a>(
+            &'a self,
+            request: &'a Request,
+            _sink: EventSink,
+        ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+            let last_user = request
+                .input
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    Item::Message(message) if message.role == Role::User => {
+                        message.content.iter().find_map(|part| match part {
+                            Content::InputText { text, .. } => Some(text.clone()),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            Box::pin(async move {
+                self.requests
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(round) = last_user
+                    .strip_prefix("first ")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    let _ = self.first_started.send(round + 1);
+                    return std::future::pending::<Result<Completion>>().await;
+                }
+                let round = last_user
+                    .strip_prefix("second ")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or_else(|| panic!("unexpected user message: {last_user:?}"));
+                Ok(Completion {
+                    items: vec![assistant(&format!("clean reply {round}"))],
+                    ..Completion::default()
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let rounds = 20usize;
+    let (first_started_tx, mut first_started_rx) = tokio::sync::watch::channel(0usize);
+    let client = Arc::new(AlternatingClient {
+        requests: std::sync::atomic::AtomicUsize::new(0),
+        first_started: first_started_tx,
+    });
+    let (tx, mut events) = mpsc::channel(64);
+    let handle = spawn(
+        settings(dir.path()),
+        History::default(),
+        client.clone(),
+        host(),
+        tx,
+    );
+    for i in 0..rounds {
+        say(&handle, &format!("first {i}")).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = first_started_rx.wait_for(|&seen| seen > i).await;
+        })
+        .await
+        .expect("first turn should start streaming");
+        // Stop the in-flight stream and immediately follow with the next turn.
+        handle.stop();
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(2),
+            drain_until(&mut events, |event| {
+                matches!(event, Event::Status(Status::Stopped))
+            }),
+        )
+        .await
+        .expect("stopped turn should settle");
+        assert!(matches!(
+            stopped.last(),
+            Some(Event::Status(Status::Stopped))
+        ));
+
+        say(&handle, &format!("second {i}")).await;
+        let second = tokio::time::timeout(Duration::from_secs(2), drain_until(&mut events, idle))
+            .await
+            .expect("second turn after stop should complete without being aborted");
+        assert!(matches!(second.last(), Some(Event::Status(Status::Idle))));
+        assert!(
+            second
+                .iter()
+                .any(|e| assistant_said(e, &format!("clean reply {i}")))
+        );
+    }
+    assert_eq!(
+        client.requests.load(std::sync::atomic::Ordering::SeqCst),
+        rounds * 2
+    );
+    handle.kill();
+}
+
+#[tokio::test]
+async fn compaction_stop_with_backed_up_events_preserves_first_call_accounting() {
+    struct GatedFallbackCompaction {
+        first_gate: Arc<Semaphore>,
+        fallback_started: Notify,
+        fallback_aborted: tokio::sync::watch::Sender<bool>,
+        summary_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl ResponsesClient for GatedFallbackCompaction {
+        fn stream<'a>(
+            &'a self,
+            request: &'a Request,
+            _sink: EventSink,
+        ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+            let is_summary = matches!(
+                request.input.last(),
+                Some(Item::Message(last))
+                    if matches!(&last.content[..], [Content::InputText { text, .. }] if text.starts_with(SUMMARY_PROMPT))
+            );
+            Box::pin(async move {
+                if !is_summary {
+                    return Ok(Completion {
+                        items: vec![assistant("one")],
+                        usage: Usage {
+                            total_tokens: 18_000,
+                            ..Usage::default()
+                        },
+                        ..Completion::default()
+                    });
+                }
+                let attempt = self
+                    .summary_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    self.first_gate.acquire().await.unwrap().forget();
+                    return Ok(Completion {
+                        items: vec![call("c_summary", "read_file", json!({"path": "a.txt"}))],
+                        usage: Usage {
+                            total_tokens: SUMMARY_TOKENS,
+                            ..Usage::default()
+                        },
+                        response_id: "summary_tool_call".into(),
+                        ..Completion::default()
+                    });
+                }
+                struct OnDrop<'a>(&'a tokio::sync::watch::Sender<bool>);
+                impl Drop for OnDrop<'_> {
+                    fn drop(&mut self) {
+                        let _ = self.0.send(true);
+                    }
+                }
+                let _guard = OnDrop(&self.fallback_aborted);
+                self.fallback_started.notify_one();
+                std::future::pending::<Result<Completion>>().await
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let first_gate = Arc::new(Semaphore::new(0));
+    let (fallback_aborted_tx, mut fallback_aborted_rx) = tokio::sync::watch::channel(false);
+    let client = Arc::new(GatedFallbackCompaction {
+        first_gate: first_gate.clone(),
+        fallback_started: Notify::new(),
+        fallback_aborted: fallback_aborted_tx,
+        summary_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut cfg = settings(dir.path());
+    cfg.window = 20_000;
+    cfg.compaction_threshold = 0.8;
+    let executor = local(&cfg.cwd);
+    let (tx, mut events) = mpsc::channel(4);
+    let tx_probe = tx.clone();
+    let handle = river_pilot_harness::spawn(
+        cfg,
+        History::default(),
+        client.clone(),
+        host(),
+        executor,
+        tx,
+    );
+
+    say(&handle, &"x".repeat(40_000)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            if let Event::Persist { receipt, .. } | Event::Held { receipt, .. } = event {
+                let _ = receipt.send(Ok(()));
+                continue;
+            }
+            if idle(&event) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("first turn should settle");
+
+    say(&handle, "second").await;
+    // Drain Persist + Compacting(true) while attempt 1 is still gated so the
+    // 4-slot channel is guaranteed empty, then hold all 4 permits so
+    // `Event::CompactionCall` genuinely blocks on `events.send`.
+    let mut seen = Vec::new();
+    let started = client.fallback_started.notified();
+    tokio::pin!(started);
+    let held_permits = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut saw_compacting = false;
+        while let Some(event) = events.recv().await {
+            if let Event::Persist { receipt, .. } | Event::Held { receipt, .. } = event {
+                let _ = receipt.send(Ok(()));
+                continue;
+            }
+            let is_compacting = matches!(event, Event::Compacting(true));
+            seen.push(event);
+            if is_compacting {
+                saw_compacting = true;
+                break;
+            }
+        }
+        assert!(saw_compacting, "expected Event::Compacting(true)");
+        let permits = tx_probe.reserve_many(4).await.unwrap();
+        first_gate.add_permits(1);
+        started.await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        permits
+    })
+    .await
+    .expect("fallback compaction retry should start while event channel is full");
+
+    handle.stop();
+    // Fallback compaction must abort immediately even while `Event::CompactionCall` is blocked.
+    tokio::time::timeout(Duration::from_millis(500), async {
+        let _ = fallback_aborted_rx.wait_for(|&v| v).await;
+    })
+    .await
+    .expect("stop should abort the active compaction task immediately on a full event channel");
+
+    drop(held_permits);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            if let Event::Persist { receipt, .. } | Event::Held { receipt, .. } = event {
+                let _ = receipt.send(Ok(()));
+                continue;
+            }
+            let done = matches!(event, Event::Status(Status::Stopped));
+            seen.push(event);
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("stopped compaction should settle");
+
+    let calls: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::CompactionCall(call) => Some(call),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "first completed summary call must be preserved even when Stop arrives while events channel is full"
+    );
+    assert_eq!(calls[0].response_id, "summary_tool_call");
+    assert_eq!(calls[0].usage.total_tokens, SUMMARY_TOKENS);
+    let compacting: Vec<bool> = seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Compacting(active) => Some(*active),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compacting, vec![true, false]);
+    handle.kill();
+}
+
+#[tokio::test]
+async fn stop_while_compacting_true_is_blocked_does_not_start_compaction_or_model() {
+    struct NotifyUpdatesHost {
+        inner: Arc<dyn Host>,
+        updates_calls: std::sync::atomic::AtomicUsize,
+        second_updates: Notify,
+    }
+    impl Host for NotifyUpdatesHost {
+        fn specs(&self) -> Vec<Spec> {
+            self.inner.specs()
+        }
+        fn call<'a>(
+            &'a self,
+            name: &'a str,
+            arguments: Value,
+            input_id: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<Value>> {
+            self.inner.call(name, arguments, input_id)
+        }
+        fn approve<'a>(&'a self, request: Approval) -> BoxFuture<'a, bool> {
+            self.inner.approve(request)
+        }
+        fn policy(&self) -> Policy {
+            self.inner.policy()
+        }
+        fn updates(&self) -> Result<Vec<Item>> {
+            if self
+                .updates_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 1
+            {
+                self.second_updates.notify_one();
+            }
+            self.inner.updates()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![vec![assistant("one")], vec![assistant("two")]]);
+    *client.compaction_gate.lock() = Some(Arc::new(Semaphore::new(0)));
+    *client.usage.lock() = Usage {
+        total_tokens: 18_000,
+        ..Usage::default()
+    };
+    let notify_host = Arc::new(NotifyUpdatesHost {
+        inner: host(),
+        updates_calls: std::sync::atomic::AtomicUsize::new(0),
+        second_updates: Notify::new(),
+    });
+    let mut cfg = settings(dir.path());
+    cfg.window = 20_000;
+    cfg.compaction_threshold = 0.8;
+    let executor = local(&cfg.cwd);
+    let (tx, mut events) = mpsc::channel(4);
+    let tx_probe = tx.clone();
+    let handle = river_pilot_harness::spawn(
+        cfg,
+        History::default(),
+        client.clone(),
+        notify_host.clone(),
+        executor,
+        tx,
+    );
+
+    say(&handle, &"x".repeat(40_000)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            if let Event::Persist { receipt, .. } | Event::Held { receipt, .. } = event {
+                let _ = receipt.send(Ok(()));
+                continue;
+            }
+            if idle(&event) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("first turn should settle");
+
+    let second_updates = notify_host.second_updates.notified();
+    tokio::pin!(second_updates);
+    say(&handle, "second").await;
+    // After acking turn 2's Persist, reserve 2 of the 4 channel permits so
+    // `Event::Item` and `Event::Status(Status::Running)` fill the remaining 2
+    // slots, leaving the channel full exactly when `start_compaction` reaches
+    // `emit_streaming(Event::Compacting(true))` right after `host.updates()`.
+    let held_permits = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            if let Event::Persist { receipt, .. } | Event::Held { receipt, .. } = event {
+                let _ = receipt.send(Ok(()));
+                let permits = tx_probe.reserve_many(2).await.unwrap();
+                second_updates.await;
+                while tx_probe.capacity() > 0 {
+                    tokio::task::yield_now().await;
+                }
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                return permits;
+            }
+        }
+        panic!("expected Persist for second message");
+    })
+    .await
+    .expect("loop should reach start_compaction with a full events channel");
+
+    assert_eq!(tx_probe.capacity(), 0);
+    handle.stop();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    drop(held_permits);
+
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            if let Event::Persist { receipt, .. } | Event::Held { receipt, .. } = event {
+                let _ = receipt.send(Ok(()));
+                continue;
+            }
+            let done = matches!(event, Event::Status(Status::Stopped));
+            seen.push(event);
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn should settle Stopped promptly");
+
+    assert!(
+        seen.iter().all(|e| !matches!(e, Event::Compacting(_))),
+        "preempted start_compaction must not emit an unpaired Compacting event: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|e| !matches!(e, Event::Context(_))),
+        "preempted start_compaction must not fall through into a phantom Event::Context: {seen:?}"
+    );
+    assert!(
+        client.summary_requests.lock().is_empty(),
+        "preempted start_compaction must not spawn a summary request"
+    );
+    assert_eq!(
+        client.requests.lock().len(),
+        1,
+        "preempted start_compaction must not fall through into calling the model"
+    );
+    handle.kill();
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_without_running_tools_skips_the_tool_interrupt_sleep() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![vec![assistant("never reached")]]);
+    client
+        .stream_gates
+        .lock()
+        .push_back(Arc::new(Semaphore::new(0)));
+    let (tx, mut events) = mpsc::channel(64);
+    let handle = spawn(
+        settings(dir.path()),
+        History::default(),
+        client.clone(),
+        host(),
+        tx,
+    );
+    let started = client.request_started.notified();
+    say(&handle, "wait on model").await;
+    started.await;
+
+    let before = tokio::time::Instant::now();
+    handle.stop();
+    let stopped = drain_until(&mut events, |event| {
+        matches!(event, Event::Status(Status::Stopped))
+    })
+    .await;
+    assert!(matches!(
+        stopped.last(),
+        Some(Event::Status(Status::Stopped))
+    ));
+    assert!(
+        before.elapsed() < Duration::from_millis(300),
+        "stop with no running tools slept {:?} waiting for nonexistent tools",
+        before.elapsed()
+    );
+    handle.kill();
+}
+
+const CONTEXT_LIMIT_JSON_400: &str = r#"{"error":{"code":"context_length_exceeded","message":"The request exceeds the model's context limit. Reduce the input or requested output length.","type":"invalid_request_error"}}"#;
+const CONTEXT_LIMIT_SSE_200: &str = ": keep-alive\n\nevent: error\ndata: {\"code\":\"context_length_exceeded\",\"message\":\"The request exceeds the model's context limit. Reduce the input or requested output length.\",\"param\":null,\"type\":\"error\"}\n\n";
+
+async fn serve_context_limit(
+    first_sse: bool,
+) -> (
+    Arc<Mutex<Vec<Value>>>,
+    Arc<river_pilot_harness::HttpClient>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::{
+        Router,
+        body::{Body, Bytes},
+        extract::DefaultBodyLimit,
+        http::{StatusCode, header},
+        response::Response,
+        routing::post,
+    };
+    use river_pilot_harness::{AuthScheme, Credential, Endpoint, HttpClient, RetryPolicy};
+
+    assert_eq!(CONTEXT_LIMIT_JSON_400.len(), 179);
+    assert_eq!(CONTEXT_LIMIT_SSE_200.len(), 201);
+
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = requests.clone();
+    let app = Router::new()
+        .route(
+            "/responses",
+            post(move |bytes: Bytes| {
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let ordinal = {
+                    let mut seen = seen.lock();
+                    seen.push(body);
+                    seen.len()
+                };
+                async move {
+                    if ordinal == 1 && first_sse {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(CONTEXT_LIMIT_SSE_200))
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(CONTEXT_LIMIT_JSON_400))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .layer(DefaultBodyLimit::disable());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = Arc::new(
+        HttpClient::new(
+            Endpoint {
+                base_url: format!("http://{address}"),
+                auth: AuthScheme::Bearer,
+                credential: Credential::Token("test".into()),
+            },
+            RetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+    (requests, client, server)
+}
+
+fn assert_plain_context_limit_error(message: &str, expected_part: Option<&str>) {
+    let (headline, detail) = message
+        .split_once("\n\n")
+        .expect("context limit error must separate plain headline from provider detail");
+    assert!(
+        headline.contains("too long for this model"),
+        "headline should plainly say conversation is too long: {headline:?}"
+    );
+    assert!(
+        headline.contains("bigger context window"),
+        "headline should tell user to pick a model with a bigger context window: {headline:?}"
+    );
+    if let Some(part) = expected_part {
+        assert!(
+            headline.contains(part),
+            "headline should name {part:?}: {headline:?}"
+        );
+    }
+    for forbidden in [
+        "Durable::",
+        "ContextLimit",
+        "responses:",
+        "HTTP 400",
+        "context_length_exceeded",
+        "{",
+    ] {
+        assert!(
+            !headline.contains(forbidden),
+            "headline must not contain {forbidden:?}: {headline:?}"
+        );
+    }
+    assert!(
+        detail.contains("context_length_exceeded")
+            || detail.contains("exceeds the model's context limit"),
+        "provider detail must stay in expanded details: {detail:?}"
+    );
+}
+
+#[tokio::test]
+async fn oversized_thread_instructions_context_limit_does_not_noop_retry() {
+    // Scenarios 1 (200/201B SSE -> 400/179B) and 2 (400/179B -> 400/179B).
+    for first_sse in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (requests, client, server) = serve_context_limit(first_sse).await;
+        let mut cfg = settings(dir.path());
+        cfg.window = 20_000;
+        cfg.compaction_threshold = 0.8;
+        cfg.thread_instructions = "r".repeat(120_000);
+        let (tx, mut events) = mpsc::channel(256);
+        let handle = spawn(cfg, History::default(), client, host(), tx);
+        say(&handle, "hi").await;
+        let turn = drain_until(&mut events, idle).await;
+        assert!(matches!(turn.last(), Some(Event::Status(Status::Failed))));
+        assert_eq!(
+            requests.lock().len(),
+            1,
+            "first_sse={first_sse}: no-op compaction must not resend"
+        );
+        assert_eq!(
+            count_compacted(&turn),
+            0,
+            "first_sse={first_sse}: no-op compaction must not emit Event::Compacted"
+        );
+        let errs = errors(&turn);
+        assert_eq!(errs.len(), 1, "first_sse={first_sse}: {errs:?}");
+        assert_plain_context_limit_error(errs[0], Some("the thread's instructions"));
+        handle.kill();
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn oversized_skill_description_context_limit_does_not_noop_retry() {
+    // Scenario 3: oversized SKILL.md description in self.instructions, 200/201B SSE -> 400/179B.
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join(".agents/skills/verbose-skill");
+    fs_err::create_dir_all(&skill_dir).unwrap();
+    fs_err::write(
+        skill_dir.join("SKILL.md"),
+        format!(
+            "---\nname: verbose-skill\ndescription: {}\n---\nbody\n",
+            "s".repeat(28_000)
+        ),
+    )
+    .unwrap();
+    let (requests, client, server) = serve_context_limit(true).await;
+    let mut cfg = settings(dir.path());
+    cfg.window = 4_000;
+    cfg.compaction_threshold = 0.8;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(cfg, History::default(), client, host(), tx);
+    say(&handle, "hi").await;
+    let turn = drain_until(&mut events, idle).await;
+    assert!(matches!(turn.last(), Some(Event::Status(Status::Failed))));
+    assert_eq!(
+        requests.lock().len(),
+        1,
+        "no-op compaction must not resend when instructions carry an oversized skill"
+    );
+    assert_eq!(count_compacted(&turn), 0);
+    let errs = errors(&turn);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_plain_context_limit_error(errs[0], Some("verbose-skill skill's description"));
+    handle.kill();
+    server.abort();
+}
+
+#[tokio::test]
+async fn huge_opening_user_message_skips_doomed_model_summary_and_fallback_retry() {
+    // Scenario 4: huge opening User message, 200/201B SSE -> doomed Summary::Model -> fallback retry,
+    // both on a plain thread and on a thread with scratchpad + short standing instructions.
+    for with_durables in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (requests, client, server) = serve_context_limit(true).await;
+        let mut cfg = settings(dir.path());
+        cfg.window = 20_000;
+        cfg.compaction_threshold = 0.8;
+        if with_durables {
+            cfg.thread_instructions = "Keep answers brief and concrete.".into();
+            cfg.scratchpad = "- waiting on CI\n- follow up after merge".into();
+        }
+        let (tx, mut events) = mpsc::channel(256);
+        let handle = spawn(cfg, History::default(), client, host(), tx);
+        say(&handle, &"m".repeat(120_000)).await;
+        let turn = drain_until(&mut events, idle).await;
+        assert!(matches!(turn.last(), Some(Event::Status(Status::Failed))));
+        assert_eq!(
+            requests.lock().len(),
+            1,
+            "with_durables={with_durables}: doomed model summary and no-op fallback retry must not be sent"
+        );
+        assert_eq!(count_compacted(&turn), 0, "with_durables={with_durables}");
+        let errs = errors(&turn);
+        assert_eq!(errs.len(), 1, "with_durables={with_durables}: {errs:?}");
+        assert!(
+            !errs
+                .iter()
+                .any(|text| text.contains("Compaction through the model failed")),
+            "must not emit model-compaction-failed noise: {errs:?}"
+        );
+        assert_plain_context_limit_error(errs[0], Some("one message"));
+        handle.kill();
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn large_opening_message_with_standing_instructions_recovers_via_model_summary() {
+    // When a large opening User message only exceeds the limit because standing
+    // thread instructions are also in the request, summarize_reporting omits
+    // thread instructions and sends only input + summary_prompt(scratchpad).
+    // That summary call is strictly smaller than the rejected request and recovers.
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![vec![assistant("recovered from summary")]]);
+    *client.context_limit_failures.lock() = 1;
+    let mut cfg = settings(dir.path());
+    cfg.window = 20_000;
+    cfg.compaction_threshold = 0.8;
+    cfg.thread_instructions = "i".repeat(28_000);
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(cfg, History::default(), client.clone(), host(), tx);
+    say(&handle, &"m".repeat(40_000)).await;
+    let turn = drain_until(&mut events, idle).await;
+    assert!(
+        matches!(turn.last(), Some(Event::Status(Status::Idle))),
+        "{turn:?}"
+    );
+    assert_eq!(*client.compactions.lock(), 1);
+    assert_eq!(client.requests.lock().len(), 2);
+    assert_eq!(count_compacted(&turn), 1);
+    assert!(errors(&turn).is_empty(), "{:?}", errors(&turn));
+    assert!(
+        turn.iter()
+            .any(|event| assistant_said(event, "recovered from summary"))
+    );
+    handle.kill();
+}
+
+#[tokio::test]
+async fn interactions_opening_message_recovers_via_toolless_model_summary() {
+    // Gemini's Interactions encoder omits tool definitions on tools_read_only
+    // compaction summaries. A long opening message that exceeds the limit with
+    // tools still shrinks below the rejected request once tools are omitted, so
+    // the summary call runs and the turn recovers.
+    use axum::{
+        Json, Router,
+        body::Body,
+        http::{StatusCode, header},
+        response::Response,
+        routing::post,
+    };
+    use river_pilot_harness::{AuthScheme, Credential, Endpoint, InteractionsClient, RetryPolicy};
+
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = requests.clone();
+    let app = Router::new().route(
+        "/interactions",
+        post(move |Json(body): Json<Value>| {
+            let mut seen = seen.lock();
+            let call = seen.len();
+            let has_tools = body["tools"].as_array().is_some_and(|t| !t.is_empty());
+            seen.push(body);
+            async move {
+                if call == 0 {
+                    return Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"error":{
+                                "code": 400,
+                                "message": "The input token count (21000) exceeds the maximum number of tokens allowed (20000).",
+                                "status": "INVALID_ARGUMENT"
+                            }})
+                            .to_string(),
+                        ))
+                        .unwrap();
+                }
+                let text = if !has_tools {
+                    "## Task\nCompact summary of the opening message."
+                } else {
+                    "recovered on interactions"
+                };
+                let events = [
+                    json!({"event_type":"interaction.created","interaction":{"id":format!("int_{call}"),"status":"in_progress"}}),
+                    json!({"event_type":"step.start","index":0,"step":{"type":"model_output"}}),
+                    json!({"event_type":"step.delta","index":0,"delta":{"type":"text","text":text}}),
+                    json!({"event_type":"step.stop","index":0}),
+                    json!({"event_type":"interaction.completed","interaction":{"id":format!("int_{call}"),"status":"completed","usage":{"total_input_tokens":500,"total_output_tokens":20,"total_tokens":520}}}),
+                ];
+                let stream = events
+                    .iter()
+                    .map(|event| {
+                        format!(
+                            "event: {}\ndata: {event}\n\n",
+                            event["event_type"].as_str().unwrap()
+                        )
+                    })
+                    .collect::<String>();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(stream))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = Arc::new(
+        InteractionsClient::new(
+            Endpoint {
+                base_url: format!("http://{address}"),
+                auth: AuthScheme::Bearer,
+                credential: Credential::Token("test".into()),
+            },
+            RetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = settings(dir.path());
+    cfg.window = 20_000;
+    cfg.compaction_threshold = 0.8;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(cfg, History::default(), client, host(), tx);
+    say(&handle, &"m".repeat(50_000)).await;
+    let turn = drain_until(&mut events, idle).await;
+    assert!(
+        matches!(turn.last(), Some(Event::Status(Status::Idle))),
+        "{turn:?}"
+    );
+    assert_eq!(count_compacted(&turn), 1);
+    assert!(errors(&turn).is_empty(), "{:?}", errors(&turn));
+    assert!(
+        turn.iter()
+            .any(|event| assistant_said(event, "recovered on interactions"))
+    );
+    let seen = requests.lock();
+    assert_eq!(
+        seen.len(),
+        3,
+        "ordinary (rejected) -> toolless summary -> recovered ordinary"
+    );
+    assert!(
+        seen[0]["tools"].as_array().is_some_and(|t| !t.is_empty()),
+        "initial request carries tool definitions"
+    );
+    assert!(
+        seen[1]["tools"].as_array().is_some_and(Vec::is_empty),
+        "Interactions summary request omits tool definitions"
+    );
+    assert!(
+        seen[2]["tools"].as_array().is_some_and(|t| !t.is_empty()),
+        "retried ordinary request carries tool definitions again"
+    );
+    handle.kill();
+    server.abort();
+}
+
+#[tokio::test]
+async fn balanced_multiturn_unrecoverable_context_limit_gives_general_plain_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let (requests, client, server) = serve_context_limit(false).await;
+    let mut cfg = settings(dir.path());
+    cfg.window = 20_000;
+    cfg.compaction_threshold = 0.8;
+    let old = vec![
+        Item::user_text("a".repeat(10_000)),
+        assistant(&"b".repeat(10_000)),
+        Item::user_text("c".repeat(10_000)),
+        assistant(&"d".repeat(10_000)),
+    ];
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        cfg,
+        History {
+            active: old.clone(),
+            originals: old,
+            input_id: None,
+        },
+        client,
+        host(),
+        tx,
+    );
+    say(&handle, &"e".repeat(10_000)).await;
+    let turn = drain_until(&mut events, idle).await;
+    assert!(matches!(turn.last(), Some(Event::Status(Status::Failed))));
+    assert!(!requests.lock().is_empty());
+    let errs = errors(&turn);
+    let last = *errs.last().expect("final plain error");
+    assert_plain_context_limit_error(last, None);
+    let headline = last.split_once("\n\n").unwrap().0;
+    assert!(
+        !headline.contains("the thread's instructions"),
+        "{headline}"
+    );
+    assert!(!headline.contains("a skill"), "{headline}");
+    assert!(!headline.contains("one message"), "{headline}");
+    handle.kill();
+    server.abort();
+}
+
+#[tokio::test]
+async fn compaction_left_us_over_trigger_counts_reappended_durable_items() {
+    // When compacted history is below trigger on its own, but re-appending
+    // Durable::ThreadInstructions pushes it back over trigger,
+    // `compaction_left_us_over_trigger` must be true so `call_model()` does
+    // not immediately launch a redundant second compaction pass.
+    struct FailFirstSummary {
+        summaries: Mutex<usize>,
+    }
+    impl ResponsesClient for FailFirstSummary {
+        fn stream<'a>(
+            &'a self,
+            request: &'a Request,
+            sink: EventSink,
+        ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+            let is_summary = request.input.last().is_some_and(|item| {
+                matches!(
+                    item,
+                    Item::Message(message)
+                        if message.content.iter().any(|part| matches!(
+                            part,
+                            Content::InputText { text, .. } if text.contains(SUMMARY_PROMPT)
+                        ))
+                )
+            });
+            Box::pin(async move {
+                if is_summary {
+                    let mut count = self.summaries.lock();
+                    *count += 1;
+                    if *count == 1 {
+                        anyhow::bail!("responses: HTTP 500: summary unavailable");
+                    }
+                    return Ok(Completion {
+                        items: vec![assistant("second summary that should not run")],
+                        response_id: "summary".into(),
+                        ..Completion::default()
+                    });
+                }
+                let item = assistant("done");
+                let _ = sink.send(StreamEvent::ItemDone(item.clone())).await;
+                Ok(Completion {
+                    items: vec![item],
+                    usage: Usage {
+                        total_tokens: 100,
+                        ..Usage::default()
+                    },
+                    response_id: "resp".into(),
+                    ..Completion::default()
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = Arc::new(FailFirstSummary {
+        summaries: Mutex::new(0),
+    });
+    let mut cfg = settings(dir.path());
+    cfg.window = 20_000;
+    cfg.compaction_threshold = 0.8; // trigger = 16_000
+    // Keep snapshot (~10_000 tokens + fixed) below 16_000 without ThreadInstructions,
+    // and over 16_000 once ThreadInstructions (~4_000 tokens) is re-appended.
+    cfg.thread_instructions = "r".repeat(16_000);
+    let old = vec![
+        Item::user_text("x".repeat(40_000)),
+        assistant("earlier answer"),
+    ];
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        cfg,
+        History {
+            active: old.clone(),
+            originals: old,
+            input_id: None,
+        },
+        client.clone(),
+        host(),
+        tx,
+    );
+    say(&handle, "continue").await;
+    let turn = drain_until(&mut events, idle).await;
+    assert!(matches!(turn.last(), Some(Event::Status(Status::Idle))));
+    assert_eq!(
+        *client.summaries.lock(),
+        1,
+        "compaction_left_us_over_trigger must be computed after re-appending Durable::ALL"
+    );
+    assert_eq!(count_compacted(&turn), 1);
+    handle.kill();
+}
+
+#[tokio::test]
+async fn self_cancel_tool_cancels_running_call_with_enriched_placeholder() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![
+        // Turn 1: start a slow shell command with a description so the placeholder names it.
+        vec![call(
+            "slow_1",
+            "bash",
+            json!({"command": "sleep 30", "description": "Long background build"}),
+        )],
+        // Turn 2: model sees enriched placeholder and cancels slow_1 via cancel_tool.
+        vec![call(
+            "cancel_1",
+            "cancel_tool",
+            json!({"call_id": "slow_1"}),
+        )],
+        // Turn 3: finish once slow_1 settles with agent-cancel reason.
+        vec![assistant("canceled slow_1")],
+    ]);
+    let mut cfg = settings(dir.path());
+    cfg.grace = Duration::from_millis(50);
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(cfg, History::default(), client.clone(), host(), tx);
+    say(&handle, "start then cancel").await;
+    let turn = drain_until(&mut events, idle).await;
+    assert!(
+        matches!(turn.last(), Some(Event::Status(Status::Idle))),
+        "{turn:?}"
+    );
+
+    let reqs = client.requests.lock();
+    assert!(
+        reqs.len() >= 3,
+        "expected at least 3 model requests, got {}",
+        reqs.len()
+    );
+    let req2 = serde_json::to_string(&reqs[1].input).unwrap();
+    assert!(
+        req2.contains("[call_id=slow_1: Long background build]"),
+        "expected enriched placeholder in request 2: {req2}"
+    );
+    let all_outputs = outputs(&turn);
+    let slow_out = all_outputs
+        .iter()
+        .find(|(id, _)| id == "slow_1")
+        .map(|(_, o)| o.as_str())
+        .unwrap_or("");
+    assert_eq!(slow_out, "Canceled by the agent.");
+    assert!(
+        turn.iter().any(|e| assistant_said(e, "canceled slow_1")),
+        "expected final assistant confirmation"
+    );
+    handle.kill();
 }

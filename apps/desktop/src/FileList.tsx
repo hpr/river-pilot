@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useDismiss } from './hooks';
-import { imeKey } from './keys';
+import { escapeKey } from './keys';
 import './fileList.css';
 
 /** `id` is a stable preference key. `value` sorts independently of the cell's display. */
@@ -551,7 +551,7 @@ function FileListContent<T>(p: FileListProps<T>) {
               setByScore(true);
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Escape' && query && !imeKey(e.nativeEvent)) {
+              if (query && escapeKey(e.nativeEvent)) {
                 e.preventDefault();
                 e.stopPropagation();
                 setQuery('');

@@ -852,8 +852,6 @@ private fun SidebarThreadRow(
             owner?.error != null -> stringResource(R.string.sync_banner_error)
             effectiveHostConnection(row.hostId, computers.connection, computers.hostConnections, computers.pairingStatuses) == ConnectionState.Connecting &&
                 !isBackgroundRetrying(row.hostId, computers.hostConnections, computers.pairingStatuses) -> stringResource(R.string.connection_connecting)
-            // Only a mixed list needs to distinguish offline rows from live ones.
-            computers.unified && computers.liveHosts.isNotEmpty() -> stringResource(R.string.connection_offline)
             else -> null
         },
         pullRequests = pullRequests[row.key].orEmpty(),
@@ -1394,11 +1392,16 @@ internal fun ThreadRowView(
     val reachable = live || syncing
     val pullRequest = threadPRBadge(pullRequests, live)
     val mark = row.displayMark(silentSince, live)
-    val status = if (syncing && mark == ThreadMark.Cached) stringResource(R.string.thread_cached_status) else connectionLabel
+    // Offline titles are muted. Keep the computer and its status available to TalkBack.
+    val status = when {
+        syncing && mark == ThreadMark.Cached -> stringResource(R.string.thread_cached_status)
+        !reachable && connectionLabel == null -> stringResource(R.string.connection_offline)
+        else -> connectionLabel
+    }
     val label = thread.markLabel(mark, row.alerts, waitingOn, status)
-    val computer = row.hostName.takeIf { showHost || connectionLabel != null }
     val state = listOfNotNull(
-        if (!reachable && mark != ThreadMark.Cached) connectionLabel ?: stringResource(R.string.connection_offline) else null,
+        if (!reachable && mark != ThreadMark.Cached) status else null,
+        row.hostName.takeIf { showHost && it.isNotEmpty() },
         label,
         thread.badgeLabels(important),
         if (live) row.activity else null,
@@ -1415,7 +1418,6 @@ internal fun ThreadRowView(
         connectionLabel,
         if (thread.role?.kind == "reviewer") stringResource(R.string.thread_reviewer) else null,
         row.warpName?.takeIf { showWarp && it.isNotBlank() },
-        row.hostName.takeIf { showHost && it.isNotEmpty() },
         time.takeUnless { inlineTime },
     ).joinToString(" · ")
     Box(Modifier.fillMaxWidth()) {
@@ -1469,7 +1471,6 @@ internal fun ThreadRowView(
                 thread = thread,
                 mark = mark.takeIf { placement == Placement.Active },
                 reachable = reachable,
-                computer = computer,
                 detail = detail,
                 inlineTime = inlineTime,
                 pullRequest = pullRequest,
@@ -1495,7 +1496,6 @@ internal fun ThreadRowView(
                         thread = thread,
                         mark = mark.takeIf { placement == Placement.Active },
                         reachable = reachable,
-                        computer = computer,
                         detail = detail,
                         inlineTime = inlineTime,
                         pullRequest = pullRequest,
@@ -1550,7 +1550,6 @@ private fun ThreadRowBody(
     detail: String,
     inlineTime: Boolean,
     pullRequest: ThreadPRBadge?,
-    computer: String?,
     waiting: Int,
     time: String?,
     showImportantFlag: Boolean = false,
@@ -1581,11 +1580,8 @@ private fun ThreadRowBody(
                 )
                 ThreadFlags(thread, showImportantFlag)
             }
-            if (detail.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
-                if (computer != null) ComputerMark(computer, reachable, syncing = false)
-                Text(detail, style = MaterialTheme.typography.bodySmall, color = RiverPilotPalette.muted,
-                    maxLines = if (inlineTime) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
-            }
+            if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = RiverPilotPalette.muted,
+                maxLines = if (inlineTime) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
             if (!inlineTime) ThreadBadges(pullRequest, waiting)
         }
         if (inlineTime) ThreadBadges(pullRequest, waiting, time)

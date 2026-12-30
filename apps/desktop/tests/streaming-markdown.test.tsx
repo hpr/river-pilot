@@ -261,3 +261,117 @@ it('does not seal a streaming group right after a single-image paragraph, and se
   expect(render).toHaveBeenCalledTimes(1);
   expect(next[0]).toBe(sealed[0]);
 });
+
+it.each([
+  ['7-char hex words and digits', 'The facade was defaced on 1234567.\n\n'],
+  ['bare PR number', 'Fixing #42 now.\n\n'],
+  ['commit SHA', 'Checked commit 14b02315.\n\n'],
+  ['earlier repository mention followed by plain prose', 'See sample/other#1.\n\n'],
+])('keeps sealing plain follow-up paragraphs in a repository after %s', (_name, lead) => {
+  const render = vi.fn(() => null);
+  const blocks: number[] = [];
+  const measure = () => (tree: import('mdast').Root) => {
+    blocks.push(tree.children.length);
+  };
+  const update = streamingMarkdown([...markdownPlugins, measure], true, render);
+  const text = lead + prelude;
+  const first = update(text);
+  expect(first.length).toBeGreaterThan(1);
+  render.mockClear();
+  blocks.length = 0;
+  const next = update(text + 'Plain follow-up');
+  // `lead` (1) + `prelude` (128) = 129 blocks: 128 seal (2×64), leaving 1 open block + the append = 2.
+  expect(blocks).toEqual([2]);
+  expect(render).toHaveBeenCalledTimes(1);
+  expect(next[0]).toBe(first[0]);
+});
+
+it.each([
+  ['late other repository invalidates earlier #N', 'Fixing #42.\n\n', 'See sample/other#1.'],
+  ['earlier other repository governs late #N', 'See sample/other#1.\n\n', 'Check #42.'],
+  [
+    'late bare GitHub URL invalidates earlier #N',
+    'Fixing #42.\n\n',
+    'See https://github.com/sample/other',
+  ],
+  [
+    'late inline GitHub link invalidates earlier #N',
+    'Fixing #42.\n\n',
+    'See [PR](https://github.com/sample/other/pull/1).',
+  ],
+  [
+    'earlier GitHub URL governs late #N',
+    'See https://github.com/sample/other/pull/1.\n\n',
+    'Check #42.',
+  ],
+  [
+    'late UUID suppresses earlier commit SHA prefix',
+    'Checked dead1234.\n\n',
+    'Id dead1234-5678-90ab-cdef-1234567890ab.',
+  ],
+  [
+    'late UUID suppresses earlier emphasized commit SHA prefix',
+    'Checked _dead1234_.\n\n',
+    'Id dead1234-5678-90ab-cdef-1234567890ab.',
+  ],
+  ['late emphasized owner/repo invalidates earlier #N', 'Fixing #42.\n\n', 'See _sample/other_.'],
+  [
+    'late known non-workspace repo short name invalidates earlier #N',
+    'Fixing #42.\n\n',
+    'This belongs in other.',
+  ],
+  [
+    'late emphasized known non-workspace repo short name invalidates earlier #N',
+    'Fixing #42.\n\n',
+    'This belongs in _other_.',
+  ],
+  [
+    'late dash-prefixed owner/repo#N invalidates earlier #N',
+    'Fixing #42.\n\n',
+    'Item -sample/other#1.',
+  ],
+  [
+    'late backslash-escaped owner/repo invalidates earlier #N',
+    'Fixing #42.\n\n',
+    'See sample\\/other.',
+  ],
+])(
+  'preserves full-parse parity when cross-block repo context changes: %s',
+  async (name, lead, late) => {
+    const props = {
+      ...references,
+      repositories: name.includes('known non-workspace')
+        ? ['https://github.com/sample/other']
+        : undefined,
+    };
+    const initial = lead + prelude;
+    const updated = initial + late;
+    const continued = updated + '\n\n' + prelude + 'Trailing plain prose';
+    for (const text of [initial, updated, continued]) {
+      await act(async () =>
+        root.render(
+          <>
+            <div>
+              <Markdown {...props} streaming text={text} />
+            </div>
+            <div>
+              <Markdown {...props} text={text} />
+            </div>
+          </>,
+        ),
+      );
+      expect(container.firstElementChild!.innerHTML, name).toBe(
+        container.lastElementChild!.innerHTML,
+      );
+    }
+  },
+);
+
+it('scans long repeated punctuation runs in linear time without backtracking', () => {
+  const update = streamingMarkdown(markdownPlugins, true, () => null);
+  const lead = 'Fixing #42.\n\n' + prelude;
+  update(lead);
+  const started = performance.now();
+  update(lead + '-'.repeat(40_000));
+  expect(performance.now() - started).toBeLessThan(500);
+});

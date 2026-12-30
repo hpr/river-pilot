@@ -50,6 +50,7 @@ pub(crate) struct TurnShape {
     daily: bool,
     rich_html_briefs: bool,
     delegate: bool,
+    code_mode: bool,
     /// The web search a session offers; a change starts a new session at
     /// the thread's next turn.
     search: SearchOffer,
@@ -98,6 +99,7 @@ impl TurnShape {
             daily: config.daily,
             rich_html_briefs: config.briefs.rich_html,
             delegate: thread.delegate,
+            code_mode: thread.code_mode,
             search: SearchOffer::default(),
             memory: crate::memory::Participation::NONE,
             memory_autonomy: crate::memory_agent::is_agent(thread)
@@ -385,6 +387,7 @@ static CLAIMS: AtomicU64 = AtomicU64::new(0);
 /// What a session start reads from the store, before it takes `handles`.
 struct Stored {
     history: river_pilot_harness::History,
+    thread_instructions: String,
     session_profile: Option<crate::modules::SessionProfile>,
 }
 
@@ -401,17 +404,30 @@ impl Stored {
                 hook();
             }
         });
-        let history = {
+        let (history, thread_instructions) = {
             let reader = core.state.reader.lock();
             let mut history = reader.history(&thread.id)?;
             if external_team {
                 sanitize_external_team_history(&reader, &thread.id, &mut history)?;
             }
-            history
+            let thread_instructions = if external_team {
+                String::new()
+            } else {
+                crate::instructions::effective_checked_for_thread(
+                    &reader,
+                    thread,
+                    thread
+                        .instructions_file
+                        .as_deref()
+                        .map(|_| thread.instructions.as_str()),
+                )?
+            };
+            (history, thread_instructions)
         };
         let session_profile = crate::modules::session_profile(core, thread);
         Ok(Self {
             history,
+            thread_instructions,
             session_profile,
         })
     }
@@ -547,6 +563,9 @@ pub struct Agent {
     /// Notified whenever an admission ends (`handed_over`), so a yielded
     /// retry that found a turn admitted rechecks once it has gone.
     admissions_ended: tokio::sync::Notify,
+    /// Latest live-emitted `running` items not yet checkpointed to SQLite,
+    /// shared with `Store` (writer + readers) via `State::new`.
+    pub(crate) live_running: crate::store::LiveRunningItems,
 }
 
 /// Result of passing through the single turn-admission gate (`Agent::admit_turn`).
@@ -663,6 +682,7 @@ impl Agent {
             fenced_through: Mutex::default(),
             yielded: Mutex::default(),
             admissions_ended: tokio::sync::Notify::new(),
+            live_running: crate::store::LiveRunningItems::default(),
         }
     }
 }
@@ -1784,7 +1804,8 @@ impl Agent {
         } else {
             shape.memory
         };
-        let host_instructions = build_host_instructions(
+        let code_mode = thread.code_mode && !external_team && !memory_agent && !published;
+        let host_instructions = build_host_instructions_for_mode(
             session_profile
                 .as_ref()
                 .and_then(|profile| profile.host_instructions.clone()),
@@ -1798,6 +1819,7 @@ impl Agent {
                 .as_ref()
                 .filter(|_| !restricted)
                 .map(|source| (thread.id.as_str(), source.thread_id.as_str())),
+            code_mode,
         );
         let mut budget = compaction_budget(thread, window, config);
         // A provider can advertise a window smaller than the configured
@@ -1831,11 +1853,7 @@ impl Agent {
             model: model.clone(),
             effort: (!thread.effort.is_empty()).then(|| thread.effort.clone()),
             host_instructions,
-            thread_instructions: if external_team {
-                String::new()
-            } else {
-                thread.instructions.clone()
-            },
+            thread_instructions: stored.thread_instructions,
             scratchpad: if external_team {
                 String::new()
             } else {
@@ -1865,6 +1883,7 @@ impl Agent {
                 search.hosted.clone()
             },
             release_after: Some(shape.release_after),
+            code_mode,
         };
         let captures_dir = if external_team {
             core.state
@@ -3727,9 +3746,12 @@ impl Host for RiverPilotHost {
         }
         let thread = self.core.state.store.lock().thread(&self.thread_id)?;
         let Some(file) = &thread.instructions_file else {
-            return Ok(Some(thread.instructions));
+            let store = self.core.state.store.lock();
+            return Ok(Some(crate::instructions::effective_checked_for_thread(
+                &store, &thread, None,
+            )?));
         };
-        let text = crate::instructions::read(&thread, file)?;
+        let text = crate::instructions::read_capped(&thread, file)?;
         if text != thread.instructions {
             let mirrored = self
                 .core
@@ -3741,7 +3763,12 @@ impl Host for RiverPilotHost {
                 crate::warps::emit_thread(&self.core, &mirrored)?;
             }
         }
-        Ok(Some(text))
+        let store = self.core.state.store.lock();
+        Ok(Some(crate::instructions::effective_checked_for_thread(
+            &store,
+            &thread,
+            Some(&text),
+        )?))
     }
 
     fn scratchpad(&self) -> Result<Option<String>> {
@@ -4329,6 +4356,7 @@ struct Live {
     call: CallTiming,
     streamed: Vec<Streamed>,
     publish_at: Option<Instant>,
+    published_text: std::collections::HashSet<String>,
     /// The outage the next `Status::Failed` is due to.
     outage: Option<FailedOn>,
     /// The call under way could not reach its server, and has had no answer since.
@@ -4338,6 +4366,10 @@ struct Live {
     started: HashMap<String, SystemTime>,
     /// The user message the last `Event::Delivered` marked read.
     read_input: Option<String>,
+    /// Last ephemeral `execProgress` emission time per `call_id` (throttled ~10 Hz).
+    exec_progress_at: HashMap<String, Instant>,
+    /// Completed `Effect::ExecTrace` entries waiting to attach to their `ToolInfo` item.
+    exec_traces: HashMap<String, Vec<river_pilot_harness::code_mode::ExecTraceEntry>>,
 }
 
 #[derive(PartialEq)]
@@ -4346,7 +4378,7 @@ enum Streamed {
     Call(String),
 }
 
-const STREAM_FRAME: Duration = Duration::from_millis(33);
+pub(crate) const STREAM_FRAME: Duration = Duration::from_millis(100);
 
 impl Live {
     fn stream_text(
@@ -4360,16 +4392,34 @@ impl Live {
         self.streamed_chars += delta.len() as u64;
         report_estimate(core, thread_id, self, false);
         self.attempt_items.insert(id.clone());
-        self.text.entry(id.clone()).or_default().push_str(delta);
-        self.mark_streamed(Streamed::Text { id, kind });
+        let entry = self.text.entry(id.clone()).or_default();
+        entry.push_str(delta);
+        let immediate = !self.published_text.contains(&id)
+            && if kind == ItemKind::Assistant {
+                !crate::hosted_search::without_markers(entry, true)
+                    .trim()
+                    .is_empty()
+            } else {
+                !entry.trim().is_empty()
+            };
+        self.mark_streamed(Streamed::Text { id, kind }, immediate);
     }
 
-    fn mark_streamed(&mut self, streamed: Streamed) {
+    fn clear_text(&mut self, id: &str) {
+        self.text.remove(id);
+        self.published_text.remove(id);
+    }
+
+    fn mark_streamed(&mut self, streamed: Streamed, immediate: bool) {
         if !self.streamed.contains(&streamed) {
             self.streamed.push(streamed);
         }
-        self.publish_at
-            .get_or_insert_with(|| Instant::now() + STREAM_FRAME);
+        if immediate {
+            self.publish_at = Some(Instant::now());
+        } else {
+            self.publish_at
+                .get_or_insert_with(|| Instant::now() + STREAM_FRAME);
+        }
     }
 }
 
@@ -4386,6 +4436,9 @@ fn publish_streamed(core: &Core, thread_id: &str, live: &mut Live) {
                 } else {
                     text.clone()
                 };
+                if !text.trim().is_empty() {
+                    live.published_text.insert(id.clone());
+                }
                 ui_item(core, thread_id, id, kind, text, ItemState::Running);
             }
             Streamed::Call(id) => {
@@ -4464,6 +4517,14 @@ pub(crate) async fn forward(
     .await;
 }
 
+struct ClearLiveSession<'a>(&'a crate::store::LiveRunningItems, &'a str, u64);
+
+impl Drop for ClearLiveSession<'_> {
+    fn drop(&mut self) {
+        self.0.clear_session(self.1, self.2);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_with(
     core: Core,
@@ -4475,6 +4536,7 @@ pub(crate) async fn forward_with(
     events: mpsc::Receiver<Event>,
     external_team: bool,
 ) {
+    let _clear_live = ClearLiveSession(&core.state.agent.live_running, &thread_id, session);
     let scope = (thread_id.clone(), epoch, Some(session));
     let mut live = SESSION
         .scope(
@@ -4520,10 +4582,13 @@ async fn forward_events(
         call: CallTiming::default(),
         streamed: Vec::new(),
         publish_at: None,
+        published_text: std::collections::HashSet::new(),
         outage: None,
         cut_off: false,
         started: HashMap::new(),
         read_input: None,
+        exec_progress_at: HashMap::new(),
+        exec_traces: HashMap::new(),
     };
     loop {
         if live.publish_at.is_some_and(|at| at <= Instant::now()) {
@@ -4558,6 +4623,8 @@ async fn forward_events(
             Event::Retry { retry, discard } => {
                 let discarded = if discard {
                     live.text.retain(|id, _| !live.attempt_items.contains(id));
+                    live.published_text
+                        .retain(|id| !live.attempt_items.contains(id));
                     live.calls.retain(|id, _| !live.attempt_items.contains(id));
                     live.streaming_calls.clear();
                     live.streamed_chars = 0;
@@ -4658,10 +4725,10 @@ async fn forward_events(
                 if let river_pilot_harness::Item::Message(message) = &item
                     && let Some(id) = &message.id
                 {
-                    live.text.remove(id);
+                    live.clear_text(id);
                 }
                 if let river_pilot_harness::Item::Reasoning(reasoning) = &item {
-                    live.text.remove(&reasoning.id);
+                    live.clear_text(&reasoning.id);
                 }
                 if is_placeholder(&item) {
                     let _ = receipt.send(Ok(()));
@@ -4691,7 +4758,14 @@ async fn forward_events(
                 }
                 let result = ui
                     .into_iter()
-                    .try_for_each(|ui| {
+                    .try_for_each(|mut ui| {
+                        if ui.kind == ItemKind::Tool
+                            && ui.state == ItemState::Complete
+                            && let Some(tool) = ui.tool.as_mut()
+                            && let Some(trace) = live.exec_traces.remove(&ui.id)
+                        {
+                            tool.exec_trace = Some(trace);
+                        }
                         try_emit(&core, &thread_id, RuntimeEvent::Item { item: Box::new(ui) })
                     })
                     .and_then(|()| {
@@ -4725,11 +4799,13 @@ async fn forward_events(
                 }
                 for ui in ui {
                     live.attempt_items.insert(ui.id.clone());
+                    live.clear_text(&ui.id);
                     emit(&core, &thread_id, RuntimeEvent::Item { item: Box::new(ui) });
                 }
             }
             Event::ItemAdded(item) => match &item {
                 river_pilot_harness::Item::Reasoning(reasoning) => {
+                    live.clear_text(&reasoning.id);
                     live.attempt_items.insert(reasoning.id.clone());
                     ui_item(
                         &core,
@@ -4742,6 +4818,7 @@ async fn forward_events(
                 }
                 river_pilot_harness::Item::Message(message) if message.role == Role::Assistant => {
                     if let Some(id) = &message.id {
+                        live.clear_text(id);
                         live.attempt_items.insert(id.clone());
                         ui_item(
                             &core,
@@ -4786,7 +4863,7 @@ async fn forward_events(
                     continue;
                 };
                 call.arguments.push_str(&delta);
-                live.mark_streamed(Streamed::Call(item_id));
+                live.mark_streamed(Streamed::Call(item_id), false);
             }
             Event::Held { items, receipt } => {
                 let mut store = core.state.store.lock();
@@ -4848,8 +4925,44 @@ async fn forward_events(
                         RuntimeEvent::Command { text, exit_code }
                     }
                     Effect::SkillRead { path } => RuntimeEvent::SkillRead { path },
+                    Effect::ExecTrace {
+                        call_id,
+                        entries,
+                        raw_nested_output_bytes,
+                    } => {
+                        live.exec_traces.insert(call_id.clone(), entries.clone());
+                        RuntimeEvent::ExecTrace {
+                            call_id,
+                            entries,
+                            raw_nested_output_bytes,
+                        }
+                    }
                 },
             ),
+            Event::ExecProgress {
+                call_id,
+                entries,
+                emitted_preview,
+            } => {
+                let now = Instant::now();
+                let should_emit = live
+                    .exec_progress_at
+                    .get(&call_id)
+                    .is_none_or(|prev| now.duration_since(*prev) >= Duration::from_millis(80));
+                if should_emit {
+                    live.exec_progress_at.insert(call_id.clone(), now);
+                    let _ = core.emit(
+                        "river-pilot-event",
+                        json!({
+                            "kind": "execProgress",
+                            "threadId": thread_id,
+                            "callId": call_id,
+                            "entries": entries,
+                            "emittedPreview": emitted_preview,
+                        }),
+                    );
+                }
+            }
             Event::Usage(usage) => {
                 emit(
                     &core,
@@ -4954,6 +5067,8 @@ async fn forward_events(
                 // Stop after them cancels the queue's next delivery below.
                 let epochs = core.state.agent.epochs(&thread_id);
                 if status != HarnessStatus::Running {
+                    live.text.clear();
+                    live.published_text.clear();
                     end_streaming_calls(&core, &thread_id, &mut live);
                     // The session outlives the turn; its pages do not.
                     crate::hosted_search::forget_pages(&mut live.calls);
@@ -5381,6 +5496,7 @@ pub(crate) async fn finish_idle_session_for_test(core: &Core, thread_id: &str, e
 /// `Disconnected` is fenced by the session's kill epoch `epoch`.
 async fn finish_session(core: &Core, thread_id: &str, session: u64, epoch: u64, live: &mut Live) {
     let state = &core.state;
+    let _clear_live = ClearLiveSession(&state.agent.live_running, thread_id, session);
     state.agent.histories_freed.fetch_add(1, Ordering::SeqCst);
     state.agent.acknowledge_stop(thread_id);
     if state.agent.shutting_down() {
@@ -5827,6 +5943,7 @@ fn tool_info(name: &str, arguments: &str, output: Option<String>) -> crate::mode
         arguments: serde_json::from_str(arguments).unwrap_or_else(|_| json!(arguments)),
         output,
         exit_code: None,
+        exec_trace: None,
     }
 }
 
@@ -5958,7 +6075,7 @@ pub(crate) fn is_hosted(item: &river_pilot_harness::Item) -> bool {
 
 fn is_placeholder(item: &river_pilot_harness::Item) -> bool {
     matches!(item, river_pilot_harness::Item::FunctionCallOutput(output)
-        if output.output == river_pilot_harness::context::RUNNING_PLACEHOLDER)
+        if river_pilot_harness::context::is_running_placeholder(&output.output))
 }
 
 pub(crate) fn persist_item(
@@ -6749,7 +6866,7 @@ fn record_locked(
     } = prepared;
     // Fast path for steady-state streaming updates to an already-running item:
     // avoids redundant full-row `Thread` deserializations and extra queries on
-    // every 33ms tick across 100+ active threads.
+    // every `STREAM_FRAME` tick across 100+ active threads.
     if let RuntimeEvent::Item { item } = &event
         && item.state == ItemState::Running
         && !matches!(
@@ -6759,6 +6876,10 @@ fn record_locked(
     {
         store.writable(thread_id)?;
         if let Some((seq, persisted_at)) = store.update_running_item(thread_id, &value["item"])? {
+            state
+                .agent
+                .live_running
+                .clear(thread_id, &item.id, value["item"]["rev"].as_u64());
             value["item"]["seq"] = json!(seq);
             if let Some(at) = persisted_at {
                 value["item"]["at"] = json!(at);
@@ -6816,6 +6937,30 @@ fn record_locked(
             digests,
         })
     })?;
+    match &event {
+        RuntimeEvent::Item { item } | RuntimeEvent::Notification { item, .. } => {
+            let max_rev = (item.state == ItemState::Running)
+                .then(|| value["item"]["rev"].as_u64())
+                .flatten();
+            state.agent.live_running.clear(thread_id, &item.id, max_rev);
+        }
+        RuntimeEvent::Retry { discarded, .. } => {
+            for id in discarded {
+                state.agent.live_running.clear(thread_id, id, None);
+            }
+        }
+        RuntimeEvent::Status { status, .. } if !status.busy() || *status == Status::Delegating => {
+            let active_session = SESSION
+                .try_with(|(t, _, s)| (t == thread_id).then_some(*s).flatten())
+                .ok()
+                .flatten();
+            match active_session {
+                Some(session) => state.agent.live_running.clear_session(thread_id, session),
+                None => state.agent.live_running.clear_thread(thread_id),
+            }
+        }
+        _ => {}
+    }
     if cancel_all_approvals {
         state.agent.cancel_all_approvals_on_thread(thread_id);
     } else if cancel_external {
@@ -6981,7 +7126,8 @@ fn publish_recorded(core: &Core, thread_id: &str, recorded: Recorded) {
         RuntimeEvent::Edit { .. }
         | RuntimeEvent::Command { .. }
         | RuntimeEvent::Head { .. }
-        | RuntimeEvent::SkillRead { .. } => {
+        | RuntimeEvent::SkillRead { .. }
+        | RuntimeEvent::ExecTrace { .. } => {
             let _ = core.emit("river-pilot-changed", thread_id);
         }
         _ => {}
@@ -7010,6 +7156,18 @@ fn stamp_item_event(
     thread_id: &str,
     prepared: &mut Prepared,
 ) -> Result<()> {
+    // A persistent thread's prose in a turn no input from the user reached
+    // folds into the turn's work; a `notify_user` message or the reply to
+    // a human request never does (`Store::folds_reply`).
+    if let RuntimeEvent::Item { item } = &mut prepared.event
+        && item.kind == ItemKind::Assistant
+        && !item.reply
+        && !item.notification
+        && store.folds_reply(thread_id)?
+    {
+        item.display = crate::model::ItemDisplay::Background;
+        prepared.value["item"]["display"] = json!(item.display);
+    }
     if let RuntimeEvent::Item { item } | RuntimeEvent::Notification { item, .. } = &prepared.event {
         let now = store.now().unwrap_or_default();
         prepared.value["item"]["at"] = json!(item.at.clone().unwrap_or_else(|| now.clone()));
@@ -7431,6 +7589,7 @@ pub(crate) fn granted(core: &Core, thread_id: &str, reason: Option<ApprovalRule>
 
 /// Assembles the host instructions section for a thread session from the
 /// active feature flags and optional extension override.
+#[cfg(test)]
 pub(crate) fn build_host_instructions(
     base_override: Option<String>,
     restricted: bool,
@@ -7440,10 +7599,35 @@ pub(crate) fn build_host_instructions(
     memory: crate::memory::Participation,
     forked_from: Option<(&str, &str)>,
 ) -> String {
+    build_host_instructions_for_mode(
+        base_override,
+        restricted,
+        memory_agent,
+        daily,
+        rich_html_briefs,
+        memory,
+        forked_from,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_host_instructions_for_mode(
+    base_override: Option<String>,
+    restricted: bool,
+    memory_agent: bool,
+    daily: bool,
+    rich_html_briefs: bool,
+    memory: crate::memory::Participation,
+    forked_from: Option<(&str, &str)>,
+    code_mode: bool,
+) -> String {
     let mut host_instructions = if let Some(instructions) = base_override {
         instructions
     } else if memory_agent {
         crate::tools::MEMORY_AGENT_INSTRUCTIONS.to_owned()
+    } else if code_mode {
+        crate::tools::RECORD_INSTRUCTIONS_CODE_MODE.to_owned()
     } else {
         format!(
             "{}\nUse read_thread to obtain the current localTime before interpreting dates or relative sleep deadlines.",

@@ -373,7 +373,10 @@ it('shows first-run welcome as a full pane without selecting its old thread', as
   expect(container.querySelector('main > .welcome-setup')).not.toBeNull();
   expect(container.querySelector('.messages')).toBeNull();
   expect(container.querySelector('textarea[aria-label="Message"]')).toBeNull();
-  expect(container.textContent).toContain('Use your own providers');
+  // On its Connect step, with one's own providers to add.
+  expect(
+    container.querySelector('.welcome-setup [aria-label="Your own providers"]'),
+  ).not.toBeNull();
   // The wizard fills the window: no thread list, and no way to show one.
   expect(container.querySelector('.app')!.getAttribute('data-left')).toBe('hidden');
   expect(container.querySelector('.pane-toggle[aria-label$="left pane"]')).toBeNull();
@@ -543,8 +546,10 @@ it.each([false, true])(
       );
     }
     expect(container.querySelector('.welcome-setup')).not.toBeNull();
-    expect(container.textContent).toContain(
-      providerReady ? 'You’re ready' : 'Use your own providers',
+    // Ready, or back on the Connect step with one's own providers to add.
+    expect(container.textContent!.includes('You’re ready')).toBe(providerReady);
+    expect(!!container.querySelector('.welcome-setup [aria-label="Your own providers"]')).toBe(
+      !providerReady,
     );
     expect(
       native.invoke.mock.calls.some(([, args]) => args?.method === 'welcome_connectivity'),
@@ -3644,4 +3649,107 @@ it('defaults missing providers from an older daemon without fabricating optional
   expect(backendFor(ingested, 'openai/gpt-5').host).toBe(
     new URL(defaultConfig.providers[0].baseUrl).host,
   );
+});
+
+it('coalesces rapid river-pilot-live bursts onto one animation frame and preserves arrival order against revisionless running rows', async () => {
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => {
+    pending.page.resolve({ threadId: 'selected', items: [], before: null });
+    pending.complete();
+  });
+
+  const liveListener = native.listeners.get('river-pilot-live');
+  expect(liveListener).toBeDefined();
+
+  const frames: FrameRequestCallback[] = [];
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+    frames.push(cb);
+    return frames.length;
+  });
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  try {
+    // 1. Rapid burst of live updates coalesces until the next animation frame.
+    await act(async () => {
+      for (let rev = 1; rev <= 10; rev++) {
+        liveListener!({
+          payload: {
+            threadId: 'selected',
+            item: {
+              ...message('stream-1', 2, `chunk ${rev}`),
+              state: 'running',
+              rev,
+            },
+          },
+        });
+      }
+    });
+    expect(frames).toHaveLength(1);
+    expect(container.querySelector('.messages')?.textContent ?? '').not.toContain('chunk 10');
+
+    await act(async () => {
+      frames.shift()!(16);
+    });
+    expect(container.querySelector('.messages')?.textContent).toContain('chunk 10');
+
+    // 2. Older revisionless daemon: a later running row supersedes an earlier queued
+    // live snapshot so flushing the frame never reverts the newer row text.
+    const olderLive: Item = {
+      id: 'stream-norev',
+      threadId: 'selected',
+      kind: 'assistant',
+      state: 'running',
+      seq: 3,
+      text: 'older live text',
+    };
+    const newerRow: Item = {
+      id: 'stream-norev',
+      threadId: 'selected',
+      kind: 'assistant',
+      state: 'running',
+      seq: 3,
+      text: 'newer row text',
+    };
+    await act(async () => {
+      liveListener!({ payload: { threadId: 'selected', item: olderLive } });
+      emit({ kind: 'item', threadId: 'selected', item: newerRow });
+    });
+    await act(async () => {
+      while (frames.length) frames.shift()!(32);
+    });
+    expect(container.querySelector('.messages')?.textContent).toContain('newer row text');
+    expect(container.querySelector('.messages')?.textContent).not.toContain('older live text');
+  } finally {
+    vi.stubGlobal('requestAnimationFrame', origRaf);
+    vi.stubGlobal('cancelAnimationFrame', origCancelRaf);
+  }
+});
+
+it('drops a live frame still queued when the rows are read from nothing, whose reply may be gone', async () => {
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+    frames[id - 1] = () => {};
+  });
+  const live = (item: Item) =>
+    native.listeners.get('river-pilot-live')!({ payload: { threadId: 'selected', item } });
+  const paint = () => act(async () => frames.forEach((callback) => callback(16)));
+  await act(async () => {
+    live({ ...message('discarded', 2, 'First try'), state: 'running', rev: 1 });
+    pending.page.resolve({ threadId: 'selected', items: [], before: null });
+    pending.complete();
+  });
+  await paint();
+  expect(cache().get('selected').items).toEqual([]);
+  await act(async () => live({ ...message('retried', 3, 'Second try'), state: 'running', rev: 1 }));
+  await paint();
+  expect(
+    cache()
+      .get('selected')
+      .items.map((item) => item.id),
+  ).toEqual(['retried']);
 });

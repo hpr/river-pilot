@@ -65,6 +65,7 @@ impl InUse {
     pub fn of(config: &Config, model: String) -> Option<Self> {
         let (provider, _) = crate::provider::split(&config.providers, &model)?;
         if matches!(provider.credential, Credential::Token(_))
+            || !provider.headers.is_empty()
             || crate::providers::on_sign_in(config, provider)
         {
             return None;
@@ -117,6 +118,9 @@ impl SavedListing {
         let providers = providers
             .iter()
             .filter_map(|provider| {
+                if !provider.headers.is_empty() {
+                    return None;
+                }
                 let fingerprint = fingerprint(provider);
                 if failed.contains(&provider.id.as_str()) {
                     let kept = previous?.providers.get(&provider.id)?;
@@ -164,6 +168,9 @@ impl SavedListing {
 
     /// Whether `provider`, configured as it is now, listed `reference`.
     pub fn lists(&self, provider: &Provider, reference: &str) -> bool {
+        if !provider.headers.is_empty() {
+            return false;
+        }
         self.providers.get(&provider.id).is_some_and(|saved| {
             saved.fingerprint == fingerprint(provider) && saved.references.contains(reference)
         })
@@ -171,6 +178,9 @@ impl SavedListing {
 
     /// The model ids `provider`, configured as it is now, listed.
     pub fn models(&self, provider: &Provider) -> Vec<String> {
+        if !provider.headers.is_empty() {
+            return Vec::new();
+        }
         let prefix = format!("{}/", provider.id);
         self.providers
             .get(&provider.id)

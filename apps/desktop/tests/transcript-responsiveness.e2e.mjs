@@ -114,6 +114,34 @@ describe('Large transcript responsiveness', () => {
     await seedThreadOnReload(id);
     await browser.refresh();
     await $('.messages[data-history-loaded="true"]').waitForExist();
+    await browser.waitUntil(() =>
+      browser.execute(() => {
+        const viewport = document.querySelector('.messages');
+        return viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 2;
+      }),
+    );
+    const scrollUp = await browser.executeAsync((done) => {
+      const viewport = document.querySelector('.messages');
+      const tail = [...document.querySelectorAll('.messages-content > .message.assistant')].at(-1);
+      const beforeTop = tail.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+      viewport.scrollTop -= 60;
+      viewport.dispatchEvent(new Event('scroll'));
+      window.requestAnimationFrame(() => {
+        viewport.scrollTop -= 60;
+        viewport.dispatchEvent(new Event('scroll'));
+        window.requestAnimationFrame(() =>
+          window.requestAnimationFrame(() => {
+            const afterTop =
+              tail.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+            done({ beforeTop, afterTop, scrollTop: viewport.scrollTop });
+          }),
+        );
+      });
+    });
+    assert.ok(
+      Math.abs(scrollUp.afterTop - (scrollUp.beforeTop + 120)) < 3,
+      JSON.stringify(scrollUp),
+    );
     for (let page = 0; page < 9; page++) {
       const previous = await count('.messages .message.user');
       await browser.execute(() => {

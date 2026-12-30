@@ -357,12 +357,7 @@ afterEach(async () => {
 });
 
 async function navigateBack() {
-  // Back goes through the window's history: the move is made once it pops.
-  await act(async () => {
-    const popped = new Promise((done) => window.addEventListener('popstate', done, { once: true }));
-    runAction('navigate_back');
-    await popped;
-  });
+  await act(async () => void runAction('navigate_back'));
 }
 
 describe('per-thread right workspace pane state across thread switches', () => {
@@ -531,6 +526,26 @@ describe('the workspace pane as tabs in the chat’s place', () => {
     expect(panes().right).toBe('shown');
     // Leaving takeover for sidebar later still respects the thread's closed sidebar preference.
     expect(storage.get('river-pilot-pane-right-chief')).toBe('hidden');
+  });
+
+  it('shows the document that two steps at once end at, not the chat it covers', async () => {
+    await start({ left: 'shown', right: 'hidden', placement: 'takeover' });
+    for (const id of ['empty', 'home']) {
+      await click(`[data-thread="${id}"] .thread-select`);
+      await vi.waitFor(() => expect(selected()).toBe(id));
+    }
+    await act(async () => void runAction('open_plans'));
+    await vi.waitFor(() =>
+      expect([place().document?.id, panes().right]).toEqual(['plans', 'shown']),
+    );
+    await navigateBack();
+    await navigateBack();
+    expect(selected()).toBe('empty');
+    await act(async () => {
+      runAction('navigate_forward');
+      runAction('navigate_forward');
+    });
+    expect([selected(), place().document?.id, panes().right]).toEqual(['home', 'plans', 'shown']);
   });
 });
 

@@ -176,6 +176,7 @@ async fn bare_phones_enable_and_disable_on_a_fresh_install_never_wedge_phones_to
                 shared: false,
                 os: None,
                 home: None,
+                iroh: None,
             };
             writeln!(stream, "{}", encode(&Line::<ControlMsg>::Hello(hello)))?;
             let mut reader = BufReader::new(stream.try_clone()?);

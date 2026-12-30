@@ -25,10 +25,12 @@ import ai.river.pilot.kit.Warp
 import ai.river.pilot.kit.WebSocketConnection
 import android.app.Application
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -363,8 +365,9 @@ class UnifiedThreadListTest {
         }
         compose.waitForIdle()
 
-        // Defaults to "All computers" with both hosts' threads, live VM title, merged warp header,
-        // and host badges.
+        // Defaults to "All computers" with both hosts' threads, live VM title and merged warp
+        // header.
+        // Rows name their computer only to screen readers, by its display name.
         val settingsNode = compose.onNodeWithTag("settings").fetchSemanticsNode()
         assertEquals(
             "All computers",
@@ -375,7 +378,10 @@ class UnifiedThreadListTest {
         compose.onNodeWithText("VM live build").assertIsDisplayed()
         compose.onNodeWithText("Stale VM replica").assertDoesNotExist()
         assertEquals(1, compose.onAllNodesWithText("Release").fetchSemanticsNodes().size)
-        compose.onNodeWithText("Build VM", substring = true).assertIsDisplayed()
+        val vmRow = compose.onNodeWithTag("thread-t-vm")
+        vmRow.assert(!hasText("Build VM", substring = true))
+        val vmState = vmRow.fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+        assertTrue(vmState.startsWith("Build VM"))
         compose.onNodeWithText(vmId, substring = true).assertDoesNotExist()
 
         // Tapping VM thread routes strictly to ThreadKey(vmId, "t-vm"), never the hub.
@@ -405,7 +411,10 @@ class UnifiedThreadListTest {
         compose.onNodeWithTag("sidebar-host").performClick()
         val settings = compose.onNodeWithTag("sidebar-host-settings").assertIsDisplayed()
         val all = compose.onNodeWithTag("sidebar-host-all").assertIsDisplayed()
-        assertTrue(settings.fetchSemanticsNode().boundsInRoot.bottom <= all.fetchSemanticsNode().boundsInRoot.top)
+        assertTrue(
+            settings.fetchSemanticsNode().boundsInRoot.bottom <=
+                all.fetchSemanticsNode().boundsInRoot.top
+        )
         settings.performClick()
         compose.onNodeWithTag("settings-computers").assertIsDisplayed()
         compose.onNodeWithTag("settings-back").performClick()
@@ -437,9 +446,11 @@ class UnifiedThreadListTest {
             .assertIsDisplayed()
         header.performClick()
         compose.onNodeWithTag("computer-sync-ring", useUnmergedTree = true).assertIsDisplayed()
-        val cached = compose.onNodeWithTag("thread-t-vm").assertTextContains("Build VM")
+        val cached = compose.onNodeWithTag("thread-t-vm")
+        // The row does not repeat its computer's name; screen readers still hear it.
+        cached.assert(!hasText("Build VM", substring = true))
         assertEquals(
-            "Last known status",
+            "Build VM, Last known status",
             cached.fetchSemanticsNode().config[SemanticsProperties.StateDescription],
         )
         refreshing.complete(vmSnap)
@@ -451,14 +462,14 @@ class UnifiedThreadListTest {
         // A connected Mac must not make the VM's cached running row look live.
         vmSocket.incoming.trySend("""{"type":"hosts","hosts":[]}""").getOrThrow()
         settled { model.store.host(vmId)?.online == false }
-        compose.onNodeWithTag("thread-t-vm").assertTextContains("Offline · Build VM")
+        compose.onNodeWithTag("thread-t-vm").assert(!hasText("Offline", substring = true))
         fun state(tag: String) =
             compose
                 .onNodeWithTag(tag)
                 .fetchSemanticsNode()
                 .config[SemanticsProperties.StateDescription]
-        assertEquals("Offline", state("thread-t-vm"))
-        assertEquals("Working, Thinking", state("thread-t-mac"))
+        assertEquals("Build VM, Offline", state("thread-t-vm"))
+        assertEquals("Studio Mac, Working, Thinking", state("thread-t-mac"))
         compose
             .onNodeWithContentDescription("1 Working", useUnmergedTree = true)
             .assertIsDisplayed()

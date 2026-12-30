@@ -38,7 +38,8 @@ function Disclosure({ offer }: { offer: SharingOffer }) {
  * shows at once and holds while the host records it, and the state the
  * provider answers with confirms it. Words that changed meanwhile are shown
  * in its place, to choose again. Sharing the provider no longer offers can
- * only be turned off.
+ * only be turned off, and what is neither offered nor on is no choice: only
+ * what the provider says of it is shown.
  */
 export function SharingSwitch({ offer, later }: { offer: SharingOffer; later?(): void }) {
   const [saving, setSaving] = useState<boolean | null>(null);
@@ -56,6 +57,8 @@ export function SharingSwitch({ offer, later }: { offer: SharingOffer; later?():
       })
       .finally(() => setSaving(null));
   };
+  if (!offer.offered && !offer.enabled && offer.notice)
+    return <p className="muted sharing-notice">{offer.notice}</p>;
   const checked = saving ?? offer.enabled;
   const [intro, ...details] = later ? (offer.disclosure ?? '').split('\n\n') : [];
   const expandedText = details.join('\n\n');
@@ -71,6 +74,10 @@ export function SharingSwitch({ offer, later }: { offer: SharingOffer; later?():
         />
         <span>{offer.offered ? offer.title : `Share data with ${offer.name}`}</span>
       </label>
+      {/* It is about sharing that is off, so it goes as the switch turns on. */}
+      {!checked && !offer.enabled && offer.notice && (
+        <p className="muted sharing-notice">{offer.notice}</p>
+      )}
       {intro && expandedText ? (
         <details>
           <summary>Learn more about what’s shared</summary>
@@ -95,8 +102,9 @@ export function SharingSwitch({ offer, later }: { offer: SharingOffer; later?():
 
 /**
  * Settings → Privacy → Shared with providers: one switch for each signed-in
- * provider that offers data sharing, or has it on, read again as the page
- * opens. Nothing while none does.
+ * provider that offers data sharing, or has it on, and what a provider says
+ * of an account it offers none, read again as the page opens. Nothing while
+ * there is neither.
  */
 export function SharedWithProviders() {
   const offers = useProviderSharing();

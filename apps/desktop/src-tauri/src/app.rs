@@ -542,6 +542,7 @@ where
 {
     // A tool command's own parent, or a binary whose tools run under one.
     river_pilot_harness::tool_parent::run_or_enable();
+    river_pilot_harness::code_mode::run_if_worker();
     if std::env::args().any(|arg| arg == "--river-pilot-launch-check") {
         return std::process::ExitCode::SUCCESS;
     }
@@ -1054,6 +1055,7 @@ where
             retired_shared_profiles,
             set_menu_keys,
             set_frame_keys_ready,
+            set_history_menu,
             set_thread_menu,
             set_placement_undo,
             set_tray_state,
@@ -1271,7 +1273,10 @@ where
         if matches!(event, tauri::RunEvent::Ready) {
             crate::tray::install(handle);
             #[cfg(target_os = "macos")]
-            crate::dock_menu::install(handle);
+            {
+                crate::dock_menu::install(handle);
+                crate::dock_icon::install_default(handle);
+            }
         }
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { .. } = event {
@@ -1513,6 +1518,28 @@ fn set_menu_keys(
         Err(errors.join("\n"))
     }
 }
+
+/// The Go menu's Back and Forward.
+#[cfg(target_os = "macos")]
+struct HistoryMenu([MenuItem<tauri::Wry>; 2]);
+
+/// Greys the Go menu's Back and Forward where there is no place to go to.
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn set_history_menu(app: tauri::AppHandle, back: bool, forward: bool) -> Result<(), String> {
+    let Some(menu) = app.try_state::<HistoryMenu>() else {
+        return Ok(());
+    };
+    for (item, enabled) in menu.0.iter().zip([back, forward]) {
+        item.set_enabled(enabled)
+            .map_err(|error| format!("Setting the Go menu's Back and Forward: {error:#}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+fn set_history_menu() {}
 
 #[tauri::command]
 fn set_frame_keys_ready(ready: bool) {
@@ -1894,9 +1921,16 @@ fn menu(app: &tauri::App, app_display_name: &str) -> Result<Submenu<tauri::Wry>>
         .build()?;
     let thread = SubmenuBuilder::new(app, "Thread").enabled(false).build()?;
     app.manage(ThreadMenu(thread.clone()));
+    let history = [
+        key("navigate_back", "Back")?,
+        key("navigate_forward", "Forward")?,
+    ];
+    for item in &history {
+        item.set_enabled(false)?;
+    }
     let go = SubmenuBuilder::new(app, "Go")
-        .item(&key("navigate_back", "Back")?)
-        .item(&key("navigate_forward", "Forward")?)
+        .item(&history[0])
+        .item(&history[1])
         .separator()
         .item(&key("previous_tab", "Previous Tab")?)
         .item(&key("next_tab", "Next Tab")?)
@@ -1917,6 +1951,7 @@ fn menu(app: &tauri::App, app_display_name: &str) -> Result<Submenu<tauri::Wry>>
         .item(&opens("open_instructions", "Instructions")?)
         .item(&opens("open_scratchpad", "Scratchpad")?)
         .build()?;
+    app.manage(HistoryMenu(history));
     let all_work = MenuItemBuilder::with_id("all-work", "All Work").build(app)?;
     let window = SubmenuBuilder::new(app, "Window")
         .item(&all_work)

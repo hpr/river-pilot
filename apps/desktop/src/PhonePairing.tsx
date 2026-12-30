@@ -8,9 +8,8 @@ import {
 } from 'react';
 import { backend } from './api';
 import { copyText } from './clipboard';
-import { claimEscape } from './hooks';
-import { imeKey } from './keys';
-import { PLATFORMS } from './phoneText';
+import { useEscapeAbove } from './hooks';
+import { PLATFORMS, sameUrl } from './phoneText';
 import { allowPhones, restPhones } from './phonesSwitch';
 import type { PhoneAttempt, PhoneOfferState, PhonePairing, PhoneStatus } from './types';
 
@@ -34,7 +33,9 @@ interface Session {
   id: number;
   offer?: string;
   /** The link and QR code: the password itself. Dropped once a phone presents it, its time is up, or it ends. */
-  secret?: Pick<PhonePairing, 'link' | 'svg'>;
+  secret?: Pick<PhonePairing, 'link' | 'svg' | 'relay' | 'directOnly'>;
+  /** This computer has left the one relay the link names. */
+  moved?: boolean;
   /** Seconds the code has left, by the daemon's clock, as its latest answer said. */
   remaining?: number;
   /** The daemon said the code's time is up; its next answer says how it ended. */
@@ -168,11 +169,13 @@ export function PairPhone({
     switch (next.state) {
       case 'open': {
         const up = next.remaining !== undefined && next.remaining <= 0;
+        const { relay } = next;
         setSession((shown) =>
           shown?.id === id && !shown.outcome
             ? {
                 ...shown,
                 remaining: next.remaining,
+                moved: !!shown.secret?.relay && !(relay && sameUrl(relay, shown.secret.relay)),
                 // Its time is up: off the screen now, before the daemon says so.
                 ...(up ? { secret: undefined, up: true, copy: undefined } : {}),
               }
@@ -284,6 +287,10 @@ export function PairPhone({
     )
       heading.current?.focus();
   }, [phase, fallback]);
+  // New code goes away once the computer is back on the code's relay.
+  useLayoutEffect(() => {
+    if (document.activeElement === document.body) heading.current?.focus({ preventScroll: true });
+  }, [session?.moved]);
 
   /** Whether the session still wants its code: not closed, replaced or left. */
   const wanted = (id: number) => current.current?.id === id && !current.current.left;
@@ -341,11 +348,7 @@ export function PairPhone({
           return;
         }
         current.current = { id, offer: opened.offer };
-        setSession({
-          id,
-          offer: opened.offer,
-          secret: { link: opened.link, svg: opened.svg },
-        });
+        setSession({ id, offer: opened.offer, secret: opened });
       })
       .catch((error: unknown) => {
         if (current.current?.id !== id) return;
@@ -508,20 +511,7 @@ export function PhonePairingDialog({
   onClose(): void;
   children: ReactNode;
 }) {
-  const latestClose = useRef(onClose);
-  useEffect(() => {
-    latestClose.current = onClose;
-  }, [onClose]);
-
-  useEffect(() => {
-    // Escape belongs to the pairing popup while open: run in capture phase
-    // before Settings' bubbling Escape listener.
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !imeKey(event) && claimEscape(event)) latestClose.current();
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, []);
+  useEscapeAbove(onClose);
 
   // Open in layout phase before the parent's focus effect focuses the heading,
   // so showModal() cannot steal focus onto the top-right close button.
@@ -544,7 +534,7 @@ export function PhonePairingDialog({
       onCancel={(event) => event.preventDefault()}
       onClick={(event) => {
         // A click on the dimmed backdrop outside the popup card closes it.
-        if (event.target === event.currentTarget) latestClose.current();
+        if (event.target === event.currentTarget) onClose();
       }}
     >
       <div className="phone-pairing-sheet">
@@ -756,6 +746,12 @@ function PairingBody({
       </div>
     );
   const left = session.remaining;
+  // Empty until the daemon's first answer: a screen reader reads out only what is new in it.
+  const note =
+    left !== undefined &&
+    (secret.directOnly
+      ? 'This code works only if your phone is on the same network or VPN as this computer. To pair from elsewhere, try a new code.'
+      : session.moved && 'This code may no longer work from other networks. Make a new code.');
   return (
     <>
       <PhonePairingQrCard svg={secret.svg} expanded={expanded} onToggleExpand={onToggleExpand} />
@@ -767,6 +763,9 @@ function PairingBody({
             ({Math.floor(left / 60)}:{String(Math.floor(left % 60)).padStart(2, '0')} left)
           </span>
         )}
+      </p>
+      <p className="phone-warning phone-pairing-note" role="status">
+        {note}
       </p>
       <p className="phone-pairing-hint muted">
         Scan this with your phone’s camera or the River Pilot app, or open the link on the phone.
@@ -788,6 +787,11 @@ function PairingBody({
         </button>
       </div>
       <div className="phone-pairing-actions">
+        {note && (
+          <button type="button" onClick={onNew}>
+            New code
+          </button>
+        )}
         <button type="button" onClick={onClose}>
           Cancel
         </button>

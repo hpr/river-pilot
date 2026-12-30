@@ -2813,6 +2813,7 @@ async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_
         color: 1,
         style: Default::default(),
         shared_host: None,
+        standing_orders: None,
     };
     let w_both = crate::warps::Warp {
         id: "22222222-2222-4222-8222-222222222222".into(),
@@ -2820,6 +2821,7 @@ async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_
         color: 2,
         style: Default::default(),
         shared_host: None,
+        standing_orders: None,
     };
     // Also replicate a shared-host thread onto P in "active" placement so a
     // valid personal-warp MoveWarp shifts it during reorder_warp.
@@ -4546,7 +4548,7 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
         crate::phones::pair_for_peer_with(
             &new_peer_core,
             &offers,
-            fake_ready(),
+            fake_ready,
             &hub.state.host,
             &pub_key_b64,
         )
@@ -4569,7 +4571,7 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
         crate::phones::pair_for_peer_with(
             &new_peer_core,
             &offers,
-            fake_ready(),
+            fake_ready,
             &shared_caller_core.state.host,
             &pub_key_b64,
         )
@@ -4590,7 +4592,7 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
         crate::phones::pair_for_peer_with(
             &new_peer_core,
             &offers,
-            fake_ready(),
+            fake_ready,
             &hub.state.host,
             &pub_key_b64,
         )
@@ -4602,7 +4604,7 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
     let p_cfg_err = crate::phones::pair_for_peer_with(
         &new_peer_core,
         &offers,
-        fake_ready(),
+        fake_ready,
         &hub.state.host,
         &pub_key_b64,
     )
@@ -4618,7 +4620,7 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
     let p_flag_err = crate::phones::pair_for_peer_with(
         &new_peer_core,
         &offers,
-        fake_ready(),
+        fake_ready,
         &hub.state.host,
         &pub_key_b64,
     )
@@ -4856,14 +4858,8 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
     };
     assert!(p1.state.config.lock().connections.is_none());
     assert!(
-        crate::phones::pair_for_peer_with(
-            &p1,
-            &offers,
-            ready_stub(),
-            &hub.state.host,
-            &pub_key_b64,
-        )
-        .is_err()
+        crate::phones::pair_for_peer_with(&p1, &offers, ready_stub, &hub.state.host, &pub_key_b64,)
+            .is_err()
     );
     assert!(
         p1.state.config.lock().connections.is_none(),
@@ -4874,14 +4870,8 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
         ..Default::default()
     });
     assert!(
-        crate::phones::pair_for_peer_with(
-            &p1,
-            &offers,
-            ready_stub(),
-            &hub.state.host,
-            &pub_key_b64,
-        )
-        .is_err()
+        crate::phones::pair_for_peer_with(&p1, &offers, ready_stub, &hub.state.host, &pub_key_b64,)
+            .is_err()
     );
     assert_eq!(
         p1.state.config.lock().connections.as_ref().unwrap().phones,
@@ -4894,7 +4884,7 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
         ..Default::default()
     });
     assert!(
-        crate::phones::pair_for_peer_with(&p1, &offers, None, &hub.state.host, &pub_key_b64)
+        crate::phones::pair_for_peer_with(&p1, &offers, || None, &hub.state.host, &pub_key_b64)
             .is_err()
     );
     // Malformed / off-curve public_key -> rejected before touching the offer pool.
@@ -4905,7 +4895,7 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
         &URL_SAFE_NO_PAD.encode([4u8; 65]),
     ] {
         assert!(
-            crate::phones::pair_for_peer_with(&p1, &offers, ready_stub(), &hub.state.host, bad)
+            crate::phones::pair_for_peer_with(&p1, &offers, ready_stub, &hub.state.host, bad)
                 .is_err(),
             "malformed key {bad} must be rejected"
         );
@@ -4927,13 +4917,8 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
         .lock()
         .paired_phone(&phone.id())?
         .expect("paired on P1");
-    let reissued = crate::phones::pair_for_peer_with(
-        &p1,
-        &offers,
-        ready_stub(),
-        &hub.state.host,
-        &pub_key_b64,
-    )?;
+    let reissued =
+        crate::phones::pair_for_peer_with(&p1, &offers, ready_stub, &hub.state.host, &pub_key_b64)?;
     assert_eq!(reissued["host"], json!(p1.state.host));
     assert_eq!(offers.inner.lock().device_open.len(), 1);
     assert_eq!(
@@ -4947,14 +4932,8 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
         .settings_closed
         .store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(
-        crate::phones::pair_for_peer_with(
-            &p1,
-            &offers,
-            ready_stub(),
-            &hub.state.host,
-            &pub_key_b64,
-        )
-        .is_err()
+        crate::phones::pair_for_peer_with(&p1, &offers, ready_stub, &hub.state.host, &pub_key_b64,)
+            .is_err()
     );
     p1.state
         .settings_closed
@@ -4962,26 +4941,14 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
     // - Shared self (config and peers flag)
     p1.state.config.lock().shared_daemon.enabled = true;
     assert!(
-        crate::phones::pair_for_peer_with(
-            &p1,
-            &offers,
-            ready_stub(),
-            &hub.state.host,
-            &pub_key_b64,
-        )
-        .is_err()
+        crate::phones::pair_for_peer_with(&p1, &offers, ready_stub, &hub.state.host, &pub_key_b64,)
+            .is_err()
     );
     p1.state.config.lock().shared_daemon.enabled = false;
     p1.state.peers.set_shared(true);
     assert!(
-        crate::phones::pair_for_peer_with(
-            &p1,
-            &offers,
-            ready_stub(),
-            &hub.state.host,
-            &pub_key_b64,
-        )
-        .is_err()
+        crate::phones::pair_for_peer_with(&p1, &offers, ready_stub, &hub.state.host, &pub_key_b64,)
+            .is_err()
     );
     p1.state.peers.set_shared(false);
     // Re-register personal hub and a shared caller after `set_shared(true)` cleared peer links.
@@ -5005,18 +4972,12 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
     ))?;
     // - Shared caller and unlinked caller
     assert!(
-        crate::phones::pair_for_peer_with(&p1, &offers, ready_stub(), &s.state.host, &pub_key_b64,)
+        crate::phones::pair_for_peer_with(&p1, &offers, ready_stub, &s.state.host, &pub_key_b64,)
             .is_err()
     );
     assert!(
-        crate::phones::pair_for_peer_with(
-            &p1,
-            &offers,
-            ready_stub(),
-            "unlinked-host",
-            &pub_key_b64,
-        )
-        .is_err()
+        crate::phones::pair_for_peer_with(&p1, &offers, ready_stub, "unlinked-host", &pub_key_b64,)
+            .is_err()
     );
     // - Explicit connections.phones = false
     p1.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
@@ -5024,14 +4985,8 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
         ..Default::default()
     });
     assert!(
-        crate::phones::pair_for_peer_with(
-            &p1,
-            &offers,
-            ready_stub(),
-            &hub.state.host,
-            &pub_key_b64,
-        )
-        .is_err()
+        crate::phones::pair_for_peer_with(&p1, &offers, ready_stub, &hub.state.host, &pub_key_b64,)
+            .is_err()
     );
     p1.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
         phones: Some(true),
@@ -5052,7 +5007,7 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
     let collide_err = crate::phones::pair_for_peer_with(
         &p1,
         &offers,
-        ready_stub(),
+        ready_stub,
         &hub.state.host,
         &attacker_key_b64,
     )
@@ -5078,14 +5033,9 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
         &phone.id(),
     )?);
     assert!(offers.inner.lock().device_open.is_empty());
-    let revoked_err = crate::phones::pair_for_peer_with(
-        &p1,
-        &offers,
-        ready_stub(),
-        &hub.state.host,
-        &pub_key_b64,
-    )
-    .unwrap_err();
+    let revoked_err =
+        crate::phones::pair_for_peer_with(&p1, &offers, ready_stub, &hub.state.host, &pub_key_b64)
+            .unwrap_err();
     assert!(
         format!("{revoked_err:#}").contains("This phone was revoked on "),
         "expected P-side revocation block: {revoked_err:#}"

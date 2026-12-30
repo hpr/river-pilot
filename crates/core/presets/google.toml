@@ -4,6 +4,12 @@ name = "Google"
 description = "Gemini through Google's Gemini API, with your API key."
 connect = "key"
 keyUrl = "https://aistudio.google.com/apikey"
+# How its standard keys start: an AI Studio key "starts with AIza... and is
+# ~40 characters", in Google's ADK codelab:
+# https://codelabs.developers.google.com/onramp/instructions
+# The auth keys AI Studio makes now carry a mark Google's guide does not give
+# (https://ai.google.dev/gemini-api/docs/api-key), so none is listed for them.
+keyPrefixes = ["AIza"]
 default = true
 order = 40
 # Its logo in Settings, from Simple Icons (https://simpleicons.org).

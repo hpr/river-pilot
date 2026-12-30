@@ -1,5 +1,4 @@
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import {
   attachDeferredDropBatch,
   attachDeferredFiles,
@@ -14,6 +13,7 @@ import {
   type DeferredFile,
 } from './fileDrop';
 import { report } from './report';
+import { listenHere } from './windowEvents';
 
 /** A Linux local-file drag event forwarded from GTK3 (`file_drop.rs`). */
 export const LINUX_FILE_DROP_EVENT = 'river-pilot-linux-file-drop';
@@ -401,7 +401,7 @@ export function replayLinuxFileDrops(target: Window = window): () => void {
   let stopped = false;
   const stop = Promise.resolve()
     .then(() =>
-      listen<LinuxFileDrop>(LINUX_FILE_DROP_EVENT, ({ payload }) => {
+      listenHere<LinuxFileDrop>(LINUX_FILE_DROP_EVENT, ({ payload }) => {
         if (!stopped) replayer.handle(payload);
       }),
     )

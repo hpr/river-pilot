@@ -24,7 +24,9 @@ use crate::{
     disk::{Space, ensure_room},
     isolation::Isolation,
     skills::{InvalidSkill, Skill},
-    tools::{BoxFuture, Edit, Effect, MAX_OUTPUT, Operation, Outcome, bound_output},
+    tools::{
+        BoxFuture, CELL_MAX_OUTPUT, Edit, Effect, MAX_OUTPUT, Operation, Outcome, bound_output,
+    },
 };
 
 /// What the model learns about a workspace at session start: its project
@@ -478,6 +480,7 @@ impl LocalExecutor {
                 output: "Error: the agent session ended before this tool started".to_owned(),
                 is_error: true,
                 image: None,
+                extra_images: Vec::new(),
                 effects: Vec::new(),
             };
         };
@@ -487,6 +490,7 @@ impl LocalExecutor {
                 output: format!("Error: {error:#}"),
                 is_error: true,
                 image: None,
+                extra_images: Vec::new(),
                 effects: Vec::new(),
             },
         }
@@ -1232,6 +1236,7 @@ async fn run<'a>(
                     lines
                 ),
                 image: None,
+                extra_images: Vec::new(),
                 is_error: false,
                 effects: vec![Effect::Edit {
                     path: display_path.to_string_lossy().into_owned(),
@@ -1286,12 +1291,19 @@ async fn run<'a>(
             Ok(Outcome {
                 output: format!("Image {} attached to the next message.", resolved.display()),
                 image: Some(image),
+                extra_images: Vec::new(),
                 is_error: false,
                 effects: Vec::new(),
             })
         }
-        Operation::Compact | Operation::SkillUse { .. } | Operation::Host { .. } => {
-            bail!("compact, skill_use, and host tools are run by the coordinator, not an executor")
+        Operation::Exec { .. }
+        | Operation::CancelTool { .. }
+        | Operation::Compact
+        | Operation::SkillUse { .. }
+        | Operation::Host { .. } => {
+            bail!(
+                "exec, cancel_tool, compact, skill_use, and host tools are run by the coordinator, not an executor"
+            )
         }
     }
 }
@@ -1962,6 +1974,7 @@ async fn edit_files_checked<'a>(
     Ok(Outcome {
         output,
         image: None,
+        extra_images: Vec::new(),
         is_error: false,
         effects,
     })
@@ -2348,6 +2361,7 @@ async fn shell(
         output: parts.join("\n"),
         is_error,
         image: None,
+        extra_images: Vec::new(),
         effects: vec![Effect::Command {
             text: command,
             exit_code,
@@ -2374,7 +2388,7 @@ impl Kept {
         mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static,
         max_output: usize,
     ) -> Self {
-        let end = max_output.min(MAX_OUTPUT) * 4;
+        let end = max_output.min(CELL_MAX_OUTPUT).saturating_mul(4);
         let bytes = Arc::new(Mutex::new(KeptBytes::default()));
         let kept = bytes.clone();
         let reader = tokio::spawn(async move {
@@ -2426,7 +2440,7 @@ impl Kept {
                 .trim_end()
                 .to_owned()
         };
-        bound_output(&text, max_output.min(MAX_OUTPUT), None)
+        bound_output(&text, max_output.min(CELL_MAX_OUTPUT), None)
     }
 }
 
@@ -2440,19 +2454,29 @@ async fn read_capture(path: &Path, max_output: usize) -> Result<String> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
         let mut file = fs_err::File::open(&path)?;
-        capture_excerpt(&mut file, max_output, &path)
+        capture_excerpt_capped(&mut file, max_output, CELL_MAX_OUTPUT, &path)
             .with_context(|| format!("reading command capture {}", path.display()))
     })
     .await
     .context("Command capture reader task failed")?
 }
 
+#[cfg_attr(not(test), expect(dead_code))]
 fn capture_excerpt(
     reader: &mut (impl Read + Seek),
     max_output: usize,
     path: &Path,
 ) -> Result<String> {
-    let max_output = max_output.min(MAX_OUTPUT);
+    capture_excerpt_capped(reader, max_output, MAX_OUTPUT, path)
+}
+
+fn capture_excerpt_capped(
+    reader: &mut (impl Read + Seek),
+    max_output: usize,
+    cap: usize,
+    path: &Path,
+) -> Result<String> {
+    let max_output = max_output.min(cap);
     let length = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(0))?;
     let mut head = Vec::new();
@@ -2505,7 +2529,7 @@ fn read_lines(
     limit: usize,
     max_output: usize,
 ) -> Result<String> {
-    let max_output = max_output.min(MAX_OUTPUT);
+    let max_output = max_output.min(CELL_MAX_OUTPUT);
     let mut number = 1usize;
     let mut position = byte_offset.unwrap_or(0);
     let start = if byte_offset.is_some() {

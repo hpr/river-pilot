@@ -173,6 +173,7 @@ import type {
 } from './types';
 import {
   hasOpenDialog,
+  escapeKey,
   imeKey,
   label as keyLabel,
   numberedLabel,
@@ -185,6 +186,7 @@ import riverPilotIcon from '../icon.png';
 import { useSimulatorAvailable } from './simulatorAvailable';
 
 import { PdfViewer } from './PdfViewer';
+import { listenHere } from './windowEvents';
 
 const FileEditor = lazy(() => import('./FileEditor'));
 const SimulatorPane = lazy(() =>
@@ -1496,7 +1498,12 @@ function RecordPaneInner({
           destination: undefined,
           statusEvent: document?.kind === 'needs' ? statusEvent : undefined,
         },
-        { replace, quiet, title: document ? historyTitle(document) : undefined },
+        {
+          replace,
+          quiet,
+          opened: !quiet,
+          title: document ? historyTitle(document) : undefined,
+        },
       );
   };
   /** Applies a close update and records every tab removed by it in `recentlyClosed`. */
@@ -2542,7 +2549,7 @@ function RecordPaneInner({
     return true;
   });
   useEffect(() => {
-    const listener = listen<string>('river-pilot-file-action', ({ payload }) => {
+    const listener = listenHere<string>('river-pilot-file-action', ({ payload }) => {
       // The menu names a view by its shortcut action and a file action by its own word.
       const command =
         views.find((view) => view.action === payload)?.action ??
@@ -2691,7 +2698,7 @@ function RecordPaneInner({
           document: requestedTab,
           destination: undefined,
         },
-        { replace: documentRequest === 0 && restoring, quiet: !asked },
+        { replace: documentRequest === 0 && restoring, quiet: !asked, opened: asked },
       );
     }
   }, [pendingDocument, requestedTab, navigation, documentRequest, threadId, document, asked]);
@@ -4610,7 +4617,7 @@ function RecordPaneInner({
             <div
               className="modal-backdrop"
               onKeyDown={(event) => {
-                if (event.key === 'Escape' && !renaming) {
+                if (escapeKey(event.nativeEvent) && !renaming) {
                   event.stopPropagation();
                   setRename(undefined);
                 }

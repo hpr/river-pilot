@@ -8,10 +8,10 @@ import ai.river.pilot.kit.ModelList
 import ai.river.pilot.kit.ModelOption
 import ai.river.pilot.kit.ModelSettings
 import ai.river.pilot.kit.QuestionDraft
-import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.ui.ApprovalContent
 import ai.river.pilot.ui.ModelCatalog
-import ai.river.pilot.ui.ModelPickerContent
+import ai.river.pilot.ui.ModelMenu
+import ai.river.pilot.ui.ModelSheet
 import ai.river.pilot.ui.Note
 import ai.river.pilot.ui.QuestionContent
 import ai.river.pilot.ui.QuestionPlacement
@@ -90,35 +90,116 @@ private val models =
     ModelList(
         models =
             listOf(
-                ModelOption("sample-large", "sample", listOf("low", "medium", "high")),
-                ModelOption("sample-fast", "sample", listOf("low", "medium", "high")),
+                ModelOption(
+                    id = "sample-large",
+                    owner = "sample",
+                    efforts = listOf("low", "medium", "high", "xhigh"),
+                    contextWindows = listOf(200_000L, 1_000_000L),
+                    provider = "sample",
+                    providerName = "Sample",
+                ),
+                ModelOption(
+                    id = "sample-fast",
+                    owner = "sample",
+                    efforts = listOf("low", "medium", "high"),
+                    provider = "sample",
+                    providerName = "Sample",
+                ),
+                ModelOption(
+                    id = "openai/gpt-5.5",
+                    owner = "openai",
+                    efforts = listOf("low", "medium", "high", "xhigh"),
+                    contextWindows = listOf(400_000L, 1_000_000L),
+                    model = "gpt-5.5",
+                    provider = "openai",
+                    providerName = "OpenAI",
+                ),
+                ModelOption(
+                    id = "openai/gpt-5.4",
+                    owner = "openai",
+                    efforts = listOf("low", "medium", "high"),
+                    model = "gpt-5.4",
+                    provider = "openai",
+                    providerName = "OpenAI",
+                ),
+                ModelOption(
+                    id = "anthropic/claude-opus-4-6",
+                    owner = "anthropic",
+                    efforts = listOf("low", "medium", "high", "xhigh"),
+                    contextWindows = listOf(200_000L, 1_000_000L),
+                    model = "claude-opus-4-6",
+                    provider = "anthropic",
+                    providerName = "Anthropic",
+                ),
+                ModelOption(
+                    id = "anthropic/claude-opus-4-5",
+                    owner = "anthropic",
+                    efforts = listOf("low", "medium", "high"),
+                    model = "claude-opus-4-5",
+                    provider = "anthropic",
+                    providerName = "Anthropic",
+                ),
+                ModelOption(
+                    id = "google/gemini-2.5-pro",
+                    owner = "google",
+                    efforts = listOf("low", "medium", "high"),
+                    contextWindows = listOf(200_000L, 1_000_000L),
+                    model = "gemini-2.5-pro",
+                    provider = "google",
+                    providerName = "Google",
+                ),
             ),
         defaultModel = "sample-large",
         defaultEffort = "medium",
+        providers = listOf("sample", "openai", "anthropic", "google"),
+    )
+
+private val sampleCatalog = ModelCatalog.Loaded(models)
+
+@Composable
+internal fun SampleModelMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    settings: ModelSettings?,
+    pinned: List<String>,
+    onAll: () -> Unit,
+    onChoose: (ModelSettings) -> Unit,
+    running: Boolean = false,
+    draft: Boolean = false,
+    button: @Composable () -> Unit,
+) =
+    ModelMenu(
+        expanded,
+        onDismiss,
+        sampleCatalog,
+        settings,
+        pinned,
+        recent = listOf("openai/gpt-5.5"),
+        onAll,
+        onChoose,
+        running = running,
+        draft = draft,
+        button = button,
     )
 
 @Composable
-internal fun SampleModelPicker(
-    initial: ModelSettings?,
+internal fun SampleModelSheet(
+    settings: ModelSettings?,
+    pinned: List<String>,
+    onPin: (String) -> Unit,
     onDismiss: () -> Unit,
-    reset: (() -> Unit)? = null,
-    thread: RiverPilotThread? = null,
-    selection: ModelSettings? = null,
     query: String = "",
-    apply: (ModelSettings) -> Unit,
-) {
-    ModelPickerContent(
-        "studio" to thread?.id,
-        ModelCatalog.Loaded(models),
-        thread,
-        initial,
+    onChoose: (ModelSettings) -> Unit,
+) =
+    ModelSheet(
+        sampleCatalog,
+        settings,
+        pinned,
+        onPin,
         onDismiss,
-        reset,
-        retry = {},
-        initialSelection = selection,
         initialQuery = query,
-    ) { picked ->
-        apply(picked)
-        true
-    }
-}
+        onChoose = onChoose,
+    )
+
+/** Pinned when a scene opens; pins made there last as long as the scene. */
+internal val samplePins = listOf("sample-fast", "anthropic/claude-opus-4-6")

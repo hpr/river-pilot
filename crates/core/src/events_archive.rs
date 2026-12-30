@@ -28,16 +28,16 @@
 //! A reader reads the segments and the hot rows in one read transaction, so
 //! each row is seen once. A pass and a rehydration never run at once.
 //!
-//! Nothing archives in the background yet: this build reads archived rows
-//! wherever they are, and [`Store::archive_cold_events`] archives on request,
-//! so that once every build a host may roll back to reads them a later one
-//! can archive on its own. While any row is archived the store's
-//! `PRAGMA user_version` is 4 ([`fence`]), which every build from before the
-//! archive refuses to open; [`Store::rehydrate_cold_events`] puts every row
-//! back and the version drops again.
+//! The daemon archives in the background ([`run_in_background`]) unless
+//! `RIVER_PILOT_ARCHIVE_COLD_EVENTS` is `0` or `false`. While any row is
+//! archived the store's `PRAGMA user_version` is 4 ([`fence`]), which every
+//! build from before the archive refuses to open;
+//! [`Store::rehydrate_cold_events`] (`river-pilot-daemon rehydrate-events`)
+//! puts every row back and the version drops again.
 
 use std::{
     io::BufRead,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -46,8 +46,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tracing::{debug, error, info, warn};
 
-use crate::store::Store;
+use crate::{
+    app::Core,
+    store::{Store, StoreLock},
+};
 
 /// The local tables that hold what is archived: each segment, its bytes
 /// included, and how far each thread's rows were considered. Neither is replicated (`log::LOCAL`).
@@ -133,10 +137,19 @@ pub struct Report {
     pub rows: usize,
     pub bytes: i64,
     pub stored: i64,
+    /// Free pages returned to the file system.
+    pub reclaimed: i64,
     pub holds: Vec<Duration>,
 }
 
 impl Report {
+    fn add(&mut self, batch: &Batch, segment: &Segment) {
+        self.segments += 1;
+        self.rows += batch.rows.len();
+        self.bytes += segment.bytes;
+        self.stored += segment.stored;
+    }
+
     /// The `p`th percentile write-lock hold, `0.0..=1.0`.
     pub fn hold_percentile(&self, p: f64) -> Duration {
         let mut holds = self.holds.clone();
@@ -799,10 +812,7 @@ impl Store {
                 report.holds.push(started.elapsed());
                 if let Some(Encoded { segment, .. }) = encoded.as_ref().filter(|_| committed) {
                     moved = true;
-                    report.segments += 1;
-                    report.rows += batch.rows.len();
-                    report.bytes += segment.bytes;
-                    report.stored += segment.stored;
+                    report.add(&batch, segment);
                 }
                 if batch.done || !committed {
                     break;
@@ -817,6 +827,347 @@ impl Store {
 /// Held by a pass and a rehydration, so neither undoes the other's work
 /// part way.
 static EXCLUSIVE: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+
+/// How long after the daemon starts its first background pass runs, and how
+/// long it waits between passes.
+const FIRST_PASS_AFTER: Duration = Duration::from_secs(5 * 60);
+const PASS_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// The pause after each of a background pass's write transactions.
+const PAUSE: Duration = Duration::from_millis(25);
+
+/// The free pages one reclaim step returns, and one background pass at most.
+const RECLAIM_STEP: i64 = 256;
+const RECLAIM_PER_PASS: i64 = 65_536;
+
+/// Whether the daemon archives in the background when
+/// `RIVER_PILOT_ARCHIVE_COLD_EVENTS` holds `value`: unless it is `0` or
+/// `false`.
+pub fn enabled(value: Option<&str>) -> bool {
+    let value = value.map(|value| value.trim().to_ascii_lowercase());
+    !matches!(value.as_deref(), Some("0" | "false"))
+}
+
+/// Runs [`run_background_pass`] `FIRST_PASS_AFTER` the daemon starts and
+/// every `PASS_EVERY` after, until it shuts down.
+pub async fn run_in_background(core: Core) {
+    if !enabled(
+        std::env::var("RIVER_PILOT_ARCHIVE_COLD_EVENTS")
+            .ok()
+            .as_deref(),
+    ) {
+        info!("archiving cold events is off (RIVER_PILOT_ARCHIVE_COLD_EVENTS)");
+        return;
+    }
+    let mut wait = FIRST_PASS_AFTER;
+    loop {
+        tokio::select! {
+            () = core.state.agent.wait_shutdown() => return,
+            () = tokio::time::sleep(wait) => {}
+        }
+        wait = PASS_EVERY;
+        let worker = core.clone();
+        let pass =
+            tokio::task::spawn_blocking(move || run_background_pass(&worker, &Limits::default()))
+                .await
+                .context("Joining the cold events pass")
+                .and_then(|pass| pass);
+        match pass {
+            Ok(report) if report.segments > 0 || report.reclaimed > 0 => info!(
+                threads = report.threads,
+                segments = report.segments,
+                rows = report.rows,
+                bytes = report.bytes,
+                stored = report.stored,
+                reclaimed_pages = report.reclaimed,
+                max_hold_ms = report.hold_percentile(1.0).as_millis(),
+                "archived cold events"
+            ),
+            Ok(_) => debug!("no cold events to archive"),
+            Err(error) => error!(error = format!("{error:#}"), "archiving cold events"),
+        }
+    }
+}
+
+/// [`Store::archive_cold_events`]'s work, done so that no write waits on it
+/// for long: it reads on the read-only `state.archive` connection,
+/// compresses with no lock held, and takes `state.store` with `lock_fair`
+/// only to record one segment or return one step of free pages, pausing
+/// after each. It ends early, keeping what it did, once the daemon shuts
+/// down.
+pub fn run_background_pass(core: &Core, limits: &Limits) -> Result<Report> {
+    let _exclusive = EXCLUSIVE.lock();
+    let mut report = Report::default();
+    match background_pass(core, limits, &mut report) {
+        Err(error) if core.state.agent.shutting_down() => {
+            debug!(
+                error = format!("{error:#}"),
+                "cold events pass ended by shutdown"
+            );
+            Ok(report)
+        }
+        done => done.map(|()| report),
+    }
+}
+
+fn background_pass(core: &Core, limits: &Limits, report: &mut Report) -> Result<()> {
+    let stopping = || core.state.agent.shutting_down();
+    let candidates = core.state.archive.lock().cold_event_candidates()?;
+    for thread in candidates {
+        let mut moved = false;
+        while !stopping() {
+            let batch = core.state.archive.lock().next_cold_batch(&thread, limits)?;
+            let Some(batch) = batch else {
+                break;
+            };
+            let encoded = if batch.rows.is_empty() {
+                None
+            } else {
+                Some(encode_segment(&batch)?)
+            };
+            let (committed, held) = core.state.store.lock_fair(|store| {
+                let started = Instant::now();
+                let committed = store.commit_cold_batch(&batch, encoded.as_ref());
+                (committed, started.elapsed())
+            });
+            let committed = committed?;
+            report.holds.push(held);
+            if let Some(Encoded { segment, .. }) = encoded.as_ref().filter(|_| committed) {
+                moved = true;
+                report.add(&batch, segment);
+            }
+            if batch.done || !committed {
+                break;
+            }
+            std::thread::sleep(PAUSE);
+        }
+        report.threads += usize::from(moved);
+    }
+    while report.reclaimed < RECLAIM_PER_PASS && !stopping() {
+        let (step, held) = core.state.store.lock_fair(|store| {
+            let started = Instant::now();
+            let step = store.reclaim_cold_pages(RECLAIM_STEP);
+            (step, started.elapsed())
+        });
+        let step = step?;
+        report.holds.push(held);
+        report.reclaimed += step.freed;
+        if step.freed == 0 {
+            break;
+        }
+        std::thread::sleep(PAUSE);
+    }
+    Ok(())
+}
+
+/// What [`compact_store`] did.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Compacted {
+    pub archived_rows: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub auto_vacuum_before: i64,
+    pub user_version: i64,
+}
+
+/// Rewrites the stopped store at `root` as a compacted copy that returns
+/// freed pages a step at a time (`auto_vacuum = INCREMENTAL`), after moving
+/// its cold events to the archive with `limits`. The copy keeps every table,
+/// index, trigger and the `PRAGMA user_version`, passes `PRAGMA
+/// integrity_check` before one rename puts it in place of `threads.sqlite`,
+/// and a failure before that rename leaves the store as it was. `lock` is
+/// the store's lock, which the caller holds throughout.
+pub fn compact_store(root: &Path, lock: &StoreLock, limits: &Limits) -> Result<Compacted> {
+    let database = root.join("threads.sqlite");
+    let copy = root.join("threads.sqlite.compacting");
+    let owned = crate::reset_fs::Owned::resolve(root, crate::reset_fs::home().as_deref())?;
+    for stale in [
+        "threads.sqlite.compacting",
+        "threads.sqlite.compacting-wal",
+        "threads.sqlite.compacting-shm",
+    ] {
+        crate::reset_fs::remove_owned(&owned, &root.join(stale))?;
+    }
+    let partial = RemoveOnDrop(Some((owned.clone(), copy.clone())));
+    let mut store = Store::open_locked(root, lock.clone())
+        .with_context(|| format!("opening the store in {}", root.display()))?;
+    let copied = copy_compacted(&mut store, &copy, limits);
+    store.checkpoint_for_shutdown();
+    drop(store);
+    let (archived_rows, auto_vacuum_before, user_version) = copied?;
+    let bytes_before = fs_err::metadata(&database)?.len();
+    check_compacted(&copy, user_version)?;
+    fs_err::OpenOptions::new()
+        .write(true)
+        .open(&copy)?
+        .sync_all()?;
+    let wal = root.join("threads.sqlite-wal");
+    ensure!(
+        !wal.try_exists()? || fs_err::metadata(&wal)?.len() == 0,
+        "{} still holds frames after the store closed; not replacing the store",
+        wal.display()
+    );
+    crate::reset_fs::remove_owned(&owned, &wal)?;
+    crate::reset_fs::remove_owned(&owned, &root.join("threads.sqlite-shm"))?;
+    // The old log's removal is on disk before the copy takes its name, so a
+    // power loss never pairs the copy with it.
+    sync_dir(root)?;
+    crate::reset_fs::rename_owned_write_through(&owned, &copy, &database)?;
+    partial.disarm();
+    sync_dir(root)?;
+    Ok(Compacted {
+        archived_rows,
+        bytes_before,
+        bytes_after: fs_err::metadata(&database)?.len(),
+        auto_vacuum_before,
+        user_version,
+    })
+}
+
+/// Makes the entries `dir` holds durable; on Windows a rename writes through
+/// (`rename_owned_write_through`) and a directory cannot be synced.
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs_err::File::open(dir)?.sync_all()?;
+    #[cfg(windows)]
+    let _ = dir;
+    Ok(())
+}
+
+/// Archives `store`'s cold events with `limits` and writes its compacted
+/// copy to `copy`. Returns the rows archived and the store's `auto_vacuum`
+/// and `user_version`.
+fn copy_compacted(store: &mut Store, copy: &Path, limits: &Limits) -> Result<(usize, i64, i64)> {
+    let archived_rows = store
+        .archive_cold_events(limits)
+        .context("archiving cold events before compacting")?
+        .rows;
+    let auto_vacuum_before: i64 = store
+        .conn
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+    let user_version: i64 = store
+        .conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    // `VACUUM INTO` writes the copy with the mode set here, not the store's.
+    store
+        .conn
+        .pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    store
+        .conn
+        .execute(
+            "VACUUM INTO ?1",
+            [copy.to_str().context("the store's path is not UTF-8")?],
+        )
+        .with_context(|| format!("VACUUM INTO {}", copy.display()))?;
+    Ok((archived_rows, auto_vacuum_before, user_version))
+}
+
+/// Checks the compacted copy at `path`: whole, reclaiming incrementally, and
+/// at the store's `user_version`.
+fn check_compacted(path: &Path, user_version: i64) -> Result<()> {
+    let conn = Connection::open(path)
+        .with_context(|| format!("opening the compacted copy {}", path.display()))?;
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+    ensure!(
+        mode == 2,
+        "the compacted copy {} has auto_vacuum = {mode}, not INCREMENTAL (2)",
+        path.display()
+    );
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    ensure!(
+        version == user_version,
+        "the compacted copy {} has user_version {version}, not the store's {user_version}",
+        path.display()
+    );
+    let problems: Vec<String> = conn
+        .prepare("PRAGMA integrity_check")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    ensure!(
+        problems == ["ok"],
+        "the compacted copy {} failed PRAGMA integrity_check: {}",
+        path.display(),
+        problems.join("; ")
+    );
+    Ok(())
+}
+
+/// Removes the file it names, in the directory it resolved, when dropped,
+/// unless disarmed.
+struct RemoveOnDrop(Option<(crate::reset_fs::Owned, PathBuf)>);
+
+impl RemoveOnDrop {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some((owned, path)) = self.0.take()
+            && let Err(error) = crate::reset_fs::remove_owned(&owned, &path)
+        {
+            warn!(
+                error = format!("{error:#}"),
+                "removing a partial compacted store"
+            );
+        }
+    }
+}
+
+/// What [`rehydrate_store`] did.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rehydrated {
+    pub restored: usize,
+    pub user_version: i64,
+}
+
+/// Puts every archived event of the stopped store at `root` back into its
+/// `events` ([`Store::rehydrate_cold_events`]), so a build from before the
+/// archive opens it again. Fails, after putting back what it could, while
+/// segments of deleted threads wait for the daemon to purge them, since
+/// they keep the store fenced. `lock` is the store's lock, which the caller
+/// holds throughout.
+pub fn rehydrate_store(root: &Path, lock: &StoreLock) -> Result<Rehydrated> {
+    let mut store = Store::open_locked(root, lock.clone())
+        .with_context(|| format!("opening the store in {}", root.display()))?;
+    let rehydrated = rehydrate_and_count(&mut store);
+    store.checkpoint_for_shutdown();
+    drop(store);
+    let (restored, left, user_version) = rehydrated?;
+    ensure!(
+        left == 0,
+        "put back {restored} archived events, but {left} archived segments of deleted threads remain until River Pilot purges them and keep the store at user_version {user_version}; start River Pilot once, then run rehydrate-events again"
+    );
+    if user_version >= 4 {
+        warn!(
+            user_version,
+            "every archived event is back, but other data keeps the store at a user_version that builds from before the archive refuse"
+        );
+    }
+    Ok(Rehydrated {
+        restored,
+        user_version,
+    })
+}
+
+/// Puts `store`'s archived events back. Returns the rows put back, the
+/// segments left and the store's `user_version`.
+fn rehydrate_and_count(store: &mut Store) -> Result<(usize, i64, i64)> {
+    let restored = store.rehydrate_cold_events()?;
+    let left: i64 =
+        store
+            .conn
+            .query_row("SELECT count(*) FROM events_archive_segments", [], |row| {
+                row.get(0)
+            })?;
+    let user_version: i64 = store
+        .conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok((restored, left, user_version))
+}
 
 /// Puts every archived event of `copy`, a snapshot's copy of a store, back
 /// into its `events` and forgets the segments there, so the copy holds every

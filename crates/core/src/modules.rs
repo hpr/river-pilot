@@ -834,7 +834,7 @@ pub(crate) fn on_event(core: &Core, name: &str, payload: &Value) {
 }
 
 pub(crate) fn on_user_alert(core: &Core, alert: &UserAlert<'_>) {
-    for module in registered_modules() {
+    for module in registered_modules_for_host(Some(&core.state.host)) {
         module.on_user_alert(core, alert);
     }
 }

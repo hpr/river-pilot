@@ -45,7 +45,7 @@ pub mod steps;
 pub mod swap_guard;
 #[cfg(test)]
 mod swap_guard_tests;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod unstarted;
 
 pub use cli::main;

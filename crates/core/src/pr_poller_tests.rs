@@ -1745,3 +1745,53 @@ async fn failed_merge_publish_does_not_advance_caller_baseline() {
         serde_json::json!(["review_changed", "new_comments"])
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rate_limited_required_checks_lookup_returns_pr_snapshot_and_backs_off() {
+    // Every poll returns a fresh, changing GraphQL PR snapshot while its extra
+    // `required_checks` lookup fails with a REST rate-limit error. Even though
+    // the PR changes on every poll, the poller must still return the snapshot
+    // AND apply exponential backoff instead of hammering the refused endpoint
+    // every `timing.base` (40ms).
+    let replies: Vec<Reply> = (0..12)
+        .map(|i| {
+            let mut snap = crate::pr_tests::snapshot();
+            snap.url = URL.to_owned();
+            snap.head = format!("head-{i:08}");
+            snap.required_checks_error =
+                Some("reading the rulesets: gh: API rate limit exceeded (HTTP 403)".into());
+            reply_snapshot(snap)
+        })
+        .collect();
+    let fake = Fake::new(replies, quota(5000, Duration::from_secs(3600)));
+    let pollers = fake.pollers();
+
+    // First read succeeds and returns the PR snapshot with its unknown-checks note.
+    let current = pollers
+        .current("/tmp", URL, Duration::from_secs(5))
+        .await
+        .expect("degraded required-checks lookup must still return the PR snapshot");
+    assert!(current.snapshot.required_checks_error.is_some());
+    let before_watch = fake.reads();
+
+    // Watching for an unmet event over 1s must back off (40ms * 2^failures ->
+    // 80ms, 160ms, capped at error_max=200ms -> ~6 polls in 1s), NOT ~25 polls
+    // at 40ms even though `head` changes on every poll.
+    let result = pollers
+        .watch(
+            "/tmp",
+            URL,
+            &[Event::Closed],
+            Duration::from_millis(1000),
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["timedOut"], true);
+    let watch_polls = fake.reads() - before_watch;
+    assert!(
+        watch_polls <= 8,
+        "rate-limited required-checks lookups must back off even on changing PRs (got {watch_polls} watch polls in 1s)"
+    );
+}

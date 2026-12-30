@@ -1113,15 +1113,15 @@ async fn wait_until(
 }
 
 #[derive(Clone, Debug)]
-struct RecordedReq {
-    method: String,
-    path: String,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
+pub(crate) struct RecordedReq {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) body: Vec<u8>,
 }
 
 #[derive(Clone)]
-struct MockResp {
+pub(crate) struct MockResp {
     status: u16,
     reason: &'static str,
     headers: Vec<(String, String)>,
@@ -1130,7 +1130,7 @@ struct MockResp {
 }
 
 impl MockResp {
-    fn json(status: u16, val: Value) -> Self {
+    pub(crate) fn json(status: u16, val: Value) -> Self {
         Self {
             status,
             reason: if status < 300 { "OK" } else { "Error" },
@@ -1150,7 +1150,7 @@ impl MockResp {
         }
     }
 
-    fn empty(status: u16) -> Self {
+    pub(crate) fn empty(status: u16) -> Self {
         Self {
             status,
             reason: if status == 204 {
@@ -1164,7 +1164,7 @@ impl MockResp {
         }
     }
 
-    fn redirect(location: String) -> Self {
+    pub(crate) fn redirect(location: String) -> Self {
         Self {
             status: 302,
             reason: "Found",
@@ -1177,21 +1177,27 @@ impl MockResp {
 
 type MockHandler = Arc<dyn Fn(&RecordedReq) -> MockResp + Send + Sync>;
 
-struct MockServer {
-    base_url: String,
+pub(crate) struct MockServer {
+    pub(crate) base_url: String,
     requests: Arc<Mutex<Vec<RecordedReq>>>,
     handler: Arc<Mutex<MockHandler>>,
+    /// The first request that it answers now. Those before it wait.
+    pub(crate) answers_from: tokio::sync::watch::Sender<usize>,
     responded: Arc<Notify>,
     handle: tokio::task::JoinHandle<()>,
 }
 
 impl MockServer {
-    async fn start(handler: impl Fn(&RecordedReq) -> MockResp + Send + Sync + 'static) -> Self {
+    pub(crate) async fn start(
+        handler: impl Fn(&RecordedReq) -> MockResp + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let handler: Arc<Mutex<MockHandler>> = Arc::new(Mutex::new(Arc::new(handler)));
         let responded = Arc::new(Notify::new());
+        let answers_from = tokio::sync::watch::Sender::new(0);
+        let answers_bg = answers_from.clone();
         let reqs_bg = requests.clone();
         let handler_bg = handler.clone();
         let responded_bg = responded.clone();
@@ -1199,12 +1205,20 @@ impl MockServer {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let reqs = reqs_bg.clone();
                 let h = handler_bg.clone();
+                let mut answers = answers_bg.subscribe();
                 let done = responded_bg.clone();
                 tokio::spawn(async move {
                     if let Some(req) = read_http_request(&mut stream).await {
-                        reqs.lock().push(req.clone());
+                        let this = {
+                            let mut reqs = reqs.lock();
+                            reqs.push(req.clone());
+                            reqs.len() - 1
+                        };
                         let f = h.lock().clone();
                         let resp = f(&req);
+                        if answers.wait_for(|from| this >= *from).await.is_err() {
+                            return;
+                        }
                         let _ = write_http_response(&mut stream, &resp).await;
                         let _ = stream.shutdown().await;
                         drop(stream);
@@ -1217,16 +1231,20 @@ impl MockServer {
             base_url: format!("http://127.0.0.1:{port}"),
             requests,
             handler,
+            answers_from,
             responded,
             handle,
         }
     }
 
-    fn set_handler(&self, handler: impl Fn(&RecordedReq) -> MockResp + Send + Sync + 'static) {
+    pub(crate) fn set_handler(
+        &self,
+        handler: impl Fn(&RecordedReq) -> MockResp + Send + Sync + 'static,
+    ) {
         *self.handler.lock() = Arc::new(handler);
     }
 
-    fn requests(&self) -> Vec<RecordedReq> {
+    pub(crate) fn requests(&self) -> Vec<RecordedReq> {
         self.requests.lock().clone()
     }
 }

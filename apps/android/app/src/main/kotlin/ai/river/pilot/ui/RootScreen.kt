@@ -278,6 +278,7 @@ private fun ColumnScope.PairedShell(model: AppModel) {
     var composing by rememberSaveable { mutableStateOf(false) }
     var questions by rememberSaveable { mutableStateOf(false) }
     var selectedRequest by rememberSaveable { mutableStateOf<String?>(null) }
+    var shellGeneration by rememberSaveable { mutableIntStateOf(0) }
     // Search checks the effective computer and current sources before reusing this index.
     var cachedSearchIndex by remember { mutableStateOf<DashboardSearch?>(null) }
 
@@ -290,10 +291,25 @@ private fun ColumnScope.PairedShell(model: AppModel) {
         selectedRequest = null
         questions = false
     }
+    LaunchedEffect(model, model.pendingAlertReset) {
+        if (model.pendingAlertReset) {
+            model.consumeAlertReset()
+            screens.removeState("tab/Threads/$placement/${model.orderingHost}")
+            screens.removeState("tab/Threads/${Placement.Active}/${model.orderingHost}")
+            closeInbox()
+            composing = false
+            placement = Placement.Active
+            shellGeneration += 1
+        }
+    }
     // Keep the tab composed, but release covered draft owners so edits flush to disk.
     val utility = model.showSettings || model.showAddComputer
     val visibleRoute = currentRoute.takeUnless { utility }
     val covered = utility || (questions && currentRoute == null) || model.selectedPR != null
+    BackHandler(enabled = !covered && !composing && visibleRoute == null && model.selectedTab != AppTab.Threads) {
+        // Guard two quick Back presses before recomposition disables this handler; select(Threads) clears its stack.
+        if (model.selectedTab != AppTab.Threads) model.select(AppTab.Threads)
+    }
     Box(Modifier.weight(1f).fillMaxWidth().then(if (covered) Modifier.clearAndSetSemantics {} else Modifier)) {
         ThreadPanes(
             allowSplit = model.selectedTab == AppTab.Threads && (!questions || visibleRoute == null),
@@ -306,19 +322,21 @@ private fun ColumnScope.PairedShell(model: AppModel) {
                     AppTab.PullRequests -> Screen.PullRequests
                     AppTab.Search -> Screen.Search
                 })
-                RootTabsShell(
-                    model = model,
-                    placement = placement,
-                    search = search,
-                    modifier = if (currentRoute == null) motion else Modifier,
-                    onPlacement = { placement = it },
-                    screens = screens,
-                    composing = composing && !utility,
-                    onComposing = { composing = it },
-                    onQuestions = { model.select(model.selectedTab); questions = true },
-                    cachedSearchIndex = cachedSearchIndex,
-                    onCachedSearchIndex = { cachedSearchIndex = it },
-                )
+                key(shellGeneration) {
+                    RootTabsShell(
+                        model = model,
+                        placement = placement,
+                        search = search,
+                        modifier = if (currentRoute == null) motion else Modifier,
+                        onPlacement = { placement = it },
+                        screens = screens,
+                        composing = composing && !utility,
+                        onComposing = { composing = it },
+                        onQuestions = { model.select(model.selectedTab); questions = true },
+                        cachedSearchIndex = cachedSearchIndex,
+                        onCachedSearchIndex = { cachedSearchIndex = it },
+                    )
+                }
             },
             detail = {
                 if (visibleRoute == null) Text(stringResource(R.string.wide_select_thread), color = RiverPilotPalette.muted)

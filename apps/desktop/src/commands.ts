@@ -46,8 +46,6 @@ interface Entry {
 
 const open = ({ thread }: CommandContext) => !!thread;
 const live = ({ thread }: CommandContext) => !!thread && thread.placement !== 'retired';
-const settled = ({ thread }: CommandContext) =>
-  !!thread && thread.status !== 'running' && thread.status !== 'waiting';
 const split = (context: CommandContext) => context.split;
 
 /**
@@ -74,9 +72,9 @@ const ACTIONS: Record<KeyAction, Entry | { omit: string }> = {
   navigate_back: { group: 'Go' },
   navigate_forward: { group: 'Go' },
   model_palette: { group: 'Model', enabled: open },
-  cycle_effort: { group: 'Model', enabled: settled },
-  cycle_context: { group: 'Model', enabled: settled },
-  cycle_favorite_model: { group: 'Model', enabled: settled },
+  cycle_effort: { group: 'Model', enabled: open },
+  cycle_context: { group: 'Model', enabled: open },
+  cycle_favorite_model: { group: 'Model', enabled: open },
   cycle_host: { group: 'Thread', enabled: open },
   focus_composer: { group: 'Thread', enabled: open },
   quote_selection: { omit: 'It quotes the selected text, and opening the palette drops it.' },

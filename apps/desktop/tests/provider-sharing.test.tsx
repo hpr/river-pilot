@@ -285,6 +285,130 @@ it('lets sharing that is on be turned off once the provider no longer offers it'
   expect(group()).toBeNull();
 });
 
+/** Where sharing stands on a plan that records nothing, and after an upgrade, as the service says. */
+const NOTHING_RECORDED = 'Example doesn’t record your conversations on this plan.';
+const TURNED_OFF = 'Turned off when you upgraded. You can turn it back on at any time.';
+/** As the service answers it for a plan that offers no sharing: no words to answer, only its own. */
+const noneOffered = (account: string, overrides: Partial<SharingOffer> = {}) =>
+  offer(account, {
+    offered: false,
+    required: false,
+    title: '',
+    disclosure: '',
+    policyUrl: undefined,
+    notice: NOTHING_RECORDED,
+    ...overrides,
+  });
+
+it('says where sharing stands, with nothing to turn on, on a plan that offers none', async () => {
+  host([noneOffered('plan-disabled', { email: 'person@example.com' })]);
+  await showPrivacy();
+  const shared = group()!;
+  expect(shared.querySelector('h4')?.textContent).toBe('Hosted · person@example.com');
+  expect(shared.querySelector('.sharing-notice')?.textContent).toBe(NOTHING_RECORDED);
+  // Only that: no switch, no disclosure, no button.
+  expect(shared.querySelector('.sharing-provider')?.children).toHaveLength(2);
+  expect(shared.querySelector('input, button, label, a, details')).toBeNull();
+
+  // A provider that says nothing of a plan it offers none on is not shown.
+  host([noneOffered('plan-disabled', { notice: undefined })]);
+  await act(async () => refreshSharing());
+  expect(group()).toBeNull();
+});
+
+it('says an upgrade turned sharing off under the switch, until it is turned on again', async () => {
+  const stopped = offer('plan-optional', {
+    required: false,
+    asked: true,
+    revision: 4,
+    notice: TURNED_OFF,
+    stoppedOnUpgrade: true,
+  });
+  const change = deferred<unknown>();
+  host([stopped], { provider_sharing_set: change.promise });
+  await showPrivacy();
+  const box = () => group()!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  const said = () => group()!.querySelector('.sharing-notice');
+  expect(box().checked).toBe(false);
+  expect(box().disabled).toBe(false);
+  expect(said()?.textContent).toBe(TURNED_OFF);
+  // Right under the switch, above what is shared.
+  expect(box().closest('label')?.nextElementSibling).toBe(said());
+  expect(said()?.nextElementSibling?.className).toContain('sharing-disclosure');
+
+  // Turning it on, it is off no more: the words go with it, and stay gone.
+  await act(async () => box().click());
+  expect(box().checked).toBe(true);
+  expect(said()).toBeNull();
+  await act(async () => {
+    change.resolve({
+      offer: offer('plan-optional', { enabled: true, asked: true, revision: 5 }),
+      changed: false,
+    });
+    await change.promise;
+  });
+  expect(box().checked).toBe(true);
+  expect(said()).toBeNull();
+});
+
+it('says no more that an upgrade turned sharing off once the user has answered', async () => {
+  const stopped = offer('answered-since', { asked: true, revision: 4, notice: TURNED_OFF });
+  host([stopped]);
+  await showPrivacy();
+  const box = () => group()!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  expect(group()!.querySelector('.sharing-notice')?.textContent).toBe(TURNED_OFF);
+  // Each answer is taken, but not read back, and the read it asks for is still on its way.
+  const read = deferred<unknown>();
+  vi.mocked(backend).mockImplementation(async (method: string) =>
+    method === 'provider_sharing' ? read.promise : { offer: null, changed: false },
+  );
+  for (const checked of [true, false]) {
+    await act(async () => box().click());
+    await settle();
+    expect(box().checked).toBe(checked);
+    expect(group()!.querySelector('.sharing-notice')).toBeNull();
+  }
+  await act(async () => {
+    read.resolve(listed([offer('answered-since', { asked: true, revision: 6 })]));
+    await read.promise;
+  });
+  expect(box().checked).toBe(false);
+  expect(group()!.querySelector('.sharing-notice')).toBeNull();
+});
+
+it('shows only where sharing stands once a choice is refused for a plan that offers none', async () => {
+  // Shown before the upgrade, answered after it: the service holds another state now.
+  host([offer('plan-moved')], {
+    provider_sharing_set: { offer: noneOffered('plan-moved', { revision: 2 }), changed: true },
+  });
+  await showPrivacy();
+  await act(async () =>
+    group()!.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click(),
+  );
+  await settle();
+  expect(group()!.querySelector('input')).toBeNull();
+  expect(group()!.querySelector('.sharing-provider')?.lastElementChild?.textContent).toBe(
+    NOTHING_RECORDED,
+  );
+  expect(group()!.querySelector('[role="status"], [role="alert"]')).toBeNull();
+});
+
+it('says where sharing stands on a refusal’s card too, with nothing to turn on', async () => {
+  host([noneOffered('card-disabled')]);
+  await showNotices([
+    {
+      id: 'refused',
+      title: 'Hosted data sharing needed',
+      text: 'Refused.',
+      sharing: 'card-disabled',
+    },
+  ]);
+  await act(async () => button('Review data sharing')!.click());
+  await settle();
+  expect(container.querySelector('.notice-actions')?.textContent).toBe(NOTHING_RECORDED);
+  expect(container.querySelector('.notice-actions input')).toBeNull();
+});
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((settle) => (resolve = settle));

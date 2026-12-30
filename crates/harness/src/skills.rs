@@ -155,15 +155,24 @@ pub fn read(path: &str) -> Result<String> {
     bail!("no built-in skill named {name}")
 }
 
+fn cap_description(raw: &str) -> String {
+    let description = raw.trim();
+    if description.len() <= crate::context::PROJECT_DOC_MAX_BYTES {
+        return description.to_owned();
+    }
+    format!(
+        "{} [... truncated to the {} byte skill description limit ...]",
+        crate::context::truncate_bytes(description, crate::context::PROJECT_DOC_MAX_BYTES),
+        crate::context::PROJECT_DOC_MAX_BYTES
+    )
+}
+
 fn compiled(name: &str, content: &str) -> Result<Skill> {
+    let header = frontmatter(content).with_context(|| format!("parsing built-in skill {name}"))?;
     Ok(Skill {
         name: name.to_owned(),
         path: format!("{BUILTIN_PREFIX}{name}"),
-        description: frontmatter(content)
-            .with_context(|| format!("parsing built-in skill {name}"))?
-            .description
-            .trim()
-            .to_owned(),
+        description: cap_description(&header.description),
     })
 }
 
@@ -371,7 +380,7 @@ fn discover_with(
             };
             let fallback = entry.file_name().to_string_lossy().into_owned();
             let name = header.name.unwrap_or(fallback);
-            let description = header.description.trim().to_owned();
+            let description = cap_description(&header.description);
             let path = canonical_skill.to_string_lossy().into_owned();
             skills.entry(name.clone()).or_insert(Skill {
                 name,
@@ -1689,6 +1698,51 @@ mod tests {
         assert!(
             !is_trusted_dir(&junction),
             "world-writable junction to private target must be rejected"
+        );
+    }
+
+    #[test]
+    fn oversized_skill_description_is_truncated_with_visible_note() {
+        let limit = crate::context::PROJECT_DOC_MAX_BYTES;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let exact_dir = root.join(".agents/skills/exact-skill");
+        let huge_dir = root.join(".agents/skills/huge-skill");
+        fs_err::create_dir_all(&exact_dir).unwrap();
+        fs_err::create_dir_all(&huge_dir).unwrap();
+
+        let exact = "x".repeat(limit);
+        fs_err::write(
+            exact_dir.join("SKILL.md"),
+            format!("---\nname: exact-skill\ndescription: {exact}\n---\nbody\n"),
+        )
+        .unwrap();
+
+        // Put a multi-byte UTF-8 character across the 32 KiB boundary to verify safe slicing.
+        let oversized = format!("{}{}", "a".repeat(limit - 1), "é".repeat(512));
+        assert!(oversized.len() > limit);
+        fs_err::write(
+            huge_dir.join("SKILL.md"),
+            format!("---\nname: huge-skill\ndescription: {oversized}\n---\nbody\n"),
+        )
+        .unwrap();
+
+        let (found, invalid) = discover(&[], root).unwrap();
+        assert!(invalid.is_empty(), "{invalid:?}");
+        let exact_skill = found.iter().find(|s| s.name == "exact-skill").unwrap();
+        assert_eq!(exact_skill.description, exact);
+
+        let huge_skill = found.iter().find(|s| s.name == "huge-skill").unwrap();
+        assert!(
+            huge_skill.description.contains("truncated")
+                && huge_skill.description.contains(&limit.to_string()),
+            "oversized skill description must carry a visible truncation note: {:?}",
+            &huge_skill.description[huge_skill.description.len().saturating_sub(120)..]
+        );
+        assert!(
+            huge_skill.description.len() <= limit + 128,
+            "capped description should stay near the {limit} byte cap, got {}",
+            huge_skill.description.len()
         );
     }
 }

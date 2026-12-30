@@ -56,7 +56,8 @@ sealed interface RiverPilotAddress {
     /**
      * A River Pilot's Iroh endpoint, as river-pilot-mobile-ffi's `DaemonAddress` names it: its
      * endpoint id, the relays and lookup it uses, and the addresses (`ip:port`) to try directly.
-     * None of it is secret; the endpoint id is verified in the handshake.
+     * None of it is secret, but for a relay's path in a pairing link: that can be a pass, which
+     * lets one new phone through the relay. The endpoint id is verified in the handshake.
      */
     data class Iroh(
         val endpointId: String,
@@ -71,6 +72,10 @@ sealed interface RiverPilotAddress {
                 put("lookup", lookup.saved)
                 put("addrs", buildJsonArray { addrs.forEach { add(JsonPrimitive(it)) } })
             }
+
+        /** Only counts the relays, so logging an address never gives a pass away. */
+        override fun toString(): String =
+            "Iroh(endpointId=$endpointId, relays=${relays.size}, lookup=$lookup, addrs=$addrs)"
 
         companion object {
             fun from(json: JsonElement): Iroh? =

@@ -30,9 +30,26 @@ impl Events for Silent {
     }
 }
 
+/// The sign-in changes the windows hear of.
+#[derive(Default)]
+struct Heard(parking_lot::Mutex<Vec<Value>>);
+
+impl Events for Heard {
+    fn emit(&self, name: &str, payload: Value) -> Result<()> {
+        if name == "river-pilot-sign-in" {
+            self.0.lock().push(payload);
+        }
+        Ok(())
+    }
+}
+
 /// A core with its data in `root`, set up with `stand`'s providers and its
 /// sign-in, signed in there.
 async fn signed_in_core(stand: &Stand, root: &Path) -> Core {
+    signed_in_core_with(stand, root, Arc::new(Silent)).await
+}
+
+async fn signed_in_core_with(stand: &Stand, root: &Path, events: Arc<dyn Events>) -> Core {
     signed_in_as(stand, root, &stand.preset.sign_in).await;
     let config = Config {
         providers: stand.preset.providers.clone(),
@@ -49,7 +66,7 @@ async fn signed_in_core(stand: &Stand, root: &Path) -> Core {
         version: "test".into(),
     };
     let state = Arc::new(State::new(install, Store::open(root).unwrap(), config, None).unwrap());
-    Core::new(state, Arc::new(Silent), Arc::new(NoopPlatform))
+    Core::new(state, events, Arc::new(NoopPlatform))
 }
 
 /// `set_in`, as the window answers the state it shows: the one held, for
@@ -281,6 +298,57 @@ async fn an_offer_is_the_service_s_words_and_off_until_turned_on() {
     assert_eq!(stand.service.lock().sharing_puts.len(), puts);
 }
 
+/// Whether the account shares, and whose it is, can change the terms its
+/// models are offered on (`ModelOffer`). An answer the service took drops the
+/// kept listing and tells every window, one it refused does neither, and
+/// another sign-in never gets the last one's listing.
+#[tokio::test]
+async fn another_answer_or_sign_in_lists_the_account_s_models_again() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let stand = stand().await;
+    let presets = [stand.preset.clone()];
+    let heard = Arc::new(Heard::default());
+    let core = signed_in_core_with(&stand, root.path(), heard.clone()).await;
+    let account = stand.preset.sign_in.clone();
+    stand.service.lock().sharing = Some(offered(json!(1), false));
+    shown(&core, &presets).await;
+    heard.0.lock().clear();
+    let list = async || -> Result<usize> {
+        let config = core.state.config.lock().clone();
+        let list = crate::app::models(&config, &core.state.catalog, false).await?;
+        assert_eq!(list["errors"], json!([]));
+        let service = stand.service.lock();
+        Ok(service
+            .hits
+            .iter()
+            .filter(|hit| hit.ends_with("/models"))
+            .count())
+    };
+    let first = list().await?;
+    assert!(first > 0);
+    assert_eq!(list().await?, first, "kept");
+    assert_eq!(
+        respond(&core, &presets, &account, true, json!(0)).await?["changed"],
+        true
+    );
+    assert_eq!(list().await?, first, "kept after a refusal");
+    assert!(heard.0.lock().is_empty());
+    respond(&core, &presets, &account, true, json!(1)).await?;
+    let sign_in = core.state.sharing.get(&account).unwrap().sign_in;
+    assert_eq!(
+        *heard.0.lock(),
+        [json!({"account": account, "signIn": sign_in, "ready": true})]
+    );
+    assert_eq!(list().await?, first * 2, "listed again");
+    assert_eq!(list().await?, first * 2, "and kept");
+    let session = core.state.sign_ins.get(&account)?;
+    session.sign_out().await?;
+    crate::first_run_tests::sign_in_with(&stand, &session).await;
+    assert_eq!(list().await?, first * 3, "listed for the new sign-in");
+    assert_eq!(list().await?, first * 3, "and kept");
+    Ok(())
+}
+
 /// The offer a service promotes with its sharing reaches the window as the
 /// service words it, and nothing does while the service sends none, or one
 /// that names no model or has no title.
@@ -324,6 +392,87 @@ async fn a_promotion_is_the_service_s_own_and_absent_when_it_sends_none() {
                 .is_none()
         );
     }
+}
+
+/// Where sharing stands after an upgrade reaches the window in the service's
+/// words, also from a plan that offers no sharing at all, whose state would
+/// otherwise say nothing. A service from before it said so says neither.
+#[tokio::test]
+async fn where_sharing_stands_reaches_the_window_in_the_service_s_words() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let stand = stand().await;
+    let presets = [stand.preset.clone()];
+    let core = signed_in_core(&stand, root.path()).await;
+    let read = async |answer: Value| -> Result<Value> {
+        stand.service.lock().sharing = Some(answer);
+        let offers = offers_in(&core, &presets).await.offers;
+        assert_eq!(offers.len(), 1);
+        Ok(serde_json::to_value(&offers[0])?)
+    };
+
+    // A plan that records nothing: no words to answer, only where it stands.
+    let recorded = "Example doesn’t record your conversations on this plan.";
+    let window = read(json!({
+        "offered": false,
+        "required": false,
+        "enabled": false,
+        "version": 3,
+        "revision": 4,
+        "notice": format!("  {recorded} "),
+    }))
+    .await?;
+    assert_eq!(window["offered"], false);
+    assert_eq!(window["enabled"], false);
+    assert_eq!(window["required"], false);
+    assert_eq!(window["notice"], recorded);
+    assert_eq!(window["stoppedOnUpgrade"], false);
+
+    // A plan where sharing is a choice, turned off by the upgrade.
+    let turned_off = "Turned off when you upgraded. You can turn it back on at any time.";
+    let mut optional = offered(json!(3), false);
+    optional["required"] = json!(false);
+    optional["revision"] = json!(5);
+    optional["notice"] = json!(turned_off);
+    optional["stopped_on_upgrade"] = json!(true);
+    let window = read(optional.clone()).await?;
+    assert_eq!(window["offered"], true);
+    assert_eq!(window["enabled"], false);
+    assert_eq!(window["notice"], turned_off);
+    assert_eq!(window["stoppedOnUpgrade"], true);
+
+    // Turning it on answers the state as the service then holds it.
+    stand.service.lock().sharing_answer = Some((200, Vec::new(), {
+        let mut on = offered(json!(3), true);
+        on["revision"] = json!(6);
+        on
+    }));
+    let answer = respond(&core, &presets, &stand.preset.sign_in, true, json!(3)).await?;
+    assert_eq!(answer["offer"]["enabled"], true);
+    assert!(answer["offer"].get("notice").is_none());
+    assert_eq!(answer["offer"]["stoppedOnUpgrade"], false);
+    stand.service.lock().sharing_answer = None;
+
+    // A blank one, none, or malformed/null wire values never drop the offer.
+    for (notice, stopped) in [
+        (None, None),
+        (Some(Value::Null), Some(Value::Null)),
+        (Some(json!("  ")), Some(json!("yes"))),
+        (Some(json!(123)), Some(json!(42))),
+    ] {
+        let mut older = offered(json!(3), false);
+        older["revision"] = json!(7);
+        if let Some(notice) = notice {
+            older["notice"] = notice;
+        }
+        if let Some(stopped) = stopped {
+            older["stopped_on_upgrade"] = stopped;
+        }
+        let window = read(older).await?;
+        assert!(window.get("notice").is_none(), "{window}");
+        assert_eq!(window["stoppedOnUpgrade"], false);
+        assert_eq!(window["offered"], true);
+    }
+    Ok(())
 }
 
 #[tokio::test]

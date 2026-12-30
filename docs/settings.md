@@ -20,6 +20,7 @@ after a rollback.
 | File | What it holds |
 | --- | --- |
 | `config.toml` | Providers, the default model and effort, the default working folder, `[harness]` and other core settings ([Connect a model](providers.md)) |
+| `api-keys/provider-headers.toml` | Fixed custom request headers for custom providers ([Custom request headers](providers.md#custom-request-headers)) |
 | `hosts.toml` | The hosts this one links to, and the default host ([Hosts](hosts.md)) |
 | `iroh-hosts.toml` | Opt-in host-to-host SSH routes over Iroh and inbound allowed computers ([Reaching hosts over Iroh](hosts.md#reaching-hosts-over-iroh)) |
 | `shared-hosts.toml` | The hosts that are shared daemons, kept out of `hosts.toml` so that an older River Pilot, which reads only that file, never links to one as a trusted host |
@@ -30,6 +31,7 @@ after a rollback.
 | `phones.toml` | Whether phones may connect, and where ([Phones](phones.md)) |
 | `updates.toml` | Automatic update checks ([Privacy](privacy.md)) |
 | `send-after-turn.toml` | Send after the turn ([Using River Pilot](using-river-pilot.md#send-after-the-turn)) |
+| `background-replies.toml` | Folding persistent threads' replies to events ([Persistent threads' replies to events](#persistent-threads-replies-to-events)) |
 | `chat.toml`, `chat-direction.toml`, `chat-tables.toml`, `title-bar.toml`, `sidebar.toml`, `sidebar-tabs.toml` | Chat text size, chat text direction, full-width tables, the warp in the title bar, folding idle threads in the thread list, the Needs you tab ([Appearance](appearance.md#chat-text-direction), [Split view](using-river-pilot.md#split-view)) |
 | `status-bar.toml` | Which widgets the status bar shows, and where ([Appearance](appearance.md#status-bar-widgets)) |
 | `web-links.toml` | Whether a web link you open goes to your default browser instead of a browser tab ([Web links](#web-links)) |
@@ -71,6 +73,43 @@ graphical session the window runs in, not to a daemon under `systemd --user`.
 A lock that systemd refuses is reported once in the log and not retried. The
 window holds one only for a daemon that sends it its state as it attaches
 (the `keep_awake_state` capability); against an older daemon it holds none.
+
+## Persistent threads' replies to events
+
+A persistent thread, such as a Chief of Staff or a warp captain, wakes on
+every peer event, watch digest and tick, and most of those turns end with a
+short reply that says nothing needs you. **Settings → Agent → Messages → Fold
+persistent threads' replies to events** (off by default) folds what such a
+thread writes into that turn's work, the collapsed block you can open, instead
+of showing it as a message. The choice is `fold` in `background-replies.toml`:
+
+```toml
+fold = true
+```
+
+River Pilot decides from what started the turn, never from what the reply
+says. A turn folds when no input from you has reached the thread since its
+last turn ended: only peer events and watch digests, requests and answers from
+other threads, safety-net ticks and restart notices. Anything from you brings
+the rest of the turn back: a message, an answer, a page reply, a reminder or a
+resume. These always show:
+
+- messages the thread sends with `notify_user`, its questions and approvals,
+  and Needs-you items;
+- what it writes after you send it a message or answer its question, in the
+  same turn;
+- every thread that is not persistent.
+
+A folded reply is never the answer to your request, so it does not count in
+the thread's Answers tab. Idle on a persistent thread never alerts or marks
+the thread unread either way ([Persistent threads](agents.md#persistent-threads));
+`notify_user` still does.
+
+The host that runs the thread decides, from its own `background-replies.toml`,
+as each reply is written: turning the setting on or off applies to new
+replies, and folded ones stay folded. Every window and phone app shows a
+folded reply in the turn's work, an older one included. A desktop attached to
+a daemon from before this setting does not offer it.
 
 ## Web links
 

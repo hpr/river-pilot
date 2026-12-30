@@ -1,7 +1,7 @@
-import { listen } from '@tauri-apps/api/event';
 import keybindings from './keybindings.json';
 import { send } from './keys';
 import type { KeyAction } from './types';
+import { listenHere } from './windowEvents';
 
 /**
  * Runs the shortcut actions the menu bar sends. An item of the View and Go
@@ -9,7 +9,7 @@ import type { KeyAction } from './types';
  * action's shortcut does.
  */
 export function attachMenuBar() {
-  const listener = listen<string>('river-pilot-menu-action', ({ payload }) => {
+  const listener = listenHere<string>('river-pilot-menu-action', ({ payload }) => {
     // The handler that runs the action reports it, as started from the menu.
     if (payload in keybindings) send(payload as KeyAction);
   });

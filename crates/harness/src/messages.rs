@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Instant,
 };
@@ -21,12 +21,13 @@ use tracing::warn;
 
 use crate::{
     backoff::BusyScope,
-    context::RUNNING_PLACEHOLDER,
+    context::{RUNNING_PLACEHOLDER, is_running_placeholder},
     dialect::Dialect,
     item::{
         Content, FunctionCall, FunctionCallOutput, FunctionCallTag, Item, Message, MessageTag,
         Reasoning, ReasoningSource, ReasoningTag, Role,
     },
+    request_body::RequestBody,
     responses::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
         PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
@@ -54,7 +55,10 @@ fn cache_breakpoint() -> Value {
 /// by the result on a later call, so a cache breakpoint on it could never be
 /// matched again.
 fn is_placeholder(block: &Value) -> bool {
-    block["type"] == "tool_result" && block["content"] == RUNNING_PLACEHOLDER
+    block["type"] == "tool_result"
+        && block["content"]
+            .as_str()
+            .is_some_and(is_running_placeholder)
 }
 
 /// Marks the settled end of each of the last two user messages: the block
@@ -150,6 +154,15 @@ pub fn messages(items: &[Item]) -> Vec<Value> {
         _ => messages.push((role.to_owned(), vec![block])),
     };
     let mut open_tool_uses: Vec<String> = Vec::new();
+    let placeholders: HashMap<&str, &str> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::FunctionCallOutput(output) if is_running_placeholder(&output.output) => {
+                Some((output.call_id.as_str(), output.output.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
     let mut response: Option<&str> = None;
     let mut index = 0;
     while index < items.len() {
@@ -167,9 +180,13 @@ pub fn messages(items: &[Item]) -> Vec<Value> {
                     );
                 }
                 for call_id in open_tool_uses.drain(..) {
+                    let content = placeholders
+                        .get(call_id.as_str())
+                        .copied()
+                        .unwrap_or(RUNNING_PLACEHOLDER);
                     push(
                         "user",
-                        json!({"type":"tool_result","tool_use_id":call_id,"content":RUNNING_PLACEHOLDER,"is_error":false}),
+                        json!({"type":"tool_result","tool_use_id":call_id,"content":content,"is_error":false}),
                         &mut messages,
                     );
                 }
@@ -189,7 +206,7 @@ pub fn messages(items: &[Item]) -> Vec<Value> {
             let mut answered: HashSet<&str> = HashSet::new();
             let mut cursor = index;
             while let Some(Item::FunctionCallOutput(output)) = items.get(cursor) {
-                if output.output != RUNNING_PLACEHOLDER {
+                if !is_running_placeholder(&output.output) {
                     if open_tool_uses.contains(&output.call_id) {
                         push(
                             "user",
@@ -205,9 +222,13 @@ pub fn messages(items: &[Item]) -> Vec<Value> {
             }
             for call_id in open_tool_uses.drain(..) {
                 if !answered.contains(call_id.as_str()) {
+                    let content = placeholders
+                        .get(call_id.as_str())
+                        .copied()
+                        .unwrap_or(RUNNING_PLACEHOLDER);
                     push(
                         "user",
-                        json!({"type":"tool_result","tool_use_id":call_id,"content":RUNNING_PLACEHOLDER,"is_error":false}),
+                        json!({"type":"tool_result","tool_use_id":call_id,"content":content,"is_error":false}),
                         &mut messages,
                     );
                 }
@@ -246,7 +267,7 @@ pub fn messages(items: &[Item]) -> Vec<Value> {
                 open_tool_uses.push(call.call_id.clone());
             }
             Item::FunctionCallOutput(output) => {
-                if output.output != RUNNING_PLACEHOLDER {
+                if !is_running_placeholder(&output.output) {
                     push("user", late_result(&calls, output), &mut messages);
                 }
             }
@@ -259,9 +280,13 @@ pub fn messages(items: &[Item]) -> Vec<Value> {
         index += 1;
     }
     for call_id in open_tool_uses {
+        let content = placeholders
+            .get(call_id.as_str())
+            .copied()
+            .unwrap_or(RUNNING_PLACEHOLDER);
         push(
             "user",
-            json!({"type":"tool_result","tool_use_id":call_id,"content":RUNNING_PLACEHOLDER,"is_error":false}),
+            json!({"type":"tool_result","tool_use_id":call_id,"content":content,"is_error":false}),
             &mut messages,
         );
     }
@@ -796,52 +821,6 @@ fn without_images(request: &Request, through: usize) -> Request {
     }
 }
 
-/// A request body with images on its way out, sent in pieces so that a
-/// failure can tell an upload that had not finished from an endpoint that
-/// was slow to answer.
-pub(crate) struct Upload {
-    pub(crate) size: usize,
-    pub(crate) images: usize,
-    /// How much of the body the connection has taken so far.
-    pub(crate) handed_over: Arc<AtomicUsize>,
-}
-
-impl Upload {
-    const PIECE: usize = 1 << 16;
-
-    /// `bytes` as a body that counts each piece the connection takes. A body
-    /// made again, as after a refreshed sign-in, counts from nothing.
-    pub(crate) fn body(&self, bytes: Arc<[u8]>) -> reqwest::Body {
-        self.handed_over.store(0, Ordering::Relaxed);
-        let handed_over = self.handed_over.clone();
-        let pieces = (0..bytes.len()).step_by(Self::PIECE).map(move |start| {
-            let end = (start + Self::PIECE).min(bytes.len());
-            handed_over.store(end, Ordering::Relaxed);
-            Ok::<_, std::convert::Infallible>(bytes[start..end].to_vec())
-        });
-        reqwest::Body::wrap_stream(futures_util::stream::iter(pieces))
-    }
-
-    pub(crate) fn unfinished(&self) -> bool {
-        self.handed_over.load(Ordering::Relaxed) < self.size
-    }
-}
-
-impl std::fmt::Display for Upload {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let megabytes = |bytes: usize| bytes as f64 / 1e6;
-        write!(f, "a {:.1} MB request with ", megabytes(self.size))?;
-        match self.images {
-            1 => write!(f, "1 image")?,
-            count => write!(f, "{count} images")?,
-        }
-        match self.handed_over.load(Ordering::Relaxed) {
-            sent if sent < self.size => write!(f, ", {:.1} MB of it sent", megabytes(sent)),
-            _ => write!(f, ", all of it sent"),
-        }
-    }
-}
-
 fn image_blocks(body: &Value) -> usize {
     body["messages"]
         .as_array()
@@ -880,6 +859,14 @@ impl MessagesClient {
             backoff: None,
             provider_name: None,
         })
+    }
+
+    pub fn with_extra_headers<'a>(
+        mut self,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self> {
+        self.authorizer = self.authorizer.with_extra_headers(headers)?;
+        Ok(self)
     }
 
     pub fn with_header(mut self, header: Option<&str>) -> Result<Self> {
@@ -959,7 +946,7 @@ impl MessagesClient {
         self.authorizer.endpoint()
     }
 
-    /// Sends `body`. A body with images goes out in pieces (`Upload`).
+    /// Sends `body`. A body with images goes out in pieces (`RequestBody`).
     /// `stalled` is set when part of such a body was still unsent as the idle
     /// timeout passed or as the endpoint answered 408: the request is too
     /// large to send in time. A reply that is slow after the whole request
@@ -972,49 +959,28 @@ impl MessagesClient {
         resends: Option<&AtomicU32>,
     ) -> Result<SentResponse, RequestError> {
         let url = self.endpoint().url("messages");
-        let upload = match image_blocks(body) {
-            0 => None,
-            images => {
-                let bytes: Arc<[u8]> = serde_json::to_vec(body)
-                    .map_err(|error| {
-                        RequestError::Terminal(format!("encoding the request: {error}"))
-                    })?
-                    .into();
-                let upload = Upload {
-                    size: bytes.len(),
-                    images,
-                    handed_over: Arc::default(),
-                };
-                Some((upload, bytes))
-            }
-        };
+        let outgoing = RequestBody::new(body, image_blocks(body), &self.dialect).await?;
+        let upload = outgoing.upload();
         let started = Instant::now();
         let build = |http: &reqwest::Client| {
             let request = http
                 .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .headers(self.headers.clone());
-            match &upload {
-                // Sent again after a refreshed sign-in, the body
-                // starts over, and so does its count of what went out.
-                Some((upload, bytes)) => request
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .header(reqwest::header::CONTENT_LENGTH, upload.size)
-                    .body(upload.body(Arc::clone(bytes))),
-                None => request.json(body),
-            }
+            outgoing.attach(request)
         };
         // A one-shot request (a next-message preview, which carries no
         // images) is sent once: a rejected sign-in is not refreshed for it.
-        let send = async {
+        let send = outgoing.deliver(|| async {
             if one_shot {
-                self.authorizer.send_once("messages", build).await
+                self.authorizer.send_once("messages", &build).await
             } else {
                 self.authorizer
                     .send_described(
-                        build,
-                        |error| match &upload {
-                            Some((upload, _)) if error.is_timeout() && !error.is_connect() => {
+                        &build,
+                        |error| match upload {
+                            Some(upload) if error.is_timeout() && !error.is_connect() => {
                                 stalled.store(upload.unfinished(), Ordering::Relaxed);
                                 format!(
                                     "request to messages failed: no reply began within {}s of sending {upload}",
@@ -1027,12 +993,12 @@ impl MessagesClient {
                     )
                     .await
             }
-        };
+        });
         let sent = tokio::time::timeout(self.retry.first_event_timeout, send)
             .await
             .map_err(|_| {
-                let message = match &upload {
-                    Some((upload, _)) => {
+                let message = match upload {
+                    Some(upload) => {
                         stalled.store(upload.unfinished(), Ordering::Relaxed);
                         format!(
                             "request to messages failed: no reply began within {:?} of sending {upload}",
@@ -1060,8 +1026,8 @@ impl MessagesClient {
             return Err(RequestError::Terminal(format!("HTTP {status}")));
         }
         let mut upload_stalled = false;
-        let late = match &upload {
-            Some((upload, _)) if status == reqwest::StatusCode::REQUEST_TIMEOUT => {
+        let late = match upload {
+            Some(upload) if status == reqwest::StatusCode::REQUEST_TIMEOUT => {
                 upload_stalled = upload.unfinished();
                 stalled.store(upload_stalled, Ordering::Relaxed);
                 format!(" (sending {upload})")
@@ -1120,7 +1086,7 @@ impl MessagesClient {
     pub async fn models(&self) -> Result<Vec<ModelEntry>> {
         let url = self.endpoint().url("models?limit=1000");
         let betas = self.dialect.betas.join(",");
-        crate::auth::list_models(&self.authorizer, &url, |http| {
+        crate::auth::list_models(&self.authorizer, &url, None, |http| {
             let request = http
                 .get(&url)
                 .header("anthropic-version", ANTHROPIC_VERSION);
@@ -2164,6 +2130,69 @@ mod tests {
             late.contains("`bash` call slow") && late.contains(r#""command":"ls""#),
             "a late result names the call it answers: {late}"
         );
+    }
+
+    #[test]
+    fn enriched_running_placeholder_deduplicates_and_skips_cache_breakpoint() {
+        let enriched = crate::context::running_placeholder("slow", Some("Long build"));
+        let items = vec![
+            Item::user_text("Start"),
+            call("slow"),
+            output("slow", &enriched),
+            output("slow", "real result"),
+        ];
+        let wire = messages(&items);
+        let results: Vec<&Value> = wire[2]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == "tool_result" && b["tool_use_id"] == "slow")
+            .collect();
+        assert_eq!(
+            results.len(),
+            1,
+            "must emit exactly one tool_result: {wire:?}"
+        );
+        assert_eq!(results[0]["content"], "real result");
+
+        let only_enriched = body(&Request {
+            model: "claude-test".into(),
+            instructions: "Stable".into(),
+            input: vec![
+                Item::user_text("Start"),
+                call("slow"),
+                output("slow", &enriched),
+            ],
+            tools: Vec::new(),
+            effort: None,
+            thread: Some("t".into()),
+            tools_read_only: false,
+            force_tools_none: false,
+            web_search: None,
+        })
+        .unwrap();
+        assert_eq!(
+            only_enriched["messages"][2]["content"][0]["content"],
+            enriched
+        );
+        let marks = breakpoints(&only_enriched);
+        assert_eq!(marks.len(), 1, "{only_enriched:#}");
+        assert_eq!(marks[0].2["text"], "Start");
+
+        let steered = messages(&[
+            Item::user_text("Start"),
+            call("slow"),
+            Item::user_text("change course"),
+            output("slow", &enriched),
+        ]);
+        let steered_results: Vec<&Value> = steered[2]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == "tool_result" && b["tool_use_id"] == "slow")
+            .collect();
+        assert_eq!(steered_results.len(), 1, "{steered:?}");
+        assert_eq!(steered_results[0]["content"], enriched);
     }
 
     #[test]
@@ -3291,26 +3320,24 @@ mod tests {
         (result, reasons)
     }
 
-    #[test]
-    fn a_body_made_again_counts_what_it_sends_from_nothing() {
-        let bytes: Arc<[u8]> = vec![0_u8; 3 * Upload::PIECE].into();
-        let upload = Upload {
-            size: bytes.len(),
-            images: 1,
-            handed_over: Arc::default(),
-        };
-        // The first attempt went out whole before its sign-in was refused.
-        upload.handed_over.store(bytes.len(), Ordering::Relaxed);
-        assert!(!upload.unfinished());
-        let _again = upload.body(bytes);
-        assert!(upload.unfinished(), "{upload}");
-    }
-
     #[tokio::test]
     async fn a_request_too_large_to_send_in_time_is_sent_again_without_its_images() {
-        for stall in [Reply::Silent, Reply::Late] {
+        for (stall, compressed) in [
+            (Reply::Silent, false),
+            (Reply::Late, false),
+            (Reply::Silent, true),
+            (Reply::Late, true),
+        ] {
             let mock = endpoint(vec![stall, Reply::Answer]).await;
-            let client = MessagesClient::new(mock.endpoint, patient()).unwrap();
+            let zstd = crate::request_body::ZstdRequests::default();
+            zstd.set(compressed);
+            let client = MessagesClient::new(mock.endpoint, patient())
+                .unwrap()
+                .with_dialect(Dialect {
+                    zstd_requests: Some(zstd),
+                    ..Dialect::default()
+                })
+                .unwrap();
             let request = asking(vec![too_large("Look")]);
             let (result, reasons) = match stall {
                 Reply::Silent => stream_silent(&client, &request, &mock.stalled).await,
@@ -3325,6 +3352,11 @@ mod tests {
                 reasons[0].contains("MB request with 5 images")
                     && reasons[0].contains("MB of it sent")
                     && !reasons[0].contains("Tailscale"),
+                "{reasons:?}"
+            );
+            assert_eq!(
+                reasons[0].contains("MB before compression"),
+                compressed,
                 "{reasons:?}"
             );
         }

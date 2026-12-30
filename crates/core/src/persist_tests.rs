@@ -3008,6 +3008,7 @@ fn harness_allows_silent_notices_but_requires_answers_to_work_requests() -> Resu
                 web_search: None,
                 read_only: false,
                 release_after: None,
+                code_mode: false,
             },
             History::default(),
             client.clone(),

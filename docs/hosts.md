@@ -168,6 +168,15 @@ that path before it switches a host, so fallback keeps working.
   host-key or authentication failure keeps the Iroh path refused with its error
   while the trusted direct SSH path continues to work, until you choose
   **Reconnect** or **Use direct SSH**.
+- **When a computer changes its relays:** each time a link is made, over Iroh or
+  direct SSH, the other computer says which relays it uses now. This one saves
+  them in `iroh-hosts.toml`, in place of the ones before, and uses them from the
+  next connection on. Addresses entered there stay as they are. If two computers
+  share no lookup service and cannot link over direct SSH either, name a new
+  relay or address with
+  `river-pilot daemon hosts enable <host> --endpoint <id> --relay <url>` (or
+  `--addr <ip:port>`). That replaces the whole entry, so name everything it is to
+  hold.
 - **Allowed computers and revocation:** computers allowed to reach this
   machine's SSH server over `river-pilot/ssh/1` are kept in `iroh-hosts.toml`
   beside `hosts.toml` (leaving `hosts.toml` unchanged for rollback safety), and

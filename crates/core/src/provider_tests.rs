@@ -91,6 +91,278 @@ fn a_preset_says_it_is_experimental_only_when_it_is() {
     );
 }
 
+/// A key preset `id`, whose keys start as `prefixes`, a TOML array, says.
+fn keyed(id: &str, prefixes: &str) -> String {
+    format!(
+        "id = \"{id}\"\nname = \"Lab\"\ndescription = \"A lab's models.\"\nconnect = \"key\"\nkeyPrefixes = {prefixes}\n\n[[providers]]\nid = \"{id}\"\napi = \"chat\"\nbaseUrl = \"https://api.lab.example/v1\"\ncredential = \"env:LAB_API_KEY\"\n"
+    )
+}
+
+/// A key preset says how its vendor's keys start: clients get `keyPrefixes`,
+/// as the file writes it, only from a preset that names some.
+#[test]
+fn a_key_preset_says_how_its_keys_start() {
+    let lab = parse("lab", &keyed("lab", r#"["lab-", "lab_live_"]"#)).unwrap();
+    assert_eq!(lab.key_prefixes, ["lab-", "lab_live_"]);
+    let sent = serde_json::to_value(&lab).unwrap();
+    assert_eq!(
+        sent["keyPrefixes"],
+        serde_json::json!(["lab-", "lab_live_"])
+    );
+    assert_eq!(serde_json::from_value::<Preset>(sent).unwrap(), lab);
+
+    let unmarked = parse("lab", &keyed("lab", "[]")).unwrap();
+    assert!(unmarked.key_prefixes.is_empty());
+    let sent = serde_json::to_value(&unmarked).unwrap();
+    assert!(sent.get("keyPrefixes").is_none(), "{sent}");
+}
+
+#[test]
+fn key_prefixes_are_refused_where_they_could_name_no_key() {
+    let refused = |text: &str| {
+        let error = parse("lab", text).expect_err(text).to_string();
+        assert!(
+            error.starts_with("presets/lab.toml: ") && error.contains("keyPrefixes"),
+            "{error}"
+        );
+        error
+    };
+    // Only a key preset has keys to tell by how they start.
+    let key = keyed("lab", r#"["lab-"]"#);
+    for connect in [
+        "connect = \"local\"",
+        "connect = \"custom\"",
+        "connect = \"sign-in\"\nsignIn = \"chatgpt\"",
+    ] {
+        let error = refused(&key.replace("connect = \"key\"", connect));
+        assert!(error.contains("only a key preset"), "{connect}: {error}");
+    }
+    // Too short to tell one vendor's keys from another's, or not what a key
+    // is made of. A TOML basic string writes a tab as `\t`.
+    for prefixes in [
+        r#"[""]"#,
+        r#"["sk"]"#,
+        r#"["lab-", "l-"]"#,
+        r#"["lab key-"]"#,
+        r#"["lab-\t"]"#,
+        r#"[" lab-"]"#,
+        r#"["läb-"]"#,
+    ] {
+        let error = refused(&keyed("lab", prefixes));
+        assert!(error.contains("at least 3 ASCII characters"), "{error}");
+    }
+    // Three characters are enough.
+    parse("lab", &keyed("lab", r#"["lb_"]"#)).unwrap();
+}
+
+/// The presets whose keys `key` starts as, by id.
+fn named_by<'a>(presets: &'a [Preset], key: &str) -> Vec<&'a str> {
+    let names = |preset: &&Preset| {
+        let mut prefixes = preset.key_prefixes.iter();
+        prefixes.any(|prefix| key.starts_with(prefix.as_str()))
+    };
+    let named = presets.iter().filter(names);
+    named.map(|preset| preset.id.as_str()).collect()
+}
+
+/// A key names at most one preset, so merging refuses two presets one of
+/// whose prefixes starts the other's, whichever file comes first.
+#[test]
+fn merged_presets_share_no_start_of_a_key() {
+    let merged = |lab: &str, den: &str| {
+        let (lab, den) = (keyed("lab", lab), keyed("den", den));
+        parse_and_merge_presets(&[("lab", lab.as_str())], &[("den", den.as_str())])
+    };
+    let apart = merged(r#"["lab-", "lab_live_"]"#, r#"["den-"]"#).unwrap();
+    assert_eq!(named_by(&apart, "lab_live_0123"), ["lab"]);
+    assert_eq!(named_by(&apart, "den-0123"), ["den"]);
+    assert!(named_by(&apart, "elsewhere-0123").is_empty());
+    for (lab, den) in [
+        (r#"["lab-"]"#, r#"["lab-"]"#),
+        (r#"["lab-"]"#, r#"["lab-den-"]"#),
+        (r#"["lab-den-"]"#, r#"["lab-"]"#),
+        (r#"["lab_", "lab-den-"]"#, r#"["den-", "lab-"]"#),
+    ] {
+        let error = merged(lab, den).expect_err(den).to_string();
+        assert!(
+            error.starts_with("presets/") && error.contains("keyPrefixes"),
+            "{error}"
+        );
+        assert!(
+            error.contains("presets/lab.toml") && error.contains("presets/den.toml"),
+            "it names both files: {error}"
+        );
+    }
+    // One preset may say the same start twice over: its keys still name it
+    // alone.
+    let nested = keyed("lab", r#"["lab-", "lab-live-"]"#);
+    let nested = [("lab", nested.as_str())];
+    let alone = parse_and_merge_presets(&nested, &[]).unwrap();
+    assert_eq!(named_by(&alone, "lab-live-0123"), ["lab"]);
+    // An extension's preset takes the base one's place, so the two are not
+    // held against each other.
+    let replaced = parse_and_merge_presets(&nested, &nested).unwrap();
+    assert_eq!(named_by(&replaced, "lab-0123"), ["lab"]);
+}
+
+/// The presets River Pilot ships tell a key's vendor by how it starts: no
+/// prefix of one starts another's, and those whose keys all start `sk-` are
+/// told apart, while a key that says no more than `sk-` names none.
+#[test]
+fn a_shipped_key_names_at_most_one_preset() {
+    let presets = presets();
+    let prefixes: Vec<(&str, &str)> = presets
+        .iter()
+        .flat_map(|preset| {
+            let prefixes = preset.key_prefixes.iter();
+            prefixes.map(move |prefix| (preset.id.as_str(), prefix.as_str()))
+        })
+        .collect();
+    for (id, prefix) in &prefixes {
+        assert_eq!(preset(id).unwrap().connect, Connect::Key, "{id}");
+        for (other, longer) in &prefixes {
+            assert!(
+                id == other || !longer.starts_with(prefix),
+                "{id}'s {prefix:?} starts {other}'s {longer:?}"
+            );
+        }
+        // A key made of the prefix and more names its preset alone.
+        assert_eq!(named_by(presets, &format!("{prefix}0123456789")), [*id]);
+    }
+    assert_eq!(named_by(presets, "sk-ant-api03-0123"), ["anthropic"]);
+    assert_eq!(named_by(presets, "sk-or-v1-0123"), ["openrouter"]);
+    assert_eq!(named_by(presets, "sk-proj-0123"), ["openai"]);
+    assert_eq!(named_by(presets, "sk-svcacct-0123"), ["openai"]);
+    assert!(named_by(presets, "sk-0123456789abcdef").is_empty());
+}
+
+/// The ids of the presets `answer`, `provider_presets`' answer, says have
+/// their key in the environment.
+fn in_environment(answer: &serde_json::Value) -> Vec<&str> {
+    let entries = answer.as_array().unwrap().iter();
+    let set = entries.filter(|entry| entry.get("keyInEnvironment").is_some());
+    set.map(|entry| {
+        assert_eq!(entry["keyInEnvironment"], true, "{entry}");
+        entry["id"].as_str().unwrap()
+    })
+    .collect()
+}
+
+/// `provider_presets` says which key presets' keys the environment sets, and
+/// no more: a preset whose variable is not set, or that takes no key, is
+/// answered as it is written.
+#[test]
+fn the_presets_answer_says_which_keys_the_environment_sets() {
+    let answer = |env: &[&str]| presets_answer(presets(), |name| env.contains(&name)).unwrap();
+    let written = serde_json::to_value(presets()).unwrap();
+    assert_eq!(answer(&[]), written);
+    assert!(in_environment(&answer(&[])).is_empty());
+
+    assert_eq!(in_environment(&answer(&["OPENAI_API_KEY"])), ["openai"]);
+    assert_eq!(
+        in_environment(&answer(&["GEMINI_API_KEY", "ANTHROPIC_API_KEY"])),
+        ["anthropic", "google"]
+    );
+    // A variable no preset reads sets up none.
+    assert!(in_environment(&answer(&["PATH"])).is_empty());
+
+    // Whatever the environment sets, only a key preset has a key there, and
+    // nothing else about any preset changes.
+    let mut every = presets_answer(presets(), |_| true).unwrap();
+    let key_presets: Vec<&str> = presets()
+        .iter()
+        .filter(|preset| preset.connect == Connect::Key)
+        .map(|preset| preset.id.as_str())
+        .collect();
+    assert_eq!(in_environment(&every), key_presets);
+    for entry in every.as_array_mut().unwrap() {
+        entry.as_object_mut().unwrap().remove("keyInEnvironment");
+    }
+    assert_eq!(every, written);
+}
+
+/// The variable asked about is the one the preset's first provider reads its
+/// key from, and a key preset whose provider reads none has no key there.
+#[test]
+fn a_presets_key_variable_is_its_first_providers() {
+    let lab = parse("lab", &keyed("lab", "[]")).unwrap();
+    assert_eq!(lab.key_variable(), Some("LAB_API_KEY"));
+    assert_eq!(
+        preset("openai").unwrap().key_variable(),
+        Some("OPENAI_API_KEY")
+    );
+    assert_eq!(preset("custom").unwrap().key_variable(), None);
+    for preset in presets() {
+        assert_eq!(
+            preset.key_variable().is_some(),
+            preset.connect == Connect::Key,
+            "{}",
+            preset.id
+        );
+    }
+
+    let asked = std::cell::RefCell::new(Vec::new());
+    let env = |name: &str| {
+        asked.borrow_mut().push(name.to_owned());
+        true
+    };
+    let answer = presets_answer(std::slice::from_ref(&lab), env).unwrap();
+    assert_eq!(in_environment(&answer), ["lab"]);
+    assert_eq!(*asked.borrow(), ["LAB_API_KEY"]);
+
+    // A key the file gives another way is not one the environment sets.
+    let mut given = lab.clone();
+    given.providers[0].credential = Credential::None;
+    assert_eq!(given.key_variable(), None);
+    let answer = presets_answer(&[given], |_| true).unwrap();
+    assert!(in_environment(&answer).is_empty());
+
+    // Nor is a variable that only a preset taking no key names.
+    let mut local = lab;
+    local.connect = Connect::Local;
+    let answer = presets_answer(&[local], |_| true).unwrap();
+    assert!(in_environment(&answer).is_empty());
+}
+
+/// Whether any text in `value`, a field's name or what it holds, has `held`
+/// in it.
+fn carries(value: &serde_json::Value, held: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.contains(held),
+        serde_json::Value::Array(items) => items.iter().any(|item| carries(item, held)),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .any(|(name, field)| name.contains(held) || carries(field, held)),
+        _ => false,
+    }
+}
+
+/// The answer says only that a key is set: asked with the process's own
+/// environment (`env_set`) about a variable that is set there, it carries
+/// none of what the variable holds.
+#[test]
+fn the_presets_answer_never_carries_a_variables_value() {
+    // `PATH` is set in any test process, and long enough to be found.
+    let held = std::env::var("PATH").unwrap();
+    assert!(held.len() >= 4, "{held:?}");
+    let text = keyed("lab", r#"["lab-"]"#).replace("env:LAB_API_KEY", "env:PATH");
+    let lab = parse("lab", &text).unwrap();
+    let answer = presets_answer(std::slice::from_ref(&lab), env_set).unwrap();
+    assert_eq!(in_environment(&answer), ["lab"]);
+    assert!(!carries(&answer, &held), "{answer}");
+    // It names the variable, as the preset's file does, and no more.
+    assert_eq!(answer[0]["providers"][0]["credential"], "env:PATH");
+    assert!(carries(&answer, "env:PATH"));
+
+    let absent = text.replace(
+        "env:PATH",
+        "env:RIVER_PILOT_TEST_VARIABLE_THAT_IS_NEVER_SET",
+    );
+    let lab = parse("lab", &absent).unwrap();
+    let answer = presets_answer(&[lab], env_set).unwrap();
+    assert!(in_environment(&answer).is_empty());
+}
+
 fn ids(providers: &[Provider]) -> Vec<&str> {
     providers
         .iter()

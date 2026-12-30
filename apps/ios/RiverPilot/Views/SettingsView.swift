@@ -1010,8 +1010,15 @@ enum ReadingSize {
     static let standard: Double = 15
     static let range: ClosedRange<Double> = 13...19
 
-    static func font(_ size: Double) -> Font {
-        .system(size: UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: size))
+    static func scaledValue(_ size: Double, for dynamicTypeSize: DynamicTypeSize? = nil) -> CGFloat {
+        let metrics = UIFontMetrics(forTextStyle: .subheadline)
+        guard let dynamicTypeSize else { return metrics.scaledValue(for: size) }
+        let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(dynamicTypeSize))
+        return metrics.scaledValue(for: size, compatibleWith: traits)
+    }
+
+    static func font(_ size: Double, for dynamicTypeSize: DynamicTypeSize? = nil) -> Font {
+        .system(size: scaledValue(size, for: dynamicTypeSize))
     }
 }
 

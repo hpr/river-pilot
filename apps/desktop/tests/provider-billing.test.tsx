@@ -42,6 +42,7 @@ vi.mock('../src/openLink', () => ({
 
 import { backend } from '../src/api';
 import { openWebUrl } from '../src/openLink';
+import { SharedWithProviders } from '../src/ProviderSharing';
 import { ProviderBillingCard } from '../src/ProviderBillingCard';
 import {
   canManageBillingPortal,
@@ -53,6 +54,7 @@ import {
   resetProviderBillingForTests,
   useAccountBilling,
 } from '../src/providerBilling';
+import type { SharingOffer } from '../src/types';
 
 const backendMock = vi.mocked(backend);
 const openWebUrlMock = vi.mocked(openWebUrl);
@@ -84,7 +86,11 @@ const UPGRADEABLE_SNAPSHOT: ProviderBillingSnapshot = {
   ...FREE_SNAPSHOT,
   checkoutEnabled: true,
   paygEligible: true,
-  credits: { balanceMicroUsd: 12_500_000, overagePaused: false },
+  credits: {
+    balanceMicroUsd: 12_500_000,
+    purchasedBalanceMicroUsd: 12_500_000,
+    overagePaused: false,
+  },
   availablePlans: [
     {
       planId: 'pilot_pro',
@@ -622,7 +628,7 @@ describe('ProviderBilling', () => {
 
     let switched = false;
     backendMock.mockImplementation((method: string) => {
-      if (method === 'provider_billing') {
+      if (method === 'refresh_provider_billing') {
         return Promise.resolve({
           accounts: ['hosted'],
           billing: [switched ? switchedSnap : initialSnap],
@@ -696,7 +702,7 @@ describe('ProviderBilling', () => {
       expectedBillingInterval: 'month',
       expectedQuantity: 1,
     });
-    expect(backendMock).toHaveBeenCalledWith('provider_billing', {});
+    expect(backendMock).toHaveBeenCalledWith('refresh_provider_billing', {});
     expect(host.querySelector('.billing-plan-name')?.textContent).toBe('Pilot Pro (Shared)');
     expect(host.textContent).toContain('Switched to Pilot Pro (Shared).');
     expect(openWebUrlMock).not.toHaveBeenCalled();
@@ -738,7 +744,7 @@ describe('ProviderBilling', () => {
     };
 
     backendMock.mockImplementation((method: string) => {
-      if (method === 'provider_billing') {
+      if (method === 'refresh_provider_billing') {
         return Promise.resolve({ accounts: ['hosted'], billing: [snap] });
       }
       if (method === 'provider_billing_change_subscription') {
@@ -781,7 +787,7 @@ describe('ProviderBilling', () => {
       expectedBillingInterval: 'month',
       expectedQuantity: 1,
     });
-    expect(backendMock).toHaveBeenCalledWith('provider_billing', {});
+    expect(backendMock).toHaveBeenCalledWith('refresh_provider_billing', {});
     expect(host.querySelector('.billing-plan-name')?.textContent).toBe('Pilot Pro');
     expect(host.querySelector('[role="alert"]')?.textContent).toBe(
       'That plan does not cover all products on your current subscription.',
@@ -835,5 +841,259 @@ describe('ProviderBilling', () => {
     expect(host.textContent).toContain(
       'Switch from Pilot Pro Annual to Pilot Pro Monthly ($10/month) now? Changes take effect immediately: a lower price on the same billing period is credited to your next invoice, while upgrades and billing-period changes are invoiced now on your saved payment method.',
     );
+  });
+
+  // The service's own sentences, as it words them for each kind of plan.
+  const NOTHING_RECORDED = 'Example doesn’t record your conversations on this plan.';
+  const UNLESS_SHARING =
+    'Example doesn’t record your conversations on this plan unless you turn sharing back on.';
+  const RECORDED = 'This plan records your conversations.';
+  const paid = (planId: string, displayName: string, cents: number, traceNotice?: string) => ({
+    planId,
+    displayName,
+    priceKind: 'recurring',
+    unitAmountCents: cents,
+    billingInterval: 'month',
+    products: ['hosted_pilot'],
+    includedCreditsMicroUsd: 0,
+    allowPaygOverage: true,
+    checkoutEnabled: true,
+    ...(traceNotice !== undefined && { traceNotice }),
+  });
+  const PLANS = [
+    paid('pro', 'Pro', 2000, NOTHING_RECORDED),
+    paid('plus', 'Plus', 1000, UNLESS_SHARING),
+    paid('basic', 'Basic', 500, RECORDED),
+    paid('silent', 'Silent', 700),
+  ];
+  const onPlan = (plan: (typeof PLANS)[number], traceNotice?: string) => ({
+    ...UPGRADEABLE_SNAPSHOT,
+    plan,
+    ...(traceNotice !== undefined && { traceNotice }),
+    subscription: {
+      id: 'sub_1',
+      planId: plan.planId,
+      rail: 'stripe',
+      status: 'active',
+      currentPeriodEndMs: Date.UTC(2027, 0, 15, 12),
+      cancelAtPeriodEnd: false,
+      products: ['hosted_pilot'],
+      planDisplayName: plan.displayName,
+    },
+    canChangeSubscription: true,
+    availablePlans: PLANS,
+  });
+  /** Each plan listed to choose, with what is said of it, or null where nothing is. */
+  const listed = () =>
+    [...host.querySelectorAll('.billing-upgrade-list .billing-plan-item')].map((item) => [
+      item.querySelector('.billing-meta > span')?.textContent,
+      item.querySelector('.billing-trace-notice')?.textContent ?? null,
+    ]);
+  const EACH = [
+    ['Pro', NOTHING_RECORDED],
+    ['Plus', UNLESS_SHARING],
+    ['Basic', RECORDED],
+    ['Silent', null],
+  ];
+  function LoadedCard() {
+    const billing = useAccountBilling('hosted');
+    return billing ? <ProviderBillingCard billing={billing} /> : null;
+  }
+
+  it('says of each plan to upgrade to only what the service says of it', () => {
+    render(<ProviderBillingCard billing={{ ...UPGRADEABLE_SNAPSHOT, availablePlans: PLANS }} />);
+    expect(host.textContent).toContain('Upgrade plan');
+    expect(listed()).toEqual(EACH);
+    // The plan they are on is one the service says nothing of.
+    expect(host.querySelectorAll('.billing-trace-notice')).toHaveLength(3);
+  });
+
+  it('says of the plan they have, and of each to switch to, only what the service says', () => {
+    const current = paid('current', 'Current', 1500);
+    for (const notice of [NOTHING_RECORDED, UNLESS_SHARING, RECORDED]) {
+      render(<ProviderBillingCard billing={onPlan(current, notice)} />);
+      expect(host.querySelector('.billing-plan-name')?.textContent).toBe('Current');
+      expect(host.textContent).toContain('Renews Jan 15, 2027');
+      // First on the card, before any other plan's.
+      expect(host.querySelector('.billing-trace-notice')?.textContent).toBe(notice);
+      expect(host.textContent).toContain('Switch plan');
+      expect(listed()).toEqual(EACH);
+    }
+    // Asked to confirm, what the plan means is still beside its name.
+    act(() =>
+      host.querySelector<HTMLButtonElement>('button[aria-label="Switch to Basic"]')!.click(),
+    );
+    expect(host.textContent).toContain('Confirm switch');
+    expect(listed()).toEqual(EACH);
+  });
+
+  it('claims nothing about recording where the service says nothing', async () => {
+    const silent = paid('silent', 'Silent', 700);
+    const older = { ...onPlan(silent), availablePlans: [silent, paid('other', 'Other', 900)] };
+    render(<ProviderBillingCard billing={older} />);
+    expect(host.textContent).toContain('Other');
+    expect(host.querySelector('.billing-trace-notice')).toBeNull();
+    expect(host.textContent).not.toMatch(/record|conversation|sharing/i);
+
+    // What a host sends is read the same way: its words, trimmed, and nothing for a blank.
+    const read = async (billing: object) => {
+      backendMock.mockResolvedValue({ accounts: ['hosted'], billing: [billing] });
+      await act(async () => {
+        root.render(<LoadedCard />);
+        await refreshProviderBilling();
+      });
+    };
+    await read({ ...older, traceNotice: `  ${NOTHING_RECORDED} ` });
+    expect(host.querySelector('.billing-trace-notice')?.textContent).toBe(NOTHING_RECORDED);
+    await read({
+      ...older,
+      traceNotice: '  ',
+      availablePlans: [{ ...older.availablePlans[1], traceNotice: 7 }],
+    });
+    expect(host.textContent).toContain('Other');
+    expect(host.querySelector('.billing-trace-notice')).toBeNull();
+  });
+
+  describe('reads the data sharing again as the plan changes', () => {
+    const free = { ...UPGRADEABLE_SNAPSHOT, availablePlans: PLANS };
+    const upgraded = onPlan(PLANS[0], NOTHING_RECORDED);
+    let billing: ProviderBillingSnapshot;
+    let sharing: SharingOffer;
+    const sharingReads = () =>
+      backendMock.mock.calls.filter(([method]) => method === 'provider_sharing').length;
+    const readBilling = async (next = billing) => {
+      billing = next;
+      await act(async () => refreshProviderBilling());
+    };
+
+    beforeEach(() => {
+      billing = free;
+      sharing = {
+        account: 'hosted',
+        name: 'Hosted',
+        signIn: 1,
+        offered: true,
+        enabled: true,
+        version: 3,
+        revision: 1,
+        title: 'Share my conversations with Hosted',
+        disclosure: 'What is shared.',
+        asked: true,
+      };
+      backendMock.mockImplementation(async (method: string) => {
+        if (method === 'provider_sharing') return { accounts: ['hosted'], offers: [sharing] };
+        if (method === 'provider_billing_change_subscription') {
+          billing = onPlan(PLANS[0], NOTHING_RECORDED);
+          return {};
+        }
+        return { accounts: ['hosted'], billing: [billing] };
+      });
+    });
+
+    it('once for each change, and never while the plan stays', async () => {
+      await act(async () => root.render(<LoadedCard />));
+      // The first read of an account says nothing changed.
+      expect(host.querySelector('.billing-plan-name')?.textContent).toBe('Starter Free');
+      expect(sharingReads()).toBe(0);
+      await readBilling();
+      await readBilling({
+        ...free,
+        credits: { balanceMicroUsd: 1, overagePaused: false },
+        traceNotice: 'Other words.',
+      });
+      expect(sharingReads()).toBe(0);
+
+      // Upgraded in the browser: found when billing is next read.
+      await readBilling(upgraded);
+      expect(sharingReads()).toBe(1);
+      await readBilling();
+      await readBilling();
+      expect(sharingReads()).toBe(1);
+
+      // The subscription's own standing counts: paused, it gives the plan no more.
+      await readBilling({
+        ...upgraded,
+        subscription: { ...upgraded.subscription, status: 'paused' },
+      });
+      expect(sharingReads()).toBe(2);
+
+      // An account that could not be read has not changed plan.
+      backendMock.mockImplementationOnce(async () => ({
+        accounts: ['hosted'],
+        billing: [],
+        transient: { hosted: 1 },
+      }));
+      await readBilling();
+      expect(sharingReads()).toBe(2);
+      await readBilling(free);
+      expect(sharingReads()).toBe(3);
+    });
+
+    it('also when it changed while Settings was closed, but not for another sign-in', async () => {
+      await act(async () => root.render(<LoadedCard />));
+      await act(async () => root.render(null));
+      billing = upgraded;
+      await act(async () => root.render(<LoadedCard />));
+      expect(host.querySelector('.billing-plan-name')?.textContent).toBe('Pro');
+      expect(sharingReads()).toBe(1);
+      // A new sign-in has the sharing read by itself, whoever's plan it finds.
+      await readBilling({ ...free, signIn: 2 });
+      expect(sharingReads()).toBe(1);
+    });
+
+    it('and shows it at once after a switch', async () => {
+      billing = onPlan(paid('current', 'Current', 1500));
+      await act(async () =>
+        root.render(
+          <>
+            <LoadedCard />
+            <SharedWithProviders />
+          </>,
+        ),
+      );
+      const toggle = () => host.querySelector('.sharing-provider input[type="checkbox"]');
+      expect(toggle()).toHaveProperty('checked', true);
+      const before = sharingReads();
+      // The new plan offers no sharing, which the service says of it from the switch on.
+      sharing = {
+        ...sharing,
+        offered: false,
+        enabled: false,
+        revision: 2,
+        title: '',
+        disclosure: '',
+        notice: NOTHING_RECORDED,
+      };
+      for (const label of ['Switch to Pro', 'Confirm switch to Pro'])
+        await act(async () =>
+          host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click(),
+        );
+      expect(host.textContent).toContain('Switched to Pro.');
+      expect(sharingReads()).toBeGreaterThan(before);
+      expect(toggle()).toBeNull();
+      expect(host.querySelector('.sharing-provider .sharing-notice')?.textContent).toBe(
+        NOTHING_RECORDED,
+      );
+      // Settled: nothing keeps reading.
+      const settled = sharingReads();
+      await readBilling();
+      expect(sharingReads()).toBe(settled);
+    });
+
+    it('not after a switch the service refused', async () => {
+      billing = onPlan(paid('current', 'Current', 1500));
+      await act(async () => root.render(<LoadedCard />));
+      const answer = backendMock.getMockImplementation()!;
+      backendMock.mockImplementation(async (method: string, params) => {
+        if (method === 'provider_billing_change_subscription') throw new Error('No.');
+        return answer(method, params);
+      });
+      for (const label of ['Switch to Pro', 'Confirm switch to Pro'])
+        await act(async () =>
+          host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click(),
+        );
+      expect(host.querySelector('[role="alert"]')?.textContent).toBe('No.');
+      expect(sharingReads()).toBe(0);
+    });
   });
 });

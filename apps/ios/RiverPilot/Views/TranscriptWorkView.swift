@@ -508,6 +508,7 @@ private struct ReasoningStep: View {
                 VStack(alignment: .leading, spacing: 8) {
                     MarkdownView(text: shown)
                         .font(.footnote)
+                        .environment(\.readingFontSize, 13)
                         .foregroundStyle(Theme.Palette.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if cut != nil {

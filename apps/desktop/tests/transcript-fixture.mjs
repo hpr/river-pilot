@@ -156,3 +156,68 @@ export function seedChiefTranscript(id, label, turns = 80) {
     db.close();
   }
 }
+
+/** Attaches `count` merged pull requests to the thread, numbered from 1. */
+export function seedMergedPullRequests(id, count) {
+  const db = new DatabaseSync(join(process.env.RIVER_PILOT_DATA_DIR, 'threads.sqlite'));
+  try {
+    db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+    const insert = db.prepare('INSERT INTO prs(id,thread_id,body) VALUES(?,?,?)');
+    const at = new Date(1800000000000).toISOString();
+    for (let number = 1; number <= count; number++) {
+      const url = `https://github.com/owner/repo/pull/${number}`;
+      const pr = {
+        id: url,
+        threadId: id,
+        url,
+        number,
+        title: `Change ${number}`,
+        body: '',
+        state: 'MERGED',
+        isDraft: false,
+        headRefName: `branch-${number}`,
+        baseRefName: 'main',
+        reviewDecision: '',
+        checks: 'passed',
+        mergeable: 'UNKNOWN',
+        mergedAt: at,
+        lastCheckedAt: at,
+        error: null,
+      };
+      insert.run(url, id, JSON.stringify(pr));
+    }
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
+}
+
+/** Records `count` results of the thread's, finished just now. */
+export function seedResults(id, count) {
+  const db = new DatabaseSync(join(process.env.RIVER_PILOT_DATA_DIR, 'threads.sqlite'));
+  try {
+    db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+    const insert = db.prepare('INSERT INTO milestones(id,thread_id,body) VALUES(?,?,?)');
+    const revise = db.prepare('INSERT INTO milestone_revisions(id,revision,body) VALUES(?,1,?)');
+    const at = new Date().toISOString();
+    for (let result = 1; result <= count; result++) {
+      const body = JSON.stringify({
+        id: `result-${result}`,
+        threadId: id,
+        title: `${result % 2 ? 'Odd' : 'Even'} result ${result}`,
+        kind: 'feature',
+        state: 'completed',
+        evidence: ['notes.md'],
+        area: 'navigation',
+        at,
+        occurredAt: at,
+        revision: 1,
+      });
+      insert.run(`result-${result}`, id, body);
+      revise.run(`result-${result}`, body);
+    }
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
+}

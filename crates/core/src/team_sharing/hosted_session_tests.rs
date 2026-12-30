@@ -24,13 +24,13 @@ use serde_json::json;
 use tokio::{sync::Notify, time::timeout};
 
 use super::{
-    AclRecipient, AudienceKind, AuthDenyReason, DirectoryHost, DirectoryMutationAck, DirectoryPeer,
+    AudienceKind, AuthDenyReason, DirectoryHost, DirectoryMutationAck, DirectoryPeer,
     DirectoryShare, DirectoryShareMutation, DirectorySnapshotShare, EndpointId,
     ExternalCallerIdentity, ExternalContextKind, ExternalReadThreadQuery, ExternalTeamAuthContext,
-    ExternalTeamTransport, ExternalTurnInput, HostedSession, IrohTeamTransport, RecipientKind,
-    RemoteRequestRoute, RemoteRoute, SharePermission, ShareTargetKind, TEAM_ALPN,
-    TEAM_WIRE_VERSION, TeamDirectory, TeamPeerRecord, TeamPeersConfig, TeamProtocol, TeamRequest,
-    TeamResponse, TeamSharingDb, UpsertShareInput, VerifiedAttestation, arm_welcome_gate,
+    ExternalTeamTransport, ExternalTurnInput, HostedSession, IrohTeamTransport, RemoteRequestRoute,
+    RemoteRoute, SharePermission, ShareTargetKind, TEAM_ALPN, TEAM_WIRE_VERSION, TeamDirectory,
+    TeamPeerRecord, TeamProtocol, TeamRequest, TeamResponse, TeamSharingDb, UpsertShareInput,
+    VerifiedAttestation, arm_welcome_gate,
     auth::set_test_external_read_mid_tx_hook,
     iroh_protocol::{deliver_result_idempotent, dispatch_rpc},
     iroh_transport::{
@@ -431,16 +431,11 @@ fn hosted_caller(peer_id: impl Into<String>) -> ExternalCallerIdentity {
 fn loopback_transport(core: &Core, ep: &Endpoint) -> Arc<IrohTeamTransport> {
     let dialer = ep.dialer();
     let lease_fn = Arc::new(move || Some(TeamDialLease::standalone(dialer.clone())));
-    let c = core.clone();
-    let auth = Arc::new(move |id: &EndpointId| {
-        super::is_known_peer_in_memory(&c.state.root, &c.state.host, id)
-    });
     let tr = IrohTeamTransport::with_lease_options(
         core.state.root.clone(),
         core.state.host.clone(),
         Some(core.clone()),
         lease_fn,
-        auth,
         Duration::from_secs(60),
     );
     TRANSPORTS.lock().insert(
@@ -560,7 +555,6 @@ async fn run_inbound_read_rpcs(dir: &Arc<MockHostedDir>, phase: EndPhase) -> Res
             end_via_signout(dir, &core);
             assert!(!session.is_live());
             for req in [
-                TeamRequest::ListGrants,
                 TeamRequest::ListWarpThreads {
                     share_id: "srv-warp-r".into(),
                     min_share_set_version: None,
@@ -586,7 +580,7 @@ async fn run_inbound_read_rpcs(dir: &Arc<MockHostedDir>, phase: EndPhase) -> Res
             }
             assert_eq!(
                 ExternalTeamAuthContext::hosted(&session)
-                    .list_grants_for_caller(&core, &caller)?
+                    .list_warp_threads(&core, &caller, "srv-warp-r", None)?
                     .unwrap_err(),
                 AuthDenyReason::PeerNotAdmitted
             );
@@ -681,7 +675,14 @@ async fn run_inbound_read_rpcs(dir: &Arc<MockHostedDir>, phase: EndPhase) -> Res
             ));
             let (hit, go) = arm_welcome_gate("before_rpc_write", &core.state.host);
             let (mut tx, mut rx) = conn.open_bi().await?;
-            write_frame(&mut tx, &TeamRequest::ListGrants).await?;
+            write_frame(
+                &mut tx,
+                &TeamRequest::ListWarpThreads {
+                    share_id: share_id.clone(),
+                    min_share_set_version: None,
+                },
+            )
+            .await?;
             let _ = tx.finish();
             timeout(WAIT, hit.notified()).await?;
             end_via_signout(dir, &core);
@@ -1040,7 +1041,10 @@ async fn run_outbound_pooled_retry_remint(dir: &Arc<MockHostedDir>, phase: EndPh
                 tr_b.rpc_checked(
                     &peer_a,
                     Some(("tok-1".into(), s_b.clone())),
-                    &TeamRequest::ListGrants,
+                    &TeamRequest::ListWarpThreads {
+                        share_id: route.root_share_id.clone(),
+                        min_share_set_version: None,
+                    },
                     false
                 )
                 .await
@@ -1068,26 +1072,25 @@ async fn run_outbound_pooled_retry_remint(dir: &Arc<MockHostedDir>, phase: EndPh
         EndPhase::JustBeforeFinalWrite => {
             // Warm a live pooled hosted conn, then gate server right before replying and end s_b:
             // pool evicts the hosted conn and exchange_with_lease fails instead of returning Ok.
+            let ping = TeamRequest::ListWarpThreads {
+                share_id: route.root_share_id.clone(),
+                min_share_set_version: None,
+            };
             let (resp, _) = tr_b
                 .rpc_checked(
                     &peer_a,
                     Some(("tok-live".into(), s_b.clone())),
-                    &TeamRequest::ListGrants,
+                    &ping,
                     false,
                 )
                 .await?;
-            assert!(matches!(resp, TeamResponse::Grants(_)));
+            assert!(matches!(resp, TeamResponse::WarpThreads(_)));
             assert_eq!(tr_b.pooled_count(), 1);
             let (hit, go) = arm_welcome_gate("before_rpc_write", &core_a.state.host);
             let (tr2, p2, sb2) = (tr_b.clone(), peer_a.clone(), s_b.clone());
             let t = tokio::spawn(async move {
-                tr2.rpc_checked(
-                    &p2,
-                    Some(("tok-live".into(), sb2)),
-                    &TeamRequest::ListGrants,
-                    false,
-                )
-                .await
+                tr2.rpc_checked(&p2, Some(("tok-live".into(), sb2)), &ping, false)
+                    .await
             });
             timeout(WAIT, hit.notified()).await?;
             end_via_signout(dir, &core_b);
@@ -2008,11 +2011,10 @@ async fn hosted_session_p0_p1_regressions() -> Result<()> {
         cleanup_core(&dir, &core);
     }
 
-    // 4. Same-account refresh preserves pooled conn & inbound line; manual OSS P2P stays
-    //    100% unaffected when hosted session ends!
+    // 4. Same-account refresh preserves pooled conn & inbound line; ending hosted session evicts hosted conn!
     {
-        let (_tmp_a, core_a, _tid_a, _, _, s_a) = setup_hosted_core(&dir, "sub-alice").await?;
-        let tid_oss = make_thread(&core_a, "Manual OSS Thread")?;
+        let (_tmp_a, core_a, _tid_a, _, share_id_a, s_a) =
+            setup_hosted_core(&dir, "sub-alice").await?;
         let (_tmp_b, core_b, _, _, _, s_b) = setup_hosted_core(&dir, "sub-bob").await?;
         let srv_ep = Endpoint::bind(
             loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_a)),
@@ -2021,41 +2023,6 @@ async fn hosted_session_p0_p1_regressions() -> Result<()> {
         let cli_ep = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
         let tr_b = loopback_transport(&core_b, &cli_ep);
         let now = chrono::Utc::now().timestamp_millis();
-        let oss_share_id = {
-            let mut p_a = TeamPeersConfig::default();
-            p_a.upsert(
-                cli_ep.id(),
-                "Bob",
-                Vec::new(),
-                vec![ep_addr_str(&cli_ep)],
-                now,
-            )?;
-            p_a.save(&core_a.state.root, &core_a.state.host)?;
-            let mut p_b = TeamPeersConfig::default();
-            p_b.upsert(
-                srv_ep.id(),
-                "Alice",
-                Vec::new(),
-                vec![ep_addr_str(&srv_ep)],
-                now,
-            )?;
-            p_b.save(&core_b.state.root, &core_b.state.host)?;
-            TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?
-                .upsert_share(UpsertShareInput {
-                    id: Some("oss-share-1".into()),
-                    target_kind: ShareTargetKind::Thread,
-                    target_id: tid_oss.clone(),
-                    host_ids: vec![core_a.state.host.clone()],
-                    audience_kind: AudienceKind::Peers,
-                    permission: SharePermission::Write,
-                    writes_paused: false,
-                    acl: vec![AclRecipient {
-                        kind: RecipientKind::Peer,
-                        id: cli_ep.id().to_string(),
-                    }],
-                })?
-                .id
-        };
         let peer_a = TeamPeerRecord {
             peer_id: srv_ep.id().to_string(),
             name: "Alice".into(),
@@ -2063,20 +2030,19 @@ async fn hosted_session_p0_p1_regressions() -> Result<()> {
             addrs: vec![ep_addr_str(&srv_ep)],
             added_at_ms: now,
         };
-        let (r_oss, _) = tr_b
-            .rpc_checked(&peer_a, None, &TeamRequest::ListGrants, false)
-            .await?;
-        assert!(matches!(r_oss, TeamResponse::Grants(_)));
         let (r_hosted, _) = tr_b
             .rpc_checked(
                 &peer_a,
                 Some(("tok-live".into(), s_b.clone())),
-                &TeamRequest::ListGrants,
+                &TeamRequest::ListWarpThreads {
+                    share_id: share_id_a.clone(),
+                    min_share_set_version: None,
+                },
                 false,
             )
             .await?;
-        assert!(matches!(r_hosted, TeamResponse::Grants(_)));
-        assert_eq!(tr_b.pooled_count(), 2);
+        assert!(matches!(r_hosted, TeamResponse::WarpThreads(_)));
+        assert_eq!(tr_b.pooled_count(), 1);
 
         assert!(Arc::ptr_eq(
             &s_a,
@@ -2086,60 +2052,11 @@ async fn hosted_session_p0_p1_regressions() -> Result<()> {
             &s_b,
             &sync_hosted_session(&core_b).context("same b")?
         ));
-        assert_eq!(tr_b.pooled_count(), 2);
+        assert_eq!(tr_b.pooled_count(), 1);
 
         end_via_signout(&dir, &core_b);
         end_via_signout(&dir, &core_a);
-        assert_eq!(
-            tr_b.pooled_count(),
-            1,
-            "only hosted conn evicted; OSS conn preserved"
-        );
-        let (r_oss_after, retried) = tr_b
-            .rpc_checked(&peer_a, None, &TeamRequest::ListGrants, false)
-            .await?;
-        assert!(matches!(r_oss_after, TeamResponse::Grants(_)));
-        assert!(
-            !retried,
-            "manual OSS pooled connection must stay open without reconnect"
-        );
-
-        let oss_caller = ExternalCallerIdentity::peer(cli_ep.id().to_string());
-        assert!(
-            super::enqueue_external_turn(
-                &core_a,
-                ExternalTurnInput {
-                    caller: &oss_caller,
-                    share_id: &oss_share_id,
-                    thread_id: &tid_oss,
-                    external_request_id: "oss-ext-still-ok",
-                    kind: ExternalContextKind::Request,
-                    text: "oss works",
-                    min_share_set_version: None,
-                },
-            )?
-            .is_ok()
-        );
-        TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?.upsert_request_route(
-            &RemoteRequestRoute {
-                request_id: "oss-deliv-ok".into(),
-                peer_id: cli_ep.id().to_string(),
-                caller_thread_id: tid_oss.clone(),
-                share_id: oss_share_id.clone(),
-                deadline_ms: now + 60_000,
-                state: "pending".into(),
-            },
-        )?;
-        let oss_deliv = deliver_result_idempotent(
-            &core_a,
-            &oss_caller,
-            None,
-            "oss-deliv-ok",
-            &oss_share_id,
-            "remote-oss-t",
-            json!({ "text": "oss ok", "failed": false }),
-        )?;
-        assert!(matches!(oss_deliv, TeamResponse::ResultDelivered));
+        assert_eq!(tr_b.pooled_count(), 0, "hosted conn evicted on signout");
 
         tr_b.clear();
         cli_ep.shut(Close::restarting()).await;
@@ -4063,6 +3980,8 @@ async fn peer_wake_refused_external_turn_does_not_deadlock_store_lock() -> Resul
                 delegate: false,
                 review: false,
                 pr_status: None,
+                watch_event: None,
+                mandatory: false,
             },
         )?;
         rid
@@ -6001,38 +5920,6 @@ async fn pending_hosted_request_probe_table() -> Result<()> {
         assert_eq!(fail_count, 1, "exactly one failure event in peer_inbox");
 
         // (I) `remove_peer_acl_and_routes` atomically cleans `hosted_route_owner:*` and `hosted_route_probe:*`.
-        {
-            let mut db_a = TeamSharingDb::open(&core_a.state.root, &core_a.state.host)?;
-            let pm = (
-                dir.id.to_owned(),
-                "sub-bob".into(),
-                None,
-                Some(tid_a.clone()),
-            );
-            db_a.upsert_hosted_request_route_durable(
-                &RemoteRequestRoute {
-                    request_id: "req-peer-rm-meta".into(),
-                    peer_id: bob.peer_id.clone(),
-                    caller_thread_id: tid_a.clone(),
-                    share_id: warp_share.into(),
-                    deadline_ms: now + 60_000,
-                    state: "pending_hosted".into(),
-                },
-                Some("sub-alice"),
-                Some(&pm),
-            )?;
-            let _ = db_a.remove_peer_acl_and_routes(&bob.peer_id)?;
-            assert!(db_a.get_request_route("req-peer-rm-meta")?.is_none());
-            assert!(
-                db_a.hosted_request_route_owner("req-peer-rm-meta")?
-                    .is_none()
-            );
-            assert!(
-                db_a.hosted_request_route_probe("req-peer-rm-meta")?
-                    .is_none()
-            );
-        }
-
         cleanup_core(&dir, &core_a);
         cleanup_core(&dir, &core_b);
         srv_ep

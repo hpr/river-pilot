@@ -1,3 +1,5 @@
+import { escapeKey } from '../keys';
+
 /**
  * Watching the display: the conversation's text is put out of the way
  * (sortie.css, by `data-sortie-watch` on the root: small, in the box the
@@ -14,7 +16,7 @@ const listeners = new Set<() => void>();
 export const sortieWatching = () => 'sortieWatch' in document.documentElement.dataset;
 
 const ended = (event: KeyboardEvent) => {
-  if (event.key !== 'Escape') return;
+  if (!escapeKey(event)) return;
   event.stopPropagation();
   setWatch(false);
 };

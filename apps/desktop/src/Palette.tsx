@@ -3,10 +3,11 @@ import { useWaitOwner } from './afterConfirmed';
 import { useChatgpt, useSignIn } from './ChatgptControls';
 import { DaemonCapabilities } from './hooks';
 import { EffortSlider } from './EffortSlider';
-import { imeKey } from './keys';
+import { escapeKey, imeKey } from './keys';
 import { focusedComposer } from './splitView';
 import { useModelAvailability } from './model-availability';
 import { offersNoModels, useModelCatalog } from './model-catalog';
+import { offerView } from './modelOffer';
 import { groupLead } from './providerGroups';
 import { cancelled } from './provisional';
 import {
@@ -25,8 +26,10 @@ import {
   onePerGroup,
   olderModels,
   rankModels,
+  windowLabel,
   type ModelRow,
 } from './models';
+import { ProviderPromo } from './ProviderPromo';
 import { usePresets } from './ProviderSettings';
 import {
   consentFor,
@@ -141,9 +144,8 @@ export function modelWindow(
   return windowChoices(config, model, providers, list)[0];
 }
 
-export function windowLabel(tokens: number): string {
-  return tokens >= 1_000_000 ? `${tokens / 1_000_000}M` : `${Math.round(tokens / 1000)}K`;
-}
+// The palette's importers take the label from here, as they did when it lived here.
+export { windowLabel };
 
 /**
  * The providers, by id, of the host that runs a thread, as `windowChoices`
@@ -551,6 +553,19 @@ export function Palette({
     }
     return missing.length ? [...listed, ...missing] : listed;
   }, [list, host, offers, config]);
+  // A promotion can end while the menu is open.
+  const [now, setNow] = useState(() => Date.now());
+  const timed = catalogModels.some((model) => model.offer?.promoEndsAtMs);
+  useEffect(() => {
+    if (!timed) return;
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, [timed]);
+  /** What to show of each model's own offer, by id. */
+  const offerViews = useMemo(
+    () => new Map(catalogModels.map((model) => [model.id, offerView(model.offer, now)])),
+    [catalogModels, now],
+  );
   const effectiveList = useMemo((): ModelList | undefined => {
     if (list) return catalogModels === list.models ? list : { ...list, models: catalogModels };
     return catalogModels.length ? { models: catalogModels, errors: [] } : undefined;
@@ -728,6 +743,7 @@ export function Palette({
   );
   const highlighted = rows[cursor]?.model.id;
   const blocked = highlighted ? unserved(highlighted) : undefined;
+  const offerDetails = highlighted && offerViews.get(highlighted)?.details;
   // A model whose provider signs in with an account that is offered data
   // sharing it has not turned on is asked for it here, before it is chosen:
   // the provider serves it only while the account shares. Only this
@@ -970,7 +986,7 @@ export function Palette({
       onMouseDown={
         quick
           ? (e) => {
-              if (e.target === e.currentTarget) dismiss();
+              if (e.button === 0 && e.target === e.currentTarget) dismiss();
             }
           : undefined
       }
@@ -990,6 +1006,7 @@ export function Palette({
         }
         data-tauri-drag-region="false"
         role="dialog"
+        aria-modal="true"
         aria-label="Choose model"
         aria-busy={busy}
         onClick={(e) => e.stopPropagation()}
@@ -1002,7 +1019,7 @@ export function Palette({
             : undefined
         }
         onKeyDown={(e) => {
-          if (e.key === 'Escape') {
+          if (escapeKey(e.nativeEvent)) {
             e.preventDefault();
             e.stopPropagation();
             dismiss();
@@ -1097,7 +1114,7 @@ export function Palette({
                   disabled={saving}
                   onClick={openProviderSetup}
                 >
-                  Add provider
+                  Add providers
                   <svg
                     aria-hidden="true"
                     className="chevron"
@@ -1115,6 +1132,11 @@ export function Palette({
                 </button>
               )}
             </div>
+            {/* More providers can be added: said over the composer's models until dismissed or
+                used, on this computer, whose providers "Add provider" adds to. */}
+            {quick && !host && onAddProvider && !query && (
+              <ProviderPromo config={config} disabled={busy} add={openProviderSetup} />
+            )}
             {/* The models scroll on the left; the chosen model's settings and the offer stay on the right. */}
             <div className="palette-body">
               <div className="palette-list">
@@ -1124,7 +1146,21 @@ export function Palette({
                     // The composer's list names a provider only to tell two rows apart.
                     const source = quick && !sharedNames.has(rowName(row)) ? undefined : row.source;
                     const reason = unserved(model.id);
-                    const isPromoted = promoted(row);
+                    const offer = offerViews.get(model.id);
+                    // A model with an offer of its own goes by that alone, though it ended or
+                    // may have changed, over the sharing offer that also names it.
+                    const badge =
+                      model.offer !== undefined ? offer?.badge : promoted(row) ? 'Free' : undefined;
+                    const from =
+                      source ??
+                      (query && !quick
+                        ? (model.providerName ?? model.provider ?? model.api)
+                        : undefined);
+                    const note =
+                      reason ??
+                      (model.id === custom
+                        ? 'use as typed'
+                        : [from, offer?.note].filter(Boolean).join(' · '));
                     return (
                       <Fragment key={model.id}>
                         {(group || olderCounts.has(section)) &&
@@ -1139,8 +1175,8 @@ export function Palette({
                           aria-selected={index === cursor}
                           aria-current={quick && model.id === current ? true : undefined}
                           aria-disabled={reason ? true : undefined}
-                          title={reason}
-                          className={`${index === cursor && (!quick || navigated || query) ? 'active' : ''} ${model.id === current ? 'current' : ''} ${reason ? 'unserved' : ''} ${isPromoted ? 'promoted' : ''}`}
+                          title={reason ?? (offer?.details || undefined)}
+                          className={`${index === cursor && (!quick || navigated || query) ? 'active' : ''} ${model.id === current ? 'current' : ''} ${reason ? 'unserved' : ''} ${badge || offer?.note ? 'promoted' : ''}`}
                           id={`model-option-${index}`}
                           ref={index === cursor ? activeRow : undefined}
                           onClick={() => {
@@ -1158,26 +1194,14 @@ export function Palette({
                           </strong>
                           {/* The thread's own model joins the note beside it with a dot; with no
                     note, a dot alone would read as one left out. */}
-                          {!quick &&
-                            model.id === current &&
-                            !isPromoted &&
-                            (reason || model.id === custom || source || query) && (
-                              <span className="model-dot" aria-hidden="true">
-                                ·
-                              </span>
-                            )}
-                          {isPromoted && <span className="model-free">Free</span>}
-                          {reason ? (
-                            <small className="model-unserved">{reason}</small>
-                          ) : (
-                            <>
-                              {model.id === custom && <small>use as typed</small>}
-                              {model.id !== custom && (source || (query && !quick)) && (
-                                <small>
-                                  {source ?? model.providerName ?? model.provider ?? model.api}
-                                </small>
-                              )}
-                            </>
+                          {!quick && model.id === current && !badge && note && (
+                            <span className="model-dot" aria-hidden="true">
+                              ·
+                            </span>
+                          )}
+                          {badge && <span className="model-free">{badge}</span>}
+                          {note && (
+                            <small className={reason ? 'model-unserved' : undefined}>{note}</small>
                           )}
                           {quick && model.id === current && (
                             <svg
@@ -1266,6 +1290,7 @@ export function Palette({
                   {!(hideCurrent && !highlighted) && (
                     <div className="palette-footer">
                       <ModelHeading list={effectiveList} id={highlighted} />
+                      {offerDetails && <small className="palette-offer">{offerDetails}</small>}
                       {(option?.images !== undefined || option?.tools !== undefined) && (
                         <small>
                           {[

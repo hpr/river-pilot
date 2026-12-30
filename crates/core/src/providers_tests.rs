@@ -414,7 +414,7 @@ impl ModelServer {
                     .position(|part| part == b"\r\n\r\n")
                     .unwrap()
                     + 4;
-                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
                 let length = headers
                     .lines()
                     .find_map(|line| {
@@ -430,6 +430,14 @@ impl ModelServer {
                         .unwrap();
                     assert_ne!(count, 0);
                     request.extend_from_slice(&buffer[..count]);
+                }
+                let compressed = headers
+                    .to_ascii_lowercase()
+                    .contains("\r\ncontent-encoding: zstd\r\n");
+                if compressed {
+                    let body = zstd::decode_all(&request[header_end..]).unwrap();
+                    request.truncate(header_end);
+                    request.extend(body);
                 }
                 let request = String::from_utf8(request).unwrap();
                 let response = response(&request);
@@ -596,6 +604,99 @@ fn config_with(providers: Vec<Provider>) -> Config {
         providers,
         ..Config::default()
     }
+}
+
+#[tokio::test]
+async fn a_listed_model_carries_the_offer_its_preset_s_service_gives() -> Result<()> {
+    let hosted = crate::provider::presets()
+        .iter()
+        .find(|preset| preset.model_offer_field.is_some())
+        .unwrap();
+    let field = hosted.model_offer_field.clone().unwrap();
+    let server = ModelServer::respond(move |_| {
+        let model = |id: &str, offer: Value| json!({"id": id, (field.as_str()): offer});
+        answer(
+            "200 OK",
+            "",
+            &json!({"data": [
+                model("promo", json!({
+                    "badge": "Launch week",
+                    "offer_label": "Free for 1 month",
+                    "requires_trace_sharing": true,
+                    "billing_mode": "included_with_payg",
+                    "is_free": false,
+                    "is_promo": true,
+                    "promo_ends_at_ms": 1_798_761_600_000_i64,
+                    "added_later": {"ignored": true},
+                })),
+                model("paid", json!({
+                    "badge": null,
+                    "offer_label": null,
+                    "requires_trace_sharing": false,
+                    "billing_mode": "payg",
+                    "is_free": false,
+                    "is_promo": false,
+                })),
+                model("newer-billing", json!({"badge": "Promo", "billing_mode": "barter"})),
+                model("no-billing", json!({"badge": "Promo"})),
+                model("malformed", json!("Promo")),
+                {"id": "older-service"},
+            ]}),
+        )
+    })
+    .await;
+    let mut provider = hosted.providers[0].clone();
+    provider.models.url = Some(format!("{}/models", server.base_url));
+    provider.credential = Credential::Token("fixture".into());
+    // Not of the preset, though it reads the same listing with the same key.
+    let mut other = provider.clone();
+    other.id = "other".into();
+    other.preset = String::new();
+    let own = provider.id.clone();
+    let promo = json!({
+        "badge": "Launch week",
+        "offerLabel": "Free for 1 month",
+        "requiresTraceSharing": true,
+        "billingMode": "included_with_payg",
+        "isFree": false,
+        "isPromo": true,
+        "promoEndsAtMs": 1_798_761_600_000_i64,
+    });
+    let paid = json!({
+        "requiresTraceSharing": false,
+        "billingMode": "payg",
+        "isFree": false,
+        "isPromo": false,
+    });
+    // One it cannot read is known to be there; an older service says nothing.
+    let expected = BTreeMap::from([
+        (format!("{own}/promo"), promo),
+        (format!("{own}/paid"), paid),
+        (format!("{own}/newer-billing"), Value::Null),
+        (format!("{own}/no-billing"), Value::Null),
+        (format!("{own}/malformed"), Value::Null),
+    ]);
+    for providers in [
+        vec![provider.clone(), other.clone()],
+        vec![other.clone(), provider.clone()],
+    ] {
+        let config = config_with(providers);
+        let list = crate::app::models(&config, &Catalog::default(), false).await?;
+        assert_eq!(list["errors"], json!([]));
+        assert_eq!(list["models"].as_array().unwrap().len(), 12);
+        // Phones are sent the same rows.
+        let phone = crate::remote_control::phone_models(&config, list.clone());
+        for list in [&list, &phone] {
+            let offers: BTreeMap<String, Value> = list["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| Some((row["id"].as_str()?.into(), row.get("offer")?.clone())))
+                .collect();
+            assert_eq!(offers, expected);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -2468,10 +2569,14 @@ impl Coexisting {
 
 /// One turn on `model` through `client`, as a thread runs it.
 async fn turn(client: &RoutedClient, model: &str) -> anyhow::Result<()> {
+    turn_saying(client, model, "hi").await
+}
+
+async fn turn_saying(client: &RoutedClient, model: &str, text: &str) -> anyhow::Result<()> {
     let request = Request {
         model: model.to_owned(),
         instructions: String::new(),
-        input: vec![river_pilot_harness::Item::user_text("hi")],
+        input: vec![river_pilot_harness::Item::user_text(text)],
         tools: Vec::new(),
         effort: None,
         thread: Some("thread".into()),
@@ -2484,6 +2589,117 @@ async fn turn(client: &RoutedClient, model: &str) -> anyhow::Result<()> {
         while events.recv().await.is_some() {}
     });
     result.map(|_| ())
+}
+
+/// A provider's large requests are compressed while its service's model list
+/// says it takes zstd, on every wire API but Chat Completions, until it
+/// refuses one.
+#[tokio::test]
+async fn a_model_list_says_whether_its_provider_is_sent_zstd() {
+    let zstd = |request: &str| request.contains("\r\ncontent-encoding: zstd\r\n");
+    let told: Arc<Mutex<Option<&str>>> = Arc::default();
+    let refusing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (says, refuses) = (told.clone(), refusing.clone());
+    let server = ModelServer::respond(move |request| {
+        let mut status = "200 OK";
+        let (kind, header, body) = if request.starts_with("GET ") {
+            let header = says.lock().map_or_else(String::new, |value| {
+                format!("X-River-Pilot-Request-Encoding: {value}\r\n")
+            });
+            // One list reads as an OpenAI-shaped one and as Google's own.
+            let list = json!({
+                "data": [{"id": "m", "owned_by": "vendor"}],
+                "models": [{"name": "models/m", "supportedGenerationMethods": ["generateContent"]}],
+            })
+            .to_string();
+            ("application/json", header, list)
+        } else if refuses.load(Ordering::Relaxed) && zstd(request) {
+            status = "415 Unsupported Media Type";
+            ("text/plain", String::new(), "send none".to_owned())
+        } else {
+            ("text/event-stream", String::new(), completed(request))
+        };
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: {kind}\r\n{header}\r\n{body}",
+            body.len()
+        )
+    })
+    .await;
+    let mut providers = vec![
+        server.provider("native", Api::Interactions),
+        server.provider("chat", Api::Chat),
+    ];
+    // Three more share one list, as a hosted service's do.
+    for (id, api) in [
+        ("responses", Api::Responses),
+        ("messages", Api::Messages),
+        ("interactions", Api::Interactions),
+    ] {
+        let mut provider = server.provider(id, api);
+        provider.credential = Credential::Token("shared-key".into());
+        provider.models.url = Some(format!("{}/models", server.base_url));
+        providers.push(provider);
+    }
+    let (_root, core) = core_with(config_with(providers.clone()), None);
+    let list = async || {
+        let config = core.state.config.lock().clone();
+        crate::app::models(&config, &core.state.catalog, true)
+            .await
+            .unwrap()
+    };
+    // Whether each request `id` sent for one turn was compressed.
+    let words = "a long conversation ".repeat(2_000);
+    let sent = async |client: &RoutedClient, id: &str| {
+        let before = server.posts().len();
+        turn_saying(client, &format!("{id}/m"), &words)
+            .await
+            .unwrap();
+        let posts = server.posts().split_off(before);
+        assert!(
+            posts
+                .iter()
+                .all(|(_, body)| body.to_string().contains(&words))
+        );
+        posts
+            .iter()
+            .map(|(head, _)| zstd(&format!("{head}\r\n")))
+            .collect::<Vec<_>>()
+    };
+    let clients: Vec<_> = (providers.iter())
+        .map(|provider| (provider.id.as_str(), RoutedClient::new(core.clone())))
+        .collect();
+    for value in [None, Some("zstd"), Some("br"), Some("zstd"), None] {
+        *told.lock() = value;
+        list().await;
+        for (id, client) in &clients {
+            let compressed = value == Some("zstd") && *id != "chat";
+            assert_eq!(sent(client, id).await, [compressed], "{id}: {value:?}");
+        }
+    }
+
+    // The service is rolled back after its list was read. Providers that
+    // share a list share what the first refusal showed.
+    *told.lock() = Some("zstd");
+    list().await;
+    refusing.store(true, Ordering::Relaxed);
+    for (id, expected) in [
+        ("responses", &[true, false][..]),
+        ("messages", &[false]),
+        ("interactions", &[false]),
+        ("native", &[true, false]),
+        ("native", &[false]),
+    ] {
+        let client = &clients.iter().find(|(name, _)| *name == id).unwrap().1;
+        assert_eq!(sent(client, id).await, expected, "{id}");
+    }
+    refusing.store(false, Ordering::Relaxed);
+    for (id, client) in &clients {
+        assert_eq!(sent(client, id).await, [false], "{id}: not listed again");
+    }
+    list().await;
+    for (id, client) in &clients {
+        assert_eq!(sent(client, id).await, [*id != "chat"], "{id}: listed");
+    }
 }
 
 /// A provider's requests are held to the limit its service's model list says,
@@ -3069,7 +3285,11 @@ async fn a_default_is_one_account_s_only_once_every_other_answered() -> Result<(
             only,
             "{status} {default}"
         );
-        let slot = catalog.listings.lock().get(&listing_key(&seat)).cloned();
+        let slot = catalog
+            .listings
+            .lock()
+            .get(&catalog.listing_key(&seat))
+            .cloned();
         if let Some(old) = slot.unwrap().cached.write().as_mut() {
             old.loaded -= LISTING_TTL;
         }
@@ -4968,7 +5188,8 @@ fn seed_picker(catalog: &Catalog, provider: &Provider, age: Duration) {
             ..ModelEntry::default()
         }],
     });
-    catalog.listings.lock().insert(listing_key(provider), slot);
+    let key = catalog.listing_key(provider);
+    catalog.listings.lock().insert(key, slot);
 }
 
 #[tokio::test]
@@ -6315,6 +6536,352 @@ async fn a_blocked_account_does_not_hide_another_provider_s_refusal() {
     let asked = availability(&catalog, &config, "barred/m").await;
     let reason = asked["reason"].as_str().unwrap();
     assert_eq!(reason.matches(&blocked).count(), 1, "{reason}");
+}
+
+#[tokio::test]
+async fn check_connection_probes_only_the_first_route_of_a_multi_route_sign_in() {
+    let hosted = crate::first_run_tests::stand().await;
+    hosted.service.lock().sharing = Some(json!({"version": 1, "offered": false}));
+    assert_eq!(
+        hosted.service.lock().listing["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_eq!(hosted.preset.providers.len(), 3);
+    let lead_id = hosted.preset.providers[0].id.clone();
+    let expected_model = format!("{lead_id}/gpt-fixture");
+
+    // Fresh installation, both preset order and reversed config order: the
+    // lead route answers slowly while the sibling routes would answer
+    // immediately. Only the preset's first route is probed, once, and the
+    // new-thread default stays on its first model.
+    for reversed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        crate::first_run_tests::signed_in_as(&hosted, root.path(), &hosted.preset.sign_in).await;
+        let mut providers = hosted.preset.providers.clone();
+        if reversed {
+            providers.reverse();
+        }
+        let config = Config {
+            providers,
+            sign_ins: BTreeMap::from([(
+                hosted.preset.sign_in.clone(),
+                hosted.preset.oauth.clone().unwrap(),
+            )]),
+            ..Config::default()
+        };
+        let core = core_in(root.path(), config.clone(), None);
+        crate::sharing::offers_in(&core, std::slice::from_ref(&hosted.preset)).await;
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut service = hosted.service.lock();
+            service.hits.clear();
+            service.inference_requests.clear();
+            service.hold_inference = Some(release.clone());
+        }
+        let delayed = release.clone();
+        let service = hosted.service.clone();
+        let releaser = tokio::spawn(async move {
+            // Wait until an inference POST arrives so the slow route is genuinely
+            // held while any instant sibling route would already have answered.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if service
+                    .lock()
+                    .hits
+                    .iter()
+                    .any(|hit| hit.starts_with("POST "))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            delayed.notify_one();
+        });
+
+        let ready = check_connection(&core).await.unwrap();
+        releaser.await.unwrap();
+        hosted.service.lock().hold_inference = None;
+
+        assert_eq!(ready["provider"], lead_id, "reversed={reversed}: {ready}");
+        assert_eq!(
+            ready["model"], expected_model,
+            "reversed={reversed}: {ready}"
+        );
+
+        let (posts, requests) = {
+            let service = hosted.service.lock();
+            let posts: Vec<String> = service
+                .hits
+                .iter()
+                .filter(|hit| hit.starts_with("POST "))
+                .cloned()
+                .collect();
+            (posts, service.inference_requests.clone())
+        };
+        assert_eq!(
+            posts.len(),
+            1,
+            "reversed={reversed}: expected exactly one inference POST, got {posts:?}"
+        );
+        assert!(
+            posts[0].ends_with("/responses"),
+            "reversed={reversed}: expected POST to first route, got {posts:?}"
+        );
+        assert!(
+            !posts
+                .iter()
+                .any(|hit| hit.ends_with("/messages") || hit.ends_with("/interactions")),
+            "reversed={reversed}: secondary routes must not be probed: {posts:?}"
+        );
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].contains("gpt-fixture"),
+            "reversed={reversed}: expected probe for first model on lead route, got: {}",
+            requests[0]
+        );
+
+        let default = core
+            .state
+            .catalog
+            .default_for_thread(&config, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            default, expected_model,
+            "reversed={reversed}: new-thread default must stay on the first route's first model"
+        );
+    }
+
+    // Even when the listing includes the preset's recommended model on a
+    // secondary route, an automatic check still probes only the lead route;
+    // an explicitly chosen default on a secondary route is preserved.
+    let rec_root = tempfile::tempdir().unwrap();
+    crate::first_run_tests::signed_in_as(&hosted, rec_root.path(), &hosted.preset.sign_in).await;
+    let saved_listing = hosted.service.lock().listing.clone();
+    {
+        let mut service = hosted.service.lock();
+        service.listing["data"].as_array_mut().unwrap().push(json!({
+            "id": hosted.preset.recommended_model,
+            "object": "model",
+            "owned_by": "anthropic",
+        }));
+        service.hits.clear();
+    }
+    let rec_config = Config {
+        providers: hosted.preset.providers.clone(),
+        sign_ins: BTreeMap::from([(
+            hosted.preset.sign_in.clone(),
+            hosted.preset.oauth.clone().unwrap(),
+        )]),
+        ..Config::default()
+    };
+    let rec_core = core_in(rec_root.path(), rec_config, None);
+    crate::sharing::offers_in(&rec_core, std::slice::from_ref(&hosted.preset)).await;
+    let ready = check_connection(&rec_core).await.unwrap();
+    assert_eq!(ready["provider"], lead_id, "{ready}");
+    assert_eq!(ready["model"], expected_model, "{ready}");
+    let rec_posts: Vec<String> = hosted
+        .service
+        .lock()
+        .hits
+        .iter()
+        .filter(|hit| hit.starts_with("POST "))
+        .cloned()
+        .collect();
+    assert_eq!(rec_posts.len(), 1, "{rec_posts:?}");
+    assert!(rec_posts[0].ends_with("/responses"), "{rec_posts:?}");
+    hosted.service.lock().listing = saved_listing;
+
+    let explicit_root = tempfile::tempdir().unwrap();
+    crate::first_run_tests::signed_in_as(&hosted, explicit_root.path(), &hosted.preset.sign_in)
+        .await;
+    let messages_id = hosted
+        .preset
+        .providers
+        .iter()
+        .find(|provider| provider.api == Api::Messages)
+        .unwrap()
+        .id
+        .clone();
+    let explicit_model = format!("{messages_id}/claude-fixture");
+    let explicit_config = Config {
+        providers: hosted.preset.providers.clone(),
+        sign_ins: BTreeMap::from([(
+            hosted.preset.sign_in.clone(),
+            hosted.preset.oauth.clone().unwrap(),
+        )]),
+        default_model: explicit_model.clone(),
+        default_model_explicit: true,
+        ..Config::default()
+    };
+    let explicit_core = core_in(explicit_root.path(), explicit_config, None);
+    crate::sharing::offers_in(&explicit_core, std::slice::from_ref(&hosted.preset)).await;
+    let explicit_release = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut service = hosted.service.lock();
+        service.hits.clear();
+        service.hold_inference = Some(explicit_release.clone());
+    }
+    let ready = check_connection(&explicit_core).await.unwrap();
+    explicit_release.notify_one();
+    hosted.service.lock().hold_inference = None;
+    assert_eq!(ready["provider"], messages_id, "{ready}");
+    assert_eq!(ready["model"], explicit_model, "{ready}");
+
+    // A user's own API-key provider alongside the multi-route sign-in is still
+    // probed independently while secondary sign-in routes remain untouched.
+    let own = ModelServer::serving(&[("own-model", "vendor")]).await;
+    let own_root = tempfile::tempdir().unwrap();
+    crate::first_run_tests::signed_in_as(&hosted, own_root.path(), &hosted.preset.sign_in).await;
+    {
+        let mut service = hosted.service.lock();
+        service.hits.clear();
+        service.inference_answer = Some((
+            503,
+            Vec::new(),
+            json!({"error": {"code": "upstream_down", "message": "down", "retryable": false}}),
+        ));
+    }
+    let mut providers = hosted.preset.providers.clone();
+    providers.push(own.provider("own", Api::Responses));
+    let config = Config {
+        providers,
+        sign_ins: BTreeMap::from([(
+            hosted.preset.sign_in.clone(),
+            hosted.preset.oauth.clone().unwrap(),
+        )]),
+        ..Config::default()
+    };
+    let core = core_in(own_root.path(), config, None);
+    crate::sharing::offers_in(&core, std::slice::from_ref(&hosted.preset)).await;
+    hosted.service.lock().hits.clear();
+    let ready = check_connection(&core).await.unwrap();
+    assert_eq!(ready["provider"], "own", "{ready}");
+    assert_eq!(ready["model"], "own/own-model", "{ready}");
+    let posts: Vec<String> = hosted
+        .service
+        .lock()
+        .hits
+        .iter()
+        .filter(|hit| hit.starts_with("POST "))
+        .cloned()
+        .collect();
+    assert!(
+        !posts
+            .iter()
+            .any(|hit| hit.ends_with("/messages") || hit.ends_with("/interactions")),
+        "secondary routes must not be probed when own provider is present: {posts:?}"
+    );
+}
+
+#[tokio::test]
+async fn check_provider_tests_a_secondary_sign_in_route_directly() {
+    let root = tempfile::tempdir().unwrap();
+    let hosted = crate::first_run_tests::stand().await;
+    crate::first_run_tests::signed_in_as(&hosted, root.path(), &hosted.preset.sign_in).await;
+    let config = Config {
+        providers: hosted.preset.providers.clone(),
+        sign_ins: BTreeMap::from([(
+            hosted.preset.sign_in.clone(),
+            hosted.preset.oauth.clone().unwrap(),
+        )]),
+        ..Config::default()
+    };
+    let core = core_in(root.path(), config.clone(), None);
+    let messages_provider = hosted
+        .preset
+        .providers
+        .iter()
+        .find(|provider| provider.api == Api::Messages)
+        .unwrap()
+        .clone();
+
+    // Explicit Settings "Test connection" (`check_provider`) on a secondary
+    // route queries that route directly and returns its models.
+    hosted.service.lock().hits.clear();
+    let answer = crate::app::check_provider(&config, &core.state.catalog, json!(messages_provider))
+        .await
+        .unwrap();
+    assert_eq!(answer["models"], json!(["claude-fixture"]), "{answer}");
+    let gets: Vec<String> = hosted
+        .service
+        .lock()
+        .hits
+        .iter()
+        .filter(|hit| hit.starts_with("GET "))
+        .cloned()
+        .collect();
+    assert!(
+        !gets.is_empty(),
+        "explicit check_provider must query the server for the secondary route"
+    );
+
+    // Pointing that secondary route at its own endpoint proves it is checked
+    // directly rather than collapsed onto the sign-in's lead route.
+    let direct = ModelServer::serving(&[("claude-direct", "anthropic")]).await;
+    let mut direct_messages = messages_provider;
+    direct_messages.models.url = Some(format!("{}/models", direct.base_url));
+    let answer = crate::app::check_provider(&config, &core.state.catalog, json!(direct_messages))
+        .await
+        .unwrap();
+    assert_eq!(answer["models"], json!(["claude-direct"]), "{answer}");
+}
+
+#[tokio::test]
+async fn check_connection_reports_failure_when_the_sign_in_lead_route_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let hosted = crate::first_run_tests::stand().await;
+    hosted.service.lock().sharing = Some(json!({"version": 1, "offered": false}));
+    crate::first_run_tests::signed_in_as(&hosted, root.path(), &hosted.preset.sign_in).await;
+    let config = Config {
+        providers: hosted.preset.providers.clone(),
+        sign_ins: BTreeMap::from([(
+            hosted.preset.sign_in.clone(),
+            hosted.preset.oauth.clone().unwrap(),
+        )]),
+        ..Config::default()
+    };
+    let core = core_in(root.path(), config, None);
+    crate::sharing::offers_in(&core, std::slice::from_ref(&hosted.preset)).await;
+    {
+        let mut service = hosted.service.lock();
+        service.hits.clear();
+        service.inference_answer = Some((
+            503,
+            Vec::new(),
+            json!({"error": {"code": "upstream_down", "message": "Service unavailable", "retryable": false}}),
+        ));
+    }
+
+    let err = format!("{:#}", check_connection(&core).await.unwrap_err());
+    assert!(err.contains("No provider is ready"), "{err}");
+    assert!(err.contains("upstream_down"), "{err}");
+    for secondary in &hosted.preset.providers[1..] {
+        assert!(
+            !err.contains(&secondary.id),
+            "secondary route {} must not be shown as failed: {err}",
+            secondary.id
+        );
+    }
+    let posts: Vec<String> = hosted
+        .service
+        .lock()
+        .hits
+        .iter()
+        .filter(|hit| hit.starts_with("POST "))
+        .cloned()
+        .collect();
+    assert_eq!(
+        posts.len(),
+        1,
+        "expected one probe to lead route: {posts:?}"
+    );
+    assert!(posts[0].ends_with("/responses"), "{posts:?}");
 }
 
 /// Removing an account's last provider takes down its cards, though its
@@ -8405,6 +8972,7 @@ async fn explicit_epoch_cold_start_delayed_secret_read_never_poisons_replacement
         model: "m".into(),
         owned_by: None,
         dialect: river_pilot_harness::dialect::Dialect::default(),
+        listing_prefers_search_tool: false,
     };
     let client_a = RoutedClient::new(core.clone());
     secrets.hold_first_pinned_read.store(true, Ordering::SeqCst);
@@ -8957,6 +9525,7 @@ async fn explicit_epoch_standalone_route_re_resolves_before_binding_new_epoch() 
         model: "m".into(),
         owned_by: None,
         dialect: river_pilot_harness::dialect::Dialect::default(),
+        listing_prefers_search_tool: false,
     };
 
     // Endpoint changes from A to B in settings BEFORE `client_for` runs on the
@@ -9221,6 +9790,7 @@ async fn explicit_epoch_saved_key_base_url_edit_resets_gate_and_re_resolves_stal
         model: "m".into(),
         owned_by: None,
         dialect: river_pilot_harness::dialect::Dialect::default(),
+        listing_prefers_search_tool: false,
     };
 
     // 2. Edit ONLY `baseUrl` to working endpoint B (keeping existing `session:` handle).
@@ -9839,4 +10409,174 @@ async fn a_saved_listing_proves_a_model_in_use_and_picks_none() {
     assert_eq!(started().in_use(&config).await, own);
     // One that never answered proves nothing.
     assert_eq!(Catalog::default().in_use(&config).await, None);
+}
+
+/// A thread's send reads the thread from the reader pool, so a write that
+/// holds the store does not stall it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_send_does_not_wait_on_the_store_write_lock() -> Result<()> {
+    let server = ModelServer::serving(&[("m", "vendor")]).await;
+    let (_root, core) = core_with(
+        config_with(vec![server.provider("own", Api::Responses)]),
+        None,
+    );
+    let thread_id = uuid::Uuid::new_v4().to_string();
+    let workspace = crate::model::Workspace {
+        cwd: "/tmp".into(),
+        repository: None,
+        branch: None,
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    };
+    core.state
+        .store
+        .lock()
+        .create(&thread_id, "Send", workspace)?;
+    let client = RoutedClient::new(core.clone()).with_thread(thread_id);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::Builder::new()
+        .name("store-writer".into())
+        .spawn({
+            let core = core.clone();
+            move || {
+                let _store = core.state.store.lock();
+                held_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30)).is_ok()
+            }
+        })?;
+    held_rx.recv()?;
+    let sent = turn(&client, "own/m").await;
+    let _ = release_tx.send(());
+    assert!(
+        writer.join().unwrap(),
+        "the send waited for the store write lock"
+    );
+    sent
+}
+
+/// `listing_prefers_search_tool` survives both `client_for` dialect rebuilds
+/// (live-provider endpoint refresh and context-window `modelId` override), and
+/// best-effort lookup on a signed-out hosted-search provider never fails
+/// `route()` ahead of `accounts.require_ready()`.
+#[tokio::test]
+async fn listing_prefers_search_tool_survives_client_for_rebuilds_and_signed_out_routing()
+-> Result<()> {
+    let server_a = ModelServer::respond(|_| {
+        let body = json!({
+            "object": "list",
+            "data": [
+                {"id": "opt-in", "owned_by": "openai", "prefers_search_tool": true},
+                {"id": "default", "owned_by": "openai"}
+            ]
+        })
+        .to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}",
+            body.len()
+        )
+    })
+    .await;
+    let server_b = ModelServer::serving(&[("opt-in", "openai")]).await;
+
+    // 1. Third-party custom provider: never fetches `/models` on cold route
+    //    AND never honors `prefers_search_tool` even once cached.
+    let mut third_party = server_a.provider("custom", Api::Responses);
+    third_party.dialect.hosted_search = true;
+    third_party.credential = Credential::None;
+
+    // 2. Hosted account preset (`offer_field().is_some()`): honors the flag on
+    //    endpoint A, preserves it across context-window `modelId` rebuilds, and
+    //    re-resolves it (dropping A's opt-in) when endpoint A is replaced by B.
+    let offer_preset = crate::provider::presets()
+        .iter()
+        .find(|preset| preset.model_offer_field.is_some())
+        .expect("hosted account preset with model_offer_field exists");
+    let mut hosted = offer_preset
+        .providers
+        .iter()
+        .find(|p| p.api == Api::Responses)
+        .expect("hosted account Responses provider")
+        .clone();
+    hosted.base_url = server_a.base_url.clone();
+    hosted.models.url = Some(format!("{}/models", server_a.base_url));
+    hosted.credential = Credential::None;
+    let hosted_id = hosted.id.clone();
+
+    let mut config = config_with(vec![third_party.clone(), hosted.clone()]);
+    config.models.insert(
+        format!("{hosted_id}/opt-in"),
+        ModelInfo {
+            context_windows: vec![200_000, 1_000_000],
+            windows: [(
+                "1000000".into(),
+                WindowOverride {
+                    model_id: Some("opt-in-long".into()),
+                    header: None,
+                },
+            )]
+            .into(),
+        },
+    );
+    let (_root, core) = core_with(config, None);
+
+    // Cold third-party provider triggers 0 `GET /models` calls and never gets the flag.
+    let cold_tp = route(&core.state, "custom/opt-in").await?;
+    assert_eq!(server_a.listings(), 0);
+    assert!(!cold_tp.listing_prefers_search_tool);
+    assert!(!cold_tp.dialect.prefers_search_tool);
+    assert_eq!(cold_tp.owned_by, None);
+    core.state.catalog.models(&third_party, false).await?;
+    let warm_tp = route(&core.state, "custom/opt-in").await?;
+    assert!(!warm_tp.listing_prefers_search_tool);
+    assert!(!warm_tp.dialect.prefers_search_tool);
+
+    // Hosted account preset honors `prefers_search_tool` only for flagged models.
+    let default_route = route(&core.state, &format!("{hosted_id}/default")).await?;
+    assert!(!default_route.listing_prefers_search_tool);
+    assert!(!default_route.dialect.prefers_search_tool);
+
+    let opt_in_route = route(&core.state, &format!("{hosted_id}/opt-in")).await?;
+    assert!(opt_in_route.listing_prefers_search_tool);
+    assert!(opt_in_route.dialect.prefers_search_tool);
+
+    // Context-window `modelId` dialect rebuild on the same endpoint preserves it.
+    let tiered = RoutedClient::new(core.clone())
+        .with_window(1_000_000)
+        .client_for(opt_in_route.clone(), &format!("{hosted_id}/opt-in"))?;
+    assert!(tiered.route.listing_prefers_search_tool);
+    assert!(tiered.route.dialect.prefers_search_tool);
+
+    // Switching to replacement endpoint B (which omits `prefers_search_tool`)
+    // MUST re-resolve from B's cached listing (defaulting to false) so endpoint
+    // A's opt-in never leaks onto B.
+    {
+        let mut cfg = core.state.config.lock();
+        let entry = cfg
+            .providers
+            .iter_mut()
+            .find(|p| p.id == hosted_id)
+            .unwrap();
+        entry.base_url = server_b.base_url.clone();
+        entry.models.url = Some(format!("{}/models", server_b.base_url));
+    }
+    let refreshed =
+        RoutedClient::new(core.clone()).client_for(opt_in_route, &format!("{hosted_id}/opt-in"))?;
+    assert_eq!(refreshed.route.provider.base_url, server_b.base_url);
+    assert!(!refreshed.route.listing_prefers_search_tool);
+    assert!(!refreshed.route.dialect.prefers_search_tool);
+
+    // Signed-out hosted-search provider without saved owner_dialects still routes
+    // without failing early ahead of `accounts.require_ready()`.
+    let mut signed_out = hosted.clone();
+    signed_out.id = "signed-out".into();
+    signed_out.owner_dialects.clear();
+    signed_out.credential = Credential::Session("missing-account".into());
+    core.state.config.lock().providers.push(signed_out);
+    let unauthed = route(&core.state, "signed-out/opt-in").await?;
+    assert!(!unauthed.listing_prefers_search_tool);
+    assert!(!unauthed.dialect.prefers_search_tool);
+    Ok(())
 }

@@ -20,6 +20,8 @@
 //!    automatically falls back to direct SSH (`transport: "ssh_fallback"`) with
 //!    `cli exec` still succeeding (zero lockout).
 //! 6. Re-allowing Daemon A on B + `reconnect_host` heals back to `transport: "iroh"`.
+//!    When Daemon B changes its relays after that, Daemon A hears of them over
+//!    direct SSH, and keeps the address that was entered for Daemon B by hand.
 //! 7. `--no-fallback` refuses direct-SSH fallback when Daemon B disallows Daemon A.
 #![cfg(unix)]
 #![allow(
@@ -331,6 +333,16 @@ impl Drop for PrivateSshd {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Waits until it is so, or fails with `never`.
+fn wait_until(never: &str, mut so: impl FnMut() -> Result<bool>) -> Result<()> {
+    let deadline = Instant::now() + WAIT;
+    while !so()? {
+        ensure!(Instant::now() < deadline, "{never}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
 }
 
 /// One isolated `river-pilot-daemon run` process in its own `RIVER_PILOT_HOME`, killed on drop.
@@ -792,6 +804,79 @@ fn live_openssh_over_iroh_links_exec_sync_revoke_fallback_and_heal() -> Result<(
     })?;
     assert_eq!(healed["transport"], "iroh");
     assert_eq!(healed["irohPath"], "direct");
+
+    // 5b. Daemon B changes its relays while Daemon A can reach it only over
+    //     direct SSH: the address entered for it by hand, as of a router that
+    //     forwards a port, does not work for now. Daemon A hears of the relays
+    //     there, and keeps that address, which Daemon B does not know.
+    let by_hand = "127.0.0.1:9";
+    let enable = ["hosts", "enable", "peer-b", "--endpoint", &id_b, "--addr"];
+    daemon_a.cli_json(&[&enable[..], &[by_hand, "--json"]].concat())?;
+    // Started again, it no longer remembers where else Daemon B was.
+    let ssh_wrapper_for_restart = daemon_a.ssh_wrapper.clone();
+    drop(daemon_a);
+    let daemon_a =
+        IsolatedDaemon::start(home_a.clone(), sealed_home.clone(), ssh_wrapper_for_restart)?;
+    daemon_a.wait_peer("peer-b", |p| {
+        p["state"] == "connected" && p["transport"] == "ssh_fallback"
+    })?;
+    let dials = home_a.join("config/iroh-hosts.toml");
+    ensure!(!fs_err::read_to_string(&dials)?.contains("relays"));
+    // Nothing answers there, and nothing leaves this machine.
+    let relay = "https://127.0.0.1:1/";
+    let patch = json!({"connections": {"relays": [relay]}});
+    control::session_call(
+        &daemon_b.dirs,
+        json!({"request": "act", "action": {"action": "set_config", "patch": patch}}),
+        "connections",
+        WAIT,
+    )?;
+    // Once it uses them, a linked computer is told so and no address. A window
+    // is told nothing.
+    let greets = |host: &str| {
+        let hello = json!({"hello": {
+            "role": "control",
+            "client": "c",
+            "protocol": river_pilot_core::link::wire::PROTOCOL,
+            "host": host,
+            "link_level": river_pilot_core::link::wire::LINK_LEVEL,
+            "capabilities": ["hosts"],
+        }});
+        let line = format!("{hello}\n");
+        let answer = raw_control_line(&daemon_b.dirs.socket, line.as_bytes())?;
+        let hello = answer["hello"].as_object().cloned();
+        hello.with_context(|| format!("{host:?} was turned away: {answer}"))
+    };
+    let named = json!({"endpoint": id_b, "relays": [relay]});
+    wait_until("Daemon B never named its relay", || {
+        Ok(greets("some-daemon")?.get("iroh") == Some(&named))
+    })?;
+    ensure!(!greets("")?.contains_key("iroh"));
+    daemon_a.backend("reconnect_host", json!({ "host": "peer-b" }))?;
+    wait_until("Daemon A never saved it", || {
+        Ok(fs_err::read_to_string(&dials)?.contains(relay))
+    })?;
+    ensure!(fs_err::read_to_string(&dials)?.contains(by_hand));
+    // The log names the computer, never where it is.
+    let mut said = Vec::new();
+    wait_until("nothing in the log", || {
+        let log = fs_err::read_to_string(home_a.join("daemon.stderr.log"))?;
+        let of_it = |line: &&str| line.contains("saved the relays this computer uses");
+        said = log.lines().filter(of_it).map(str::to_owned).collect();
+        Ok(!said.is_empty())
+    })?;
+    let where_it_is = ["127.0.0.1", &id_b];
+    ensure!(
+        said.len() == 1
+            && said[0].contains("peer-b")
+            && !where_it_is.iter().any(|it| said[0].contains(it)),
+        "{said:?}"
+    );
+    let status = daemon_b.cli_json(&["hosts", "status", "--json"])?;
+    let addr_b_new = status["endpoint"]["addrs"][0]
+        .as_str()
+        .context("Daemon B's address")?
+        .to_owned();
 
     // 6. `--no-fallback` must NOT fall back to direct SSH when Daemon B disallows Daemon A!
     //    Keep a dummy peer allowed on B so B's endpoint stays up and rejects A

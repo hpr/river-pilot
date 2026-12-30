@@ -3,7 +3,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -472,6 +472,7 @@ async fn a_replaced_connection_served_late_keeps_the_new_session_backoff() -> Re
         shared: false,
         os: None,
         home: None,
+        iroh: None,
     };
     let (_client_end, server_end) = tokio::io::duplex(64 * 1024);
     let (reader, writer) = tokio::io::split(server_end);
@@ -721,6 +722,9 @@ pub(crate) struct Owner {
     pub(crate) offline: AtomicBool,
     /// The owner dialed the hub, so the link is one the hub accepted.
     pub(crate) inbound: AtomicBool,
+    /// `Session::data_connection`: moved on as the data half drops and
+    /// opens again.
+    pub(crate) data_connection: AtomicU64,
     /// Answers `ItemsSince` as a build without pages does: it ignores `limit_bytes` and `changed`.
     without_pages: AtomicBool,
 }
@@ -762,6 +766,10 @@ impl Session for Owner {
 
     fn connected(&self) -> bool {
         !self.offline.load(Ordering::Relaxed)
+    }
+
+    fn data_connection(&self) -> u64 {
+        self.data_connection.load(Ordering::Relaxed)
     }
 
     fn silent_for(&self) -> Option<Duration> {
@@ -808,6 +816,7 @@ pub(crate) fn linked(capabilities: &[&'static str]) -> Result<Pair> {
         before: Mutex::default(),
         offline: AtomicBool::new(false),
         inbound: AtomicBool::new(false),
+        data_connection: AtomicU64::new(0),
         without_pages: AtomicBool::new(false),
     });
     hub.state.peers.register(Arc::new(Peer::new(
@@ -4801,6 +4810,7 @@ async fn shared_host_cannot_trigger_menu_actions_or_modify_personal_warps() -> R
         color: 2,
         style: Default::default(),
         shared_host: None,
+        standing_orders: None,
     };
     shared_thread.warp = Some(shared_warp.id.clone());
     crate::replica::apply_snapshot(
@@ -4941,6 +4951,7 @@ async fn shared_warp_create_update_and_delete_route_directly_and_reject_mixed_ho
         color: 1,
         style: Default::default(),
         shared_host: None,
+        standing_orders: None,
     };
     crate::replica::apply_snapshot(
         &core,
@@ -4992,6 +5003,7 @@ async fn shared_warp_create_update_and_delete_route_directly_and_reject_mixed_ho
             warp: shared_warp.id.clone(),
             name: Some("Renamed Team".into()),
             color: None,
+            standing_orders: None,
         },
     )
     .await?;
@@ -5171,6 +5183,7 @@ async fn shared_warp_create_update_and_delete_route_directly_and_reject_mixed_ho
         color: 5,
         style: Default::default(),
         shared_host: None,
+        standing_orders: None,
     };
     crate::replica::apply(
         &core,
@@ -5284,6 +5297,7 @@ async fn shared_host_dissolution_tombstone_and_retrust_warp_reconciliation() -> 
         color: 2,
         style: Default::default(),
         shared_host: None,
+        standing_orders: None,
     };
     let gone_warp = crate::warps::Warp {
         id: "55555555-5555-4555-8555-555555555555".into(),
@@ -5291,6 +5305,7 @@ async fn shared_host_dissolution_tombstone_and_retrust_warp_reconciliation() -> 
         color: 3,
         style: Default::default(),
         shared_host: None,
+        standing_orders: None,
     };
     let tid = thread(&remote_core, "Shared thread")?;
     let mut shared_thread = remote_core.state.store.lock().thread(&tid)?;
@@ -7191,6 +7206,7 @@ async fn shared_host_reconciles_personal_to_shared_warps_and_preserves_personal_
         color: 1,
         style: Default::default(),
         shared_host: None,
+        standing_orders: None,
     };
     let mixed_warp = core.state.store.lock().create_warp("Mixed Warp")?;
     let empty_personal_warp = core.state.store.lock().create_warp("Empty Personal")?;

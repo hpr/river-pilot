@@ -669,10 +669,10 @@ fn a_tail_is_bounded_resumes_from_its_cursor_and_skips_other_tables() -> Result<
     let (_root, store) = store()?;
     let conn = &store.conn;
     let generation = json!(log::generation(conn)?);
-    for position in 0..600 {
-        list(conn, &format!("thread-{position:03}"), position, "active")?;
+    for position in 0..1500 {
+        list(conn, &format!("thread-{position:04}"), position, "active")?;
     }
-    list(conn, "thread-000", 0, "backlog")?;
+    list(conn, "thread-0000", 0, "backlog")?;
 
     let mut cursor = json!(0);
     let mut held = std::collections::BTreeMap::new();
@@ -680,8 +680,8 @@ fn a_tail_is_bounded_resumes_from_its_cursor_and_skips_other_tables() -> Result<
     loop {
         let reply = tail(conn, &generation, &cursor, Some(usize::MAX))?;
         assert!(
-            serde_json::to_vec(&reply)?.len() < 64 * 1024,
-            "no reply reaches 64 KiB, whatever the client asks for"
+            serde_json::to_vec(&reply)?.len() < 132 * 1024,
+            "no reply reaches 132 KiB, whatever the client asks for"
         );
         for entry in reply["entries"].as_array().into_iter().flatten() {
             held.insert(
@@ -695,9 +695,9 @@ fn a_tail_is_bounded_resumes_from_its_cursor_and_skips_other_tables() -> Result<
             break;
         }
     }
-    assert!(calls > 1, "600 rows do not fit one reply");
-    assert_eq!(held.len(), 600);
-    assert_eq!(held["thread-000"], "backlog", "the newest copy of a row");
+    assert!(calls > 1, "1500 rows do not fit one reply");
+    assert_eq!(held.len(), 1500);
+    assert_eq!(held["thread-0000"], "backlog", "the newest copy of a row");
 
     conn.execute(
         "INSERT INTO threads VALUES('t', json_object('id','t','host',?1,'title','t'))",
@@ -3822,6 +3822,176 @@ async fn replica_need_digests_and_repos_digest_skip_unchanged_and_send_surgical_
     assert_eq!(sent_repos.len(), 19);
     assert!(!sent_repos.contains(&tid.as_str()));
 
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// A sync read waits for a write of a thread it wants, and never for a
+/// write of another thread, nor for any write when it wants none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_read_waits_only_for_a_write_of_a_thread_it_wants() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let after = backfill(&core)?;
+    let wanted = thread(&core, "Wanted")?;
+    let other = thread(&core, "Folded elsewhere")?;
+    for id in [&wanted, &other] {
+        write(&core, id, "u0", "user", json!({"text": "prompt"}))?;
+    }
+    let after = caught_up(&core, after)?;
+    turn_rows::catch_up(&core, &wanted)?;
+    ensure!(
+        turn_rows::position(&core.state.reader.lock().conn, &wanted)?.is_some(),
+        "the wanted thread is folded"
+    );
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let read = |want: Vec<String>| {
+        let core = core.clone();
+        let args = TailArgs {
+            generation: generation.clone(),
+            after: after.0,
+            want,
+            limit_bytes: None,
+        };
+        std::thread::spawn(move || sync::tail_folded(&core, args))
+    };
+
+    let folding = turn_rows::FOLDING.lock();
+    let writing = turn_rows::Writing::start(&other);
+    for want in [vec![wanted.clone()], Vec::new()] {
+        let reading = read(want.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !reading.is_finished() {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "a sync read wanting {want:?} waited for a write of {other}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let reply = reading
+            .join()
+            .map_err(|_| anyhow::anyhow!("the sync read panicked"))??;
+        assert!(reply.get("rebase").is_none(), "{reply}");
+    }
+    drop(writing);
+    drop(folding);
+
+    let writing = turn_rows::Writing::start(&wanted);
+    let reading = read(vec![wanted.clone()]);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(
+        !reading.is_finished(),
+        "a sync read waits for a write of a thread it wants"
+    );
+    drop(writing);
+    let reply = reading
+        .join()
+        .map_err(|_| anyhow::anyhow!("the sync read panicked"))??;
+    assert!(reply.get("rebase").is_none(), "{reply}");
+
+    let seen = turn_rows::read_whole(&core, std::slice::from_ref(&wanted), |conn| {
+        core.state.store.lock().conn.execute(
+            "INSERT INTO turns VALUES(?1,999999,1,1,0,json_object('entries',json_array()))",
+            [&wanted],
+        )?;
+        Ok(conn.query_row(
+            "SELECT count(*) FROM turns WHERE thread_id=?1 AND seq=999999",
+            [&wanted],
+            |row| row.get::<_, i64>(0),
+        )?)
+    })?;
+    assert_eq!(seen, 0, "a write committed during the read is not seen");
+    core.state.store.lock().conn.execute(
+        "DELETE FROM turns WHERE thread_id=?1 AND seq=999999",
+        [&wanted],
+    )?;
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// A replica cursor more than `SMALL_SCAN` entries behind is sent the
+/// changes to the small tables, not the whole of them, once the log is read
+/// by table; only a store still scanning the log sends the whole.
+#[tokio::test]
+async fn a_replica_cursor_far_behind_is_sent_small_table_changes_when_the_log_is_read_by_table()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let idle = thread(&core, "Queued before the cursor")?;
+    core.state
+        .store
+        .lock()
+        .enqueue(&idle, "old".into(), Vec::new(), Vec::new())?;
+    let mut ids = Vec::new();
+    for n in 0..4 {
+        ids.push(thread(&core, &format!("Far behind {n}"))?);
+    }
+    let after = log::head(&core.state.reader.lock().conn)?.0;
+    core.state.store.lock().conn.execute_batch(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<120000)
+         INSERT INTO log(tbl,key,thread_id,owned) SELECT 'repo_urls','/pad',NULL,0 FROM n;",
+    )?;
+    for id in &ids {
+        core.state
+            .store
+            .lock()
+            .patch(json!({"id": id, "title": format!("Changed {id}")}))?;
+    }
+    core.state
+        .store
+        .lock()
+        .enqueue(&ids[0], "waiting".into(), Vec::new(), Vec::new())?;
+    let head = log::head(&core.state.reader.lock().conn)?.0;
+    ensure!(head - after > 100_000, "the cursor is far behind");
+    let tbl_keys = |reply: &Value, tbl: &str| -> Vec<String> {
+        reply["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["tbl"] == tbl)
+            .filter_map(|entry| entry["key"].as_str().map(str::to_owned))
+            .collect()
+    };
+    for (mode, sql) in [
+        (log::TblIndexMode::Materialized, ""),
+        (
+            log::TblIndexMode::LegacyIndex,
+            "UPDATE maintenance SET done=0 WHERE task='log_tbl_entries_backfill';
+             CREATE INDEX log_tbl_seq ON log(tbl, seq);",
+        ),
+        (log::TblIndexMode::Fallback, "DROP INDEX log_tbl_seq;"),
+    ] {
+        core.state.store.lock().conn.execute_batch(sql)?;
+        assert_eq!(log::tbl_index_mode(&core.state.reader.lock().conn)?, mode);
+        let reply = read(json!({"generation": generation, "after": after}))?;
+        let full = mode == log::TblIndexMode::Fallback;
+        assert_eq!(reply["queuedAll"], full, "{mode:?}");
+        assert_eq!(reply["inboxAll"], full, "{mode:?}");
+        let queues: std::collections::HashSet<String> =
+            tbl_keys(&reply, "queue").into_iter().collect();
+        assert_eq!(
+            queues.contains(&idle),
+            full,
+            "{mode:?}: the queue of a thread unchanged since the cursor"
+        );
+        let threads: std::collections::HashSet<String> =
+            tbl_keys(&reply, "thread").into_iter().collect();
+        for id in &ids {
+            assert!(threads.contains(id), "{mode:?}: thread {id} missing");
+            assert!(queues.contains(id), "{mode:?}: queue {id} missing");
+        }
+        assert!(
+            reply["through"]
+                .as_i64()
+                .is_some_and(|through| through >= head),
+            "{mode:?}: {}",
+            reply["through"]
+        );
+    }
     core.state.agent.shutdown();
     Ok(())
 }

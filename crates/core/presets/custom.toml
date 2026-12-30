@@ -1,7 +1,7 @@
 # Any OpenAI-compatible server: its base URL and, if it needs one, a key.
 id = "custom"
 name = "Custom"
-description = "Any OpenAI-compatible API: give its base URL and key."
+description = "OpenAI-compatible APIs of your own, by base URL and key."
 connect = "custom"
 order = 1000
 

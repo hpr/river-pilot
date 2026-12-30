@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
-    cache::Level,
-    client::Client,
+    cache::{Cache, Level},
+    client::{Client, Policy},
     sim::{Delivery, FakeHost, Link, Rng, Seen, client, converged, holds_opened, settle},
     wire::{Body, Call},
 };
@@ -1236,4 +1236,92 @@ fn stale_turns_reply_predating_cursor_never_corrupts_held_from_coverage() -> Res
 
     settle(&mut client, &mut host, &mut link, &mut seen, 0.0)?;
     converged(&client, &host)
+}
+
+/// A client asking for larger pages than the host answers gets the host's
+/// pages and converges, as a hub asking 128 KiB does of an owner that
+/// answers at most 60 KiB.
+#[test]
+fn pages_larger_than_the_host_answers_converge() -> Result<()> {
+    let mut host = FakeHost::new(5, 200, 20);
+    let dir = tempfile::tempdir()?;
+    let cache = Cache::open(&dir.path().join("cache.sqlite"), "vm-ada", GB, 3)?;
+    let page = 128 * 1024;
+    let policy = Policy {
+        wanted: 30,
+        first_page: page,
+        page,
+    };
+    let mut client = Client::new(cache, policy);
+    let opened: Vec<String> = host.listed().into_iter().take(30).collect();
+    for (now, thread) in opened.iter().enumerate() {
+        client.open(thread, i64::try_from(now)?)?;
+    }
+    let (mut link, mut seen) = (Link::slow(5, 0.0), Seen::default());
+    settle(&mut client, &mut host, &mut link, &mut seen, 0.0)?;
+    converged(&client, &host)?;
+    holds_opened(&client, &host, &opened, 30, 3)?;
+    ensure!(
+        link.largest_reply < page,
+        "the host answered {} bytes",
+        link.largest_reply
+    );
+    Ok(())
+}
+
+/// A client that marks each turns page partial and syncs after it holds
+/// what one that does not holds, and ends unmarked.
+#[test]
+fn marking_pages_holds_the_same_rows_and_ends_unmarked() -> Result<()> {
+    let settled = |mark: bool| -> Result<(Client, tempfile::TempDir)> {
+        let mut host = FakeHost::new(7, 40, 10);
+        let dir = tempfile::tempdir()?;
+        let mut client = client(&dir, GB, 3)?;
+        for (now, thread) in host.listed().iter().take(10).enumerate() {
+            client.open(thread, i64::try_from(now)?)?;
+        }
+        let mut link = Link::slow(7, 0.0);
+        let mut marked = 0;
+        for _ in 0..10_000 {
+            let Some(call) = client.next_call()? else {
+                break;
+            };
+            let reply = link.carry(&mut host, &call)?.reply()?;
+            if !mark {
+                client.reply(&call, &reply)?;
+                continue;
+            }
+            client.reply_marking_pages(&call, &reply)?;
+            if matches!(call, Call::Turns { .. } | Call::Newest { .. }) {
+                ensure!(client.cache.meta()?.partial, "a page marks the cache");
+                ensure!(
+                    matches!(client.next_call()?, Some(Call::Sync { .. })),
+                    "a marked page is followed by a sync"
+                );
+                marked += 1;
+            }
+        }
+        ensure!(client.next_call()?.is_none(), "the client did not settle");
+        ensure!(
+            (marked > 0) == mark,
+            "{marked} pages marked with mark {mark}"
+        );
+        ensure!(!client.cache.meta()?.partial, "a settled cache is unmarked");
+        converged(&client, &host)?;
+        Ok((client, dir))
+    };
+    let (plain, _plain_dir) = settled(false)?;
+    let (marking, _marking_dir) = settled(true)?;
+    for tbl in ["directory", "turns"] {
+        let held = |client: &Client| -> Result<Vec<(String, String)>> {
+            Ok(client
+                .cache
+                .rows(tbl)?
+                .into_iter()
+                .map(|(key, _, body)| (key, body))
+                .collect())
+        };
+        ensure!(held(&plain)? == held(&marking)?, "the {tbl} rows differ");
+    }
+    Ok(())
 }

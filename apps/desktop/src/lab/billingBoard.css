@@ -1,0 +1,49 @@
+html,
+body,
+#root {
+  height: auto;
+  overflow: visible;
+}
+.billing-board {
+  width: 1180px;
+  box-sizing: border-box;
+  padding: 28px;
+  background: var(--canvas);
+  color: var(--text);
+  font:
+    13px/1.45 system-ui,
+    sans-serif;
+}
+.billing-board > div {
+  columns: 2;
+  column-gap: 28px;
+}
+.billing-board > div + div {
+  margin-top: 26px;
+}
+.billing-board figure {
+  break-inside: avoid;
+  margin: 0 0 26px;
+}
+.billing-board figcaption {
+  margin: 0 0 7px 2px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.billing-board .modal {
+  width: auto;
+  max-height: none;
+  padding: 16px 18px;
+  box-shadow: none;
+  overflow: visible;
+}
+.billing-board .settings-body {
+  display: block;
+  padding: 0;
+  overflow: visible;
+}
+.billing-board .billing-control:first-child {
+  padding-top: 0;
+  border-top: 0;
+}

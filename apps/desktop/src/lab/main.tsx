@@ -103,6 +103,9 @@ if ('__TAURI_INTERNALS__' in window)
 // `lab.html?sounds=1` is not a scene: a board to hear each of Sortie's sounds by itself.
 else if (params.has('sounds'))
   void import('./soundBoard').then(({ mountSoundBoard }) => mountSoundBoard(root));
+// `lab.html?billing=reload` is a board of the billing controls in each of their states.
+else if (params.has('billing'))
+  void import('./billingBoard').then(({ mountBillingBoard }) => mountBillingBoard(root, params));
 else if (name && Object.hasOwn(scenes, name)) void open(name as SceneName);
 else {
   const report = installHost(scenes.threads);

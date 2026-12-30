@@ -41,7 +41,7 @@ import { fencedSource, Tex } from './MarkdownMath';
 import { highlightedCode } from './highlightedCode';
 import { streamingMarkdown } from './streamingMarkdown';
 import type { PrContext } from './githubRepositories';
-import { remarkPrLinks } from './prLinks';
+import { otherRepositoryNames, remarkPrLinks } from './prLinks';
 import { PrLink } from './PrLink';
 import { pullRequestUrl } from './prPreviews';
 import { useCommit } from './githubCommits';
@@ -52,13 +52,14 @@ import { toJsxRuntime } from 'hast-util-to-jsx-runtime';
 import type { Element, ElementContent, Root } from 'hast';
 import type { PluggableList } from 'unified';
 import { markdownPlugins } from './markdownTree';
+import { inlineTree } from './inlineMarkdown';
 import { mayContainGitHubReference, parseChatMarkdown, referenceSignature } from './markdownCache';
 import {
   bareFileCandidate,
   fileReference,
   formatFileLocation,
   inlineFileReference,
-  resolveInlineFileReference,
+  type FileReference,
 } from './fileReference';
 import { classifyLink, formatWebDestination, isRedundantWebDestination } from './linkClassifier';
 import {
@@ -135,6 +136,9 @@ interface MarkdownProps {
   tree?: Root;
   /** Render each single newline as a line break, as typed in a message. */
   breaks?: boolean;
+  /** Render as one flowing line (`inlineTree`), for a strip with no room for blocks. Not for text
+   * that is still `streaming`. */
+  inline?: boolean;
   cwd?: string;
   /** The host the document is on; `null` for this machine; absent to take the surface's `FileHost`. */
   host?: string | null;
@@ -159,6 +163,7 @@ function areMarkdownPropsEqual(prev: MarkdownProps, next: MarkdownProps): boolea
     prev.text !== next.text ||
     prev.tree !== next.tree ||
     Boolean(prev.breaks) !== Boolean(next.breaks) ||
+    Boolean(prev.inline) !== Boolean(next.inline) ||
     prev.cwd !== next.cwd ||
     prev.host !== next.host ||
     prev.threadId !== next.threadId ||
@@ -185,6 +190,7 @@ export const Markdown = memo(function Markdown({
   text,
   tree,
   breaks,
+  inline,
   cwd,
   host,
   threadId,
@@ -229,8 +235,11 @@ export const Markdown = memo(function Markdown({
       ]);
     // Local times split text nodes, so they follow the plugins that read source positions.
     plugins.push(remarkPlanIds, remarkLocalTimes);
-    return streamingMarkdown(plugins, !!activeRepoUrl, (root) =>
-      renderTree(root, activeComponents),
+    return streamingMarkdown(
+      plugins,
+      !!activeRepoUrl,
+      (root) => renderTree(root, activeComponents),
+      otherRepositoryNames(activeRepoUrl, activeRepositories, activePrs),
     );
   }, [
     incremental,
@@ -263,8 +272,11 @@ export const Markdown = memo(function Markdown({
     activeListed,
   ]);
   const content = useMemo(
-    () => (streamRender ? streamRender(text) : renderTree(hast!, activeComponents)),
-    [streamRender, hast, text, activeComponents],
+    () =>
+      streamRender
+        ? streamRender(text)
+        : renderTree(inline ? inlineTree(hast!) : hast!, activeComponents),
+    [streamRender, hast, text, inline, activeComponents],
   );
   const [shown] = useState(Date.now);
   const writtenAt = Date.parse(at ?? '');
@@ -294,52 +306,113 @@ export const Markdown = memo(function Markdown({
   );
 }, areMarkdownPropsEqual);
 
+const PLAIN_CODE_WHITESPACE = /\s/;
+const INLINE_FILE_PATH_HINT = /[./\\:#]/;
+
+/**
+ * Fast O(1) pre-filter before running `inlineFileReference` / `bareFileCandidate`:
+ * every explicit path or bare filename contains `.`, `/`, `\`, `:`, `#`, or starts
+ * with an ASCII uppercase letter (`Makefile`, `Dockerfile`), and never contains whitespace.
+ */
+function mayBeInlineFileCode(text: string): boolean {
+  if (!text || text.length > 1024 || PLAIN_CODE_WHITESPACE.test(text)) return false;
+  const first = text.charCodeAt(0);
+  if (first >= 65 && first <= 90) return true;
+  return INLINE_FILE_PATH_HINT.test(text);
+}
+
+function ResolvableCode({
+  text,
+  candidateName,
+  explicitRef,
+  ltr,
+  children,
+}: {
+  text: string;
+  candidateName: string;
+  explicitRef?: FileReference;
+  ltr: 'ltr' | undefined;
+  children: ReactNode;
+}) {
+  const { cwd, host } = useContext(MarkdownContext);
+  const capabilities = useContext(DaemonCapabilities);
+  const canResolveBasenames = ownerRuns(
+    host ?? undefined,
+    RESOLVE_WORKSPACE_BASENAMES,
+    capabilities,
+  );
+  const resolvedPath = useWorkspaceBasename(cwd, host, candidateName, canResolveBasenames);
+  if (explicitRef) {
+    const href =
+      typeof resolvedPath === 'string' && resolvedPath !== explicitRef.path
+        ? formatFileLocation(resolvedPath, explicitRef.location)
+        : text;
+    return (
+      <PathChip href={href} visibleText={text}>
+        <code dir={ltr}>{children}</code>
+      </PathChip>
+    );
+  }
+  return typeof resolvedPath === 'string' ? (
+    <PathChip href={resolvedPath} visibleText={text}>
+      <code dir={ltr}>{children}</code>
+    </PathChip>
+  ) : (
+    <code dir={ltr}>{children}</code>
+  );
+}
+
 function MarkdownCode({ children, className, node }: ComponentProps<'code'> & ExtraProps) {
   const insideLink = useContext(InsideLink);
-  const { cwd, host, bidi } = useContext(MarkdownContext);
-  const capabilities = useContext(DaemonCapabilities);
+  const { bidi } = useContext(MarkdownContext);
   const ltr = bidi ? 'ltr' : undefined;
   const text = String(children);
+  if (className) {
+    const language = /\blanguage-(\S+)/.exec(className)?.[1];
+    if (language === 'math') return <Tex tex={text} display={/\bmath-display\b/.test(className)} />;
+    if (language) return <HighlightedCode text={text} language={language} className={className} />;
+  }
   const inline =
     !className && node?.position?.start.line === node?.position?.end.line && !text.includes('\n');
-  const language = /\blanguage-(\S+)/.exec(className ?? '')?.[1];
-  const explicit = !insideLink && inline && inlineFileReference(text);
-  const explicitRef = explicit ? fileReference(text) : undefined;
-  const bare = !insideLink && inline && !explicit && bareFileCandidate(text);
-  const candidateName = bare
-    ? text
-    : explicitRef?.location && !explicitRef.path.includes('/') && !explicitRef.path.includes('\\')
-      ? explicitRef.path
-      : undefined;
-  const canResolveBasenames = candidateName
-    ? ownerRuns(host ?? undefined, RESOLVE_WORKSPACE_BASENAMES, capabilities)
-    : undefined;
-  const resolvedPath = useWorkspaceBasename(cwd, host, candidateName, canResolveBasenames);
-
-  if (language === 'math')
-    return <Tex tex={text} display={/\bmath-display\b/.test(className ?? '')} />;
-  if (language) return <HighlightedCode text={text} language={language} className={className} />;
-  if (insideLink || !inline)
+  if (insideLink || !inline || !mayBeInlineFileCode(text)) {
     return (
       <code dir={ltr} className={className}>
         {children}
       </code>
     );
-
-  const basenames =
-    candidateName && resolvedPath !== undefined
-      ? new Map<string, string | null>([[candidateName, resolvedPath]])
-      : undefined;
-  const matched = resolveInlineFileReference(text, basenames);
-  return matched ? (
-    <PathChip href={matched.href} visibleText={text}>
-      <code dir={ltr}>{children}</code>
-    </PathChip>
-  ) : (
-    <code dir={ltr} className={className}>
-      {children}
-    </code>
-  );
+  }
+  if (inlineFileReference(text)) {
+    const explicitRef = fileReference(text);
+    if (
+      explicitRef?.location &&
+      !explicitRef.path.includes('/') &&
+      !explicitRef.path.includes('\\')
+    ) {
+      return (
+        <ResolvableCode
+          text={text}
+          candidateName={explicitRef.path}
+          explicitRef={explicitRef}
+          ltr={ltr}
+        >
+          {children}
+        </ResolvableCode>
+      );
+    }
+    return (
+      <PathChip href={text} visibleText={text}>
+        <code dir={ltr}>{children}</code>
+      </PathChip>
+    );
+  }
+  if (bareFileCandidate(text)) {
+    return (
+      <ResolvableCode text={text} candidateName={text} ltr={ltr}>
+        {children}
+      </ResolvableCode>
+    );
+  }
+  return <code dir={ltr}>{children}</code>;
 }
 
 const HighlightedCode = memo(function HighlightedCode({

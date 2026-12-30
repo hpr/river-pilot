@@ -215,7 +215,18 @@ impl<T> BoundAccount<'_, T> {
         url: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<(StatusCode, String)> {
-        river_pilot_harness::auth::json_at(
+        self.request_with(method, url, body, &[]).await
+    }
+
+    /// `request` with more headers.
+    pub(crate) async fn request_with(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&serde_json::Value>,
+        headers: &[(&str, String)],
+    ) -> Result<(StatusCode, String)> {
+        river_pilot_harness::auth::json_at_with_headers(
             Endpoint {
                 auth: AuthScheme::Bearer,
                 ..self.provider.endpoint()
@@ -224,6 +235,7 @@ impl<T> BoundAccount<'_, T> {
             method,
             url,
             body,
+            headers.iter().map(|(name, value)| (*name, value.as_str())),
         )
         .await
     }

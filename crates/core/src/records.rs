@@ -400,7 +400,13 @@ fn trim_pr_row_to_budget(pr: &mut Value, budget: usize) -> Result<()> {
     if serde_json::to_vec(pr)?.len() < budget {
         return Ok(());
     }
-    for field in ["title", "error", "headRefName", "baseRefName"] {
+    for field in [
+        "title",
+        "error",
+        "requiredChecksError",
+        "headRefName",
+        "baseRefName",
+    ] {
         if let Some(text) = pr
             .get(field)
             .and_then(Value::as_str)
@@ -718,12 +724,23 @@ impl Store {
             ));
         }
         if id != caller {
+            let can_inspect_orders = self.find_thread(id)?.is_some_and(|target| {
+                self.authority_over(caller, &target)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            });
             if let Some(thread) = result["thread"].as_object_mut() {
                 thread.remove("draft");
                 thread.remove("instructions");
-                thread.remove("instructionsFile");
+                if !can_inspect_orders {
+                    thread.remove("instructionsFile");
+                    thread.remove("standingOrders");
+                }
             }
-            if let Some(journal) = result.get_mut("journal").and_then(Value::as_array_mut) {
+            if !can_inspect_orders
+                && let Some(journal) = result.get_mut("journal").and_then(Value::as_array_mut)
+            {
                 journal.retain(|entry| {
                     let kind = entry["kind"].as_str().unwrap_or("");
                     let data = &entry["data"];
@@ -731,8 +748,10 @@ impl Store {
                     !(kind == "settings"
                         && (data.get("instructions").is_some()
                             || data.get("instructionsFile").is_some()
+                            || data.get("standingOrders").is_some()
                             || text.starts_with("instructions:")
-                            || text.starts_with("instructionsFile:")))
+                            || text.starts_with("instructionsFile:")
+                            || text.starts_with("standingOrders:")))
                 });
             }
         }
@@ -2303,7 +2322,17 @@ impl Store {
         let now = self.now()?;
         let previous = rows(&self.conn, "SELECT body FROM prs WHERE id=?1", [&id])?.pop();
         pr["lastCheckedAt"] = json!(now);
-        pr["error"] = Value::Null;
+        // Mirror `requiredChecksError` into legacy `error` on persisted rows so
+        // pre-upgrade relay daemons (`mobile_dashboard::format_peer_dashboard`
+        // reading `pr_index`) and rollback builds emit `checkUnavailable: true`
+        // instead of letting phone clients classify unknown-required-checks PRs
+        // as Ready to merge. New readers distinguish this degraded lookup from
+        // a full PR fetch failure via `requiredChecksError`.
+        pr["error"] = pr["requiredChecksError"]
+            .as_str()
+            .filter(|e| !e.is_empty())
+            .map(|e| json!(e))
+            .unwrap_or(Value::Null);
         crate::needs_human::mark_unknown_since(&mut pr, previous.as_ref(), &now);
         let kind = crate::needs_human::pr_kind(&pr);
         pr["needsHumanSince"] = if kind.is_some()
@@ -2322,6 +2351,25 @@ impl Store {
             Value::Null
         };
         self.observe_needs_pr(&pr)?;
+        let mut stored_pr = pr.clone();
+        if stored_pr["requiredChecksError"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty())
+        {
+            let failures = previous
+                .as_ref()
+                .and_then(|prev| prev["failures"].as_i64())
+                .unwrap_or(0)
+                .saturating_add(1)
+                .clamp(1, 6);
+            let delay = chrono::TimeDelta::seconds(((60_u64 << failures).min(3600)) as i64);
+            if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&now) {
+                let retry_at = (parsed.with_timezone(&chrono::Utc) + delay)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                stored_pr["failures"] = json!(failures);
+                stored_pr["retryAt"] = json!(retry_at);
+            }
+        }
         let attached = match (&existing, &via) {
             (Some(_), _) => None,
             (None, Some(via)) => Some(format!(
@@ -2337,7 +2385,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO prs VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
-            params![id, owner, pr.to_string()],
+            params![id, owner, stored_pr.to_string()],
         )?;
         if let Some(text) = attached {
             let mut data = pr.clone();
@@ -3333,18 +3381,25 @@ impl Store {
                 reason: None,
             });
         }
+        let mut restore_warp: Option<crate::warps::Warp> = None;
         if let Some(warp) = thread.warp.clone()
             && self.warp(&warp).is_err()
         {
             match serde_json::from_value::<crate::warps::Warp>(archive["warp"].clone()) {
                 Ok(saved) if saved.id == warp && !self.dissolved_warps()?.contains(&warp) => {
-                    self.save_warp(&saved)?;
+                    restore_warp = Some(saved);
                 }
                 _ => thread.warp = None,
             }
         }
         crate::worktree_cleanup::admit(&thread.cwd)?;
         let tx = self.conn.savepoint()?;
+        if let Some(saved) = &restore_warp {
+            tx.execute(
+                "INSERT INTO warps VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                params![saved.id, serde_json::to_string(saved)?],
+            )?;
+        }
         tx.execute(
             "INSERT INTO threads VALUES(?1,?2)",
             params![thread.id, serde_json::to_string(&thread)?],
@@ -4011,9 +4066,23 @@ impl Store {
                 }));
         }
         let thread_row = self.thread(id)?;
-        let schema_version = if thread_row.flags.is_empty() { 4 } else { 5 };
-        let warp = match thread_row.warp {
-            Some(warp) => json!(self.warp(&warp).ok()),
+        let warp_row = thread_row
+            .warp
+            .as_deref()
+            .and_then(|wid| self.warp(wid).ok());
+        let has_standing_orders = !thread_row.standing_orders.is_empty()
+            || warp_row
+                .as_ref()
+                .is_some_and(|w| !w.standing_orders_str().is_empty());
+        let schema_version = if has_standing_orders {
+            6
+        } else if thread_row.flags.is_empty() {
+            4
+        } else {
+            5
+        };
+        let warp = match warp_row {
+            Some(warp) => json!(warp),
             None => Value::Null,
         };
         Ok(
@@ -5233,13 +5302,16 @@ pub enum Import {
 
 fn archived_thread(archive: &Value, host: &str) -> Result<crate::model::Thread> {
     let schema_version = archive["schemaVersion"].as_u64();
-    if !matches!(schema_version, Some(4 | 5)) {
-        bail!("Unsupported archive schema; expected version 4 or 5");
+    if !matches!(schema_version, Some(4..=6)) {
+        bail!("Unsupported archive schema; expected version 4, 5, or 6");
     }
     let thread: crate::model::Thread = serde_json::from_value(archive["details"]["thread"].clone())
         .context("decoding archived thread")?;
     if schema_version == Some(4) && !thread.flags.is_empty() {
         bail!("Flagged thread archives require schemaVersion 5");
+    }
+    if matches!(schema_version, Some(4 | 5)) && !thread.standing_orders.is_empty() {
+        bail!("Thread archives with standing orders require schemaVersion 6");
     }
     crate::modules::require_recognized_flags_for_host(host, &thread.flags)?;
     Uuid::parse_str(&thread.id).context("archived thread id")?;
@@ -5323,6 +5395,14 @@ pub(crate) fn delete_thread_rows(conn: &rusqlite::Connection, id: &str) -> Resul
                     "DELETE FROM completed_needs WHERE id IN (SELECT id FROM human_decisions WHERE thread_id=?1)",
                     [id],
                 )?;
+            }
+            let has_staff_log: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='staff_log')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_staff_log {
+                conn.execute("DELETE FROM staff_log WHERE thread_id=?1", [id])?;
             }
             // Likewise where a memory agent's dreams had read to.
             let has_dream_read: bool = conn.query_row(

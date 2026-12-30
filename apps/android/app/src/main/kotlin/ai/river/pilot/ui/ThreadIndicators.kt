@@ -172,8 +172,12 @@ internal fun ThreadFlags(thread: RiverPilotThread, important: Boolean = false) {
 }
 
 @Composable
-internal fun ImportantGlyph(modifier: Modifier) {
-    val color = RiverPilotPalette.needsYouMark
+internal fun ImportantGlyph(modifier: Modifier) =
+    StarGlyph(RiverPilotPalette.needsYouMark, modifier)
+
+/** The filled star: amber on an important thread, muted on a pinned model. */
+@Composable
+internal fun StarGlyph(color: Color, modifier: Modifier) {
     val glyph = remember { PathParser().parsePathString(star).toPath() }
     Canvas(modifier) {
         scale(size.minDimension / 16f, pivot = Offset.Zero) { drawPath(glyph, color) }

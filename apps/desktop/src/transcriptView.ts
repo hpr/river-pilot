@@ -285,6 +285,11 @@ export function mayBeCut(entry: TurnEntry): boolean {
   return cutLength(entry);
 }
 
+/** Whether `entry` shows whole only as the window's own copy: its row may cut it, or holds no text yet. */
+export function needsCopy(entry: TurnEntry): boolean {
+  return mayBeCut(entry) || (entry.kind !== 'work' && entry.state === 'running');
+}
+
 function uncut(cut: unknown, whole: unknown): unknown {
   if (typeof cut === 'string')
     return typeof whole === 'string' &&
@@ -609,4 +614,151 @@ export function turnConclusions(entries: TranscriptEntry[], busy: boolean): Set<
   }
   if (!busy) finishTurn();
   return conclusions;
+}
+
+/**
+ * Builds merged, sorted work-entry intervals from `turns` in a single O(W) pass
+ * so checking whether a seq falls inside any work entry is O(log W) instead of O(W) per span.
+ */
+export function indexWorkRanges(
+  turns: readonly TurnEntry[] | undefined,
+): { seq: number; through: number }[] {
+  if (!turns?.length) return [];
+  const raw: { seq: number; through: number }[] = [];
+  let sorted = true;
+  let prevSeq = -Infinity;
+  for (const entry of turns) {
+    if (entry.kind !== 'work') continue;
+    if (entry.seq < prevSeq) sorted = false;
+    prevSeq = entry.seq;
+    raw.push({ seq: entry.seq, through: entry.through });
+  }
+  if (!raw.length) return [];
+  if (!sorted) raw.sort((a, b) => a.seq - b.seq);
+  const merged: { seq: number; through: number }[] = [raw[0]];
+  for (let i = 1; i < raw.length; i++) {
+    const last = merged[merged.length - 1];
+    if (raw[i].seq <= last.through) {
+      if (raw[i].through > last.through) last.through = raw[i].through;
+    } else {
+      merged.push(raw[i]);
+    }
+  }
+  return merged;
+}
+
+export function seqInWorkRanges(
+  ranges: readonly { seq: number; through: number }[],
+  seq: number,
+): boolean {
+  let lo = 0;
+  let hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const range = ranges[mid];
+    if (seq < range.seq) hi = mid - 1;
+    else if (seq > range.through) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+function lowerBoundBySeq(items: readonly Item[], seq: number): number {
+  let lo = 0;
+  let hi = items.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (items[mid].seq! < seq) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/**
+ * Populates each collapsed span of `listed` from `items` in O(N + M) instead of
+ * scanning `items` and `turns` per span.
+ */
+export function populateCollapsedSpans(
+  listed: (Item | CollapsedSpan)[],
+  items: readonly Item[],
+  turns: readonly TurnEntry[] | undefined,
+  spans: ReadonlyMap<number, number> | undefined,
+  visible: (item: Item) => boolean,
+  groupSpan: (within: Item[], active: boolean) => TranscriptEntry[],
+): void {
+  const candidates: Item[] = [];
+  let sorted = true;
+  let prevSeq = -Infinity;
+  for (const item of items) {
+    const seq = item.seq;
+    if (seq === undefined || isUpdate(item) || !visible(item)) continue;
+    if (seq < prevSeq) sorted = false;
+    prevSeq = seq;
+    candidates.push(item);
+  }
+  if (!sorted) candidates.sort((a, b) => a.seq! - b.seq!);
+  const workRanges = indexWorkRanges(turns);
+  let cursor = 0;
+  let prevLimit = -Infinity;
+  for (let index = 0; index < listed.length; index++) {
+    const row = listed[index];
+    if (row.kind !== 'collapsed' || !row.seqs) continue;
+    const next = listed[index + 1];
+    const bound = !next ? Infinity : next.kind === 'collapsed' ? next.seqs?.seq : next.seq;
+    row.readTo = bound === undefined || bound === Infinity ? undefined : bound - 1;
+    const { seq, through } = row.seqs;
+    const limit = bound ?? Infinity;
+
+    let within: Item[];
+    if (!candidates.length) {
+      within = [];
+    } else {
+      if (seq < prevLimit) {
+        cursor = lowerBoundBySeq(candidates, seq);
+      } else {
+        while (cursor < candidates.length && candidates[cursor].seq! < seq) cursor++;
+      }
+      const start = cursor;
+      let endIdx = start;
+      while (endIdx < candidates.length && candidates[endIdx].seq! < limit) endIdx++;
+      within = start === endIdx ? [] : candidates.slice(start, endIdx);
+      if (limit !== Infinity) {
+        cursor = endIdx;
+        prevLimit = limit;
+      } else {
+        prevLimit = Infinity;
+      }
+    }
+
+    const end = row.active ? (row.readTo ?? Infinity) : through;
+    const heldSpan = spans?.get(seq);
+    const covered =
+      (heldSpan !== undefined && heldSpan >= end) || !seqInWorkRanges(workRanges, seq);
+    if (!covered) {
+      let events = 0;
+      for (const item of within) {
+        if (item.seq! <= through && (item.kind !== 'reasoning' || item.text.trim())) events++;
+      }
+      if (events < row.events) {
+        const runningCalls: string[] = [];
+        for (const item of within) {
+          if (item.kind === 'tool' && (item.state === 'running' || item.state === 'pending')) {
+            runningCalls.push(item.id);
+          }
+        }
+        row.runningCalls = runningCalls;
+        continue;
+      }
+    }
+    row.entries = groupSpan(within, row.active);
+    let lastCall: Item | undefined;
+    for (let i = within.length - 1; i >= 0; i--) {
+      const item = within[i];
+      if (item.kind === 'tool' && item.tool?.name) {
+        lastCall = item;
+        break;
+      }
+    }
+    row.lastCall = lastCall;
+  }
 }

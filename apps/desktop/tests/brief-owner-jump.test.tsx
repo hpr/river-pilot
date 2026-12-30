@@ -409,7 +409,7 @@ describe('owner-chat jump from BriefBar through App', () => {
     },
   );
 
-  it('flushes pending source edits on native popstate Back when both inline and standalone brief views are open', async () => {
+  it('flushes pending source edits on Back by mouse button when both inline and standalone brief views are open', async () => {
     const draftKey = `river-pilot-plan-draft-${WORKER_ID}-${BRIEF_ID}`;
     localStorage.setItem(`${draftKey}-view`, 'editor');
     Object.defineProperty(window, 'innerWidth', { value: 1400, configurable: true });
@@ -441,12 +441,10 @@ describe('owner-chat jump from BriefBar through App', () => {
         document: '',
       }),
     );
-    // Seed browser history and navigation state so index 0 is the Briefs list and index 1 is the inline brief.
-    window.history.replaceState({ riverPilot: 1 }, '');
+    // Seed the history so that Back goes from the inline brief to the Briefs list.
     sessionStorage.setItem(
       'river-pilot-navigation',
       JSON.stringify({
-        base: 0,
         back: [{ location: { thread: CHIEF_ID, document: briefsListTab }, title: 'Briefs' }],
         current: { location: { thread: CHIEF_ID, document: inlineBriefTab }, title: 'Briefs' },
         forward: [],
@@ -522,7 +520,7 @@ describe('owner-chat jump from BriefBar through App', () => {
     });
     await flush();
 
-    // Edit inline within the 250 ms debounce window, then trigger native mouse/swipe Back (`popstate`).
+    // Edit inline within the 250 ms debounce window, then go Back with the mouse's side button.
     const inlineInput = container.querySelector<HTMLTextAreaElement>(
       '.workspace-panel:not([hidden]) textarea[aria-label="Brief source"]',
     )!;
@@ -530,22 +528,22 @@ describe('owner-chat jump from BriefBar through App', () => {
     try {
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
       act(() => {
-        setter.call(inlineInput, '# Morning\n\nNative popstate edit before 250ms');
+        setter.call(inlineInput, '# Morning\n\nMouse button edit before 250ms');
         inlineInput.dispatchEvent(new Event('input', { bubbles: true }));
       });
       expect(localStorage.getItem(draftKey)).toBeNull();
 
       await act(async () => {
-        window.dispatchEvent(new PopStateEvent('popstate', { state: { riverPilot: 0 } }));
+        document.body.dispatchEvent(new MouseEvent('mouseup', { button: 3, bubbles: true }));
       });
     } finally {
       vi.useRealTimers();
     }
     await flush();
 
-    // Native Back returned to Briefs list, remounting the hidden standalone tab's PlanPane:
+    // Back returned to Briefs list, remounting the hidden standalone tab's PlanPane:
     // the flushed draft must survive in storage and appear when switching to the standalone tab.
-    expect(localStorage.getItem(draftKey)).toContain('Native popstate edit before 250ms');
+    expect(localStorage.getItem(draftKey)).toContain('Mouse button edit before 250ms');
     await act(async () => {
       document.getElementById(`tab-plan:${BRIEF_ID}`)!.click();
     });
@@ -553,7 +551,7 @@ describe('owner-chat jump from BriefBar through App', () => {
     const standaloneInput = container.querySelector<HTMLTextAreaElement>(
       '.workspace-panel:not([hidden]) textarea[aria-label="Brief source"]',
     )!;
-    expect(standaloneInput.value).toBe('# Morning\n\nNative popstate edit before 250ms');
+    expect(standaloneInput.value).toBe('# Morning\n\nMouse button edit before 250ms');
   });
 
   it('focuses the composer only after removing inert on Link to chat in takeover mode and supports immediate Cmd+Z undo', async () => {

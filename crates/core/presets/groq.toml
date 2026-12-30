@@ -1,9 +1,13 @@
 # Groq's OpenAI-compatible Chat Completions API.
 id = "groq"
 name = "Groq"
-description = "Fast inference of open models on Groq, with your Groq key."
+description = "Groq's fast inference of open models, with your Groq key."
 connect = "key"
 keyUrl = "https://console.groq.com/keys"
+# How its keys start, as Groq's security guide writes the key it sets
+# (`gsk_...`):
+# https://console.groq.com/docs/production-readiness/security-onboarding
+keyPrefixes = ["gsk_"]
 order = 70
 # Its logo in Settings: the bolt groq.com shows as Groq's icon
 # (https://groq.com/favicon.svg, without its square), scaled onto the

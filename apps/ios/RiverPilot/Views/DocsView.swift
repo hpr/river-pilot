@@ -360,10 +360,10 @@ private struct DocsSketch: View {
                     VStack(alignment: .leading, spacing: 13) {
                         line(62, height: 7, Color.primary.opacity(0.75))
                         if segment == .plans {
-                            step("checkmark.circle.fill", 66, Theme.Palette.success)
-                            step("checkmark.circle.fill", 50, Theme.Palette.success)
-                            step("circle.dotted.circle", 70, Theme.Palette.accent)
-                            step("circle", 42, Theme.Palette.subtle)
+                            step(.done, 66)
+                            step(.done, 50)
+                            step(.inProgress, 70)
+                            step(.todo, 42)
                         } else {
                             paragraph([96, 88, 60])
                             paragraph([92, 96, 40])
@@ -388,9 +388,10 @@ private struct DocsSketch: View {
         Capsule().fill(color).frame(width: width, height: height)
     }
 
-    private func step(_ symbol: String, _ width: CGFloat, _ color: Color) -> some View {
+    private func step(_ state: MarkdownTaskState, _ width: CGFloat) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(color).frame(width: 14)
+            TaskMark(state: state, fixedSize: 13, spins: false)
+                .frame(width: 14)
             line(width)
         }
         .frame(height: 12)

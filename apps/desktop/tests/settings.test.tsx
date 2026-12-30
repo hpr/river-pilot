@@ -94,6 +94,11 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+/** The window's close button, which is drawn and so found by what it is called. */
+function closeButton() {
+  return container.querySelector<HTMLButtonElement>('[aria-label="Close settings"]')!;
+}
+
 function button(text: string) {
   return [...container.querySelectorAll('button')].find((button) => button.textContent === text)!;
 }
@@ -1002,6 +1007,34 @@ it('saves the send-after-turn key and hides it for a host that cannot store it',
   expect(toggle()).toBeUndefined();
 });
 
+it('saves folding persistent threads’ replies to events, off by default, and hides it for a host that cannot store it', async () => {
+  await go('Agent');
+  const toggle = () =>
+    [...container.querySelectorAll('label')]
+      .find((label) => label.textContent === 'Fold persistent threads’ replies to events')
+      ?.querySelector('input');
+  expect(toggle()!.checked).toBe(false);
+  await act(async () => toggle()!.click());
+  expect(action).toHaveBeenLastCalledWith({
+    action: 'set_config',
+    patch: { backgroundReplies: { fold: true } },
+  });
+  await act(async () => {
+    root.render(
+      <Settings
+        config={{ ...defaultConfig, backgroundReplies: undefined }}
+        configPath="/fixture/config.toml"
+        updates={updates}
+        chatgpt={{ status: null, phase: null, error: '', act: vi.fn() }}
+        section="general"
+        close={close}
+        fail={fail}
+      />,
+    );
+  });
+  expect(toggle()).toBeUndefined();
+});
+
 it('saves the web search mode to its own patch and hides the key in None mode', async () => {
   await go('Agent');
   const radio = (label: string) =>
@@ -1128,7 +1161,7 @@ it.each([
   [
     'the close button',
     async () => {
-      button('×').click();
+      closeButton().click();
     },
   ],
   [
@@ -1294,7 +1327,7 @@ it('sends a field’s save once when it is left by closing, while the save is un
   await type(font, '13');
   // A pointer on × leaves the field first, which saves it.
   await act(async () => font.blur());
-  await act(async () => button('×').click());
+  await act(async () => closeButton().click());
   await act(async () => answer());
   expect(action).toHaveBeenCalledExactlyOnceWith({
     action: 'set_config',

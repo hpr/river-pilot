@@ -1554,14 +1554,6 @@ async fn target(state: &State, reference: &str) -> Option<Route> {
     (route.provider == *provider && route.model == model).then_some(route)
 }
 
-fn same_origin(a: &str, b: &str) -> bool {
-    let (Ok(a), Ok(b)) = (reqwest::Url::parse(a), reqwest::Url::parse(b)) else {
-        return false;
-    };
-    let origin = a.origin();
-    origin.is_tuple() && origin == b.origin()
-}
-
 /// Whether two configured providers belong to the same service and account:
 /// either the exact same provider, or sibling wire-API routes created by
 /// one sign-in preset on the same account and origin (matching
@@ -1572,7 +1564,8 @@ fn same_service(thread: &Provider, suggestion: &Provider) -> bool {
             && thread.preset == suggestion.preset
             && thread.account().is_some()
             && thread.account() == suggestion.account()
-            && same_origin(&thread.base_url, &suggestion.base_url))
+            && crate::provider::same_origin(&thread.base_url, &suggestion.base_url)
+            && thread.headers == suggestion.headers)
 }
 
 /// Whether the thread whose own model is `thread_model` sends its turns to
@@ -1636,6 +1629,7 @@ async fn preview_text(
     match route.provider.api {
         Api::Responses => {
             HttpClient::new(endpoint, retry)?
+                .with_extra_headers(route.provider.headers.iter())?
                 .with_dialect(dialect)
                 .with_session(session)
                 .preview_text(&route.model, instructions, input, effort)
@@ -1643,6 +1637,7 @@ async fn preview_text(
         }
         Api::Messages => {
             MessagesClient::new(endpoint, retry)?
+                .with_extra_headers(route.provider.headers.iter())?
                 .with_dialect(dialect)?
                 .with_session(session)
                 .preview_text(&route.model, instructions, input)
@@ -1650,6 +1645,7 @@ async fn preview_text(
         }
         Api::Interactions => {
             InteractionsClient::new(endpoint, retry)?
+                .with_extra_headers(route.provider.headers.iter())?
                 .with_dialect(dialect)
                 .with_session(session)
                 .preview_text(&route.model, instructions, input, effort)

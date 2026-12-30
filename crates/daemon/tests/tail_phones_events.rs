@@ -264,6 +264,7 @@ async fn tail_mode_forwards_live_phones_disconnect_and_notices_and_isolates_peer
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         },
     )
     .await?;
@@ -282,6 +283,7 @@ async fn tail_mode_forwards_live_phones_disconnect_and_notices_and_isolates_peer
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         },
     )
     .await?;
@@ -316,6 +318,7 @@ async fn tail_mode_forwards_live_phones_disconnect_and_notices_and_isolates_peer
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         },
     )
     .await?;
@@ -334,6 +337,7 @@ async fn tail_mode_forwards_live_phones_disconnect_and_notices_and_isolates_peer
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         },
     )
     .await?;

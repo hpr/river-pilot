@@ -57,6 +57,20 @@ export function mentionQuery(
   return { start: caret - match[2].length - 1, end: caret, query: match[2] };
 }
 
+function compareThreadRank(
+  aRank: number,
+  aPlacement: number,
+  aLastUsed: string,
+  bRank: number,
+  bPlacement: number,
+  bLastUsed: string,
+): number {
+  if (aRank !== bRank) return aRank - bRank;
+  if (aPlacement !== bPlacement) return aPlacement - bPlacement;
+  if (bLastUsed === aLastUsed) return 0;
+  return bLastUsed.localeCompare(aLastUsed);
+}
+
 /** Threads matching `query`, best first: title prefix, then word prefix, then
  * any substring, each group newest first. The current thread is excluded. */
 export function matchThreads<T extends MentionCandidate>(
@@ -65,28 +79,53 @@ export function matchThreads<T extends MentionCandidate>(
   current: string,
   limit = 8,
 ): T[] {
+  if (limit <= 0) return [];
   const needle = fold(query);
-  const ranked = threads.flatMap((thread) => {
-    if (thread.id === current) return [];
-    const title = fold(thread.title);
-    const rank = !needle
-      ? 0
-      : title.startsWith(needle)
+  const top: { thread: T; rank: number; placement: number; lastUsed: string }[] = [];
+  for (const thread of threads) {
+    if (thread.id === current) continue;
+    let rank: number;
+    if (!needle) {
+      rank = 0;
+    } else {
+      const title = fold(thread.title);
+      rank = title.startsWith(needle)
         ? 0
         : title.split(/\s+/).some((word) => word.startsWith(needle))
           ? 1
           : title.includes(needle)
             ? 2
             : -1;
-    return rank < 0 ? [] : [{ thread, rank }];
-  });
-  ranked.sort(
-    (a, b) =>
-      a.rank - b.rank ||
-      placementOrder(a.thread) - placementOrder(b.thread) ||
-      (b.thread.lastUsedAt ?? '').localeCompare(a.thread.lastUsedAt ?? ''),
-  );
-  return ranked.slice(0, limit).map((entry) => entry.thread);
+      if (rank < 0) continue;
+    }
+    const placement = placementOrder(thread);
+    const lastUsed = thread.lastUsedAt ?? '';
+    if (top.length === limit) {
+      const worst = top[limit - 1];
+      if (
+        compareThreadRank(rank, placement, lastUsed, worst.rank, worst.placement, worst.lastUsed) >=
+        0
+      )
+        continue;
+    }
+    let pos = 0;
+    while (
+      pos < top.length &&
+      compareThreadRank(
+        top[pos].rank,
+        top[pos].placement,
+        top[pos].lastUsed,
+        rank,
+        placement,
+        lastUsed,
+      ) <= 0
+    ) {
+      pos++;
+    }
+    top.splice(pos, 0, { thread, rank, placement, lastUsed });
+    if (top.length > limit) top.pop();
+  }
+  return top.map((entry) => entry.thread);
 }
 
 /** Briefs matching `query`, best first: title prefix, word prefix, title
@@ -121,9 +160,20 @@ export function matchBriefs<T extends Pick<PlanSummary, 'id' | 'title' | 'summar
   return ranked.slice(0, limit).map((entry) => entry.brief);
 }
 
+function isAscii(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
 /** Case- and accent-insensitive comparison form. */
 function fold(text: string): string {
-  return text.normalize('NFD').replace(/\p{M}/gu, '').toLocaleLowerCase();
+  // Pure ASCII has no combining diacritics, so skip NFD normalization + regex while
+  // keeping locale-aware lowercasing consistent with non-ASCII strings (e.g. Turkish I/Işık).
+  return isAscii(text)
+    ? text.toLocaleLowerCase()
+    : text.normalize('NFD').replace(/\p{M}/gu, '').toLocaleLowerCase();
 }
 
 function placementOrder(thread: MentionCandidate): number {
@@ -185,7 +235,10 @@ export function chipText(label: string, picture: boolean): string {
 const MENTION_LINK = /\[(@[^\]\n]*)\]\(thread:([\w-]+)\)/g;
 const BRIEF_LINK = /\[([^[\]\n]+)\]\(brief:([\w-]+)\)/g;
 
+const NO_MENTIONS: ShownMention[] = [];
+
 export function composerText(text: string): ComposerText {
+  if (!text.includes('](')) return { shown: text, mentions: NO_MENTIONS };
   const links = [
     ...[...text.matchAll(MENTION_LINK)].map((match) => ({
       id: match[2],

@@ -3,10 +3,18 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
-import { act as appAction, backend } from '../src/api';
+import { act as appAction, backend, workflow } from '../src/api';
 import type { HostLink } from '../src/hosts';
 import { toggleFavoriteModel } from '../src/model-favorites';
-import { defaultConfig, type Action, type Config, type ModelList, type Thread } from '../src/types';
+import {
+  defaultConfig,
+  type Action,
+  type Config,
+  type Item,
+  type ModelList,
+  type QueuedMessage,
+  type Thread,
+} from '../src/types';
 
 const native = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
@@ -99,6 +107,26 @@ function threadEntry(thread: Thread) {
   };
 }
 
+function itemEntry(item: Item) {
+  return {
+    tbl: 'items',
+    key: JSON.stringify([item.threadId, item.id]),
+    thread: item.threadId,
+    seq: rowSeq,
+    row: { seq: rowSeq, body: item },
+  };
+}
+
+function queuedEntry(message: QueuedMessage, rowid = 1) {
+  return {
+    tbl: 'queued_messages',
+    key: message.id,
+    thread: message.threadId,
+    seq: rowSeq,
+    row: { rowid, body: message },
+  };
+}
+
 function emitRow(thread: Thread) {
   rowSeq += 1;
   native.listeners.get('river-pilot-rows')!({
@@ -159,15 +187,22 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+type SetModelAction = Extract<Action, { action: 'set_model' }>;
+
 async function mountApp(
   initial: Thread | Thread[],
   modelsAnswer: () => Promise<ModelList>,
   configPatch?: Partial<Config>,
   attachPatch?: { clientOnly?: boolean },
+  options?: {
+    items?: Item[];
+    queued?: QueuedMessage[];
+    onSetModel?: (action: SetModelAction, apply: () => void) => Promise<unknown>;
+  },
 ) {
   const initialThreads = Array.isArray(initial) ? initial : [initial];
   let currentThreads = initialThreads;
-  const actions: Action[] = [];
+  const actions: SetModelAction[] = [];
   const config: Config = {
     ...defaultConfig,
     defaultWorkspace: '/tmp/project',
@@ -183,20 +218,32 @@ async function mountApp(
     ...configPatch,
   };
   storage.set('river-pilot-selected', initialThreads[0].id);
+  const applySetModel = (action: SetModelAction) => {
+    currentThreads = currentThreads.map((entry) => {
+      if (entry.id !== action.id) return entry;
+      const updated: Thread = {
+        ...entry,
+        rev: (entry.rev ?? 1) + 1,
+        model: action.model,
+        effort: action.effort,
+        contextWindow: action.contextWindow ?? null,
+      };
+      emitRow(updated);
+      return updated;
+    });
+    return currentThreads.find((entry) => entry.id === action.id) ?? {};
+  };
   vi.mocked(appAction).mockImplementation(async (action: Action) => {
     if (action.action === 'set_model') {
       actions.push(action);
-      currentThreads = currentThreads.map((entry) => {
-        if (entry.id !== action.id) return entry;
-        const updated: Thread = {
-          ...entry,
-          model: action.model,
-          effort: action.effort,
-          contextWindow: action.contextWindow ?? null,
-        };
-        emitRow(updated);
-        return updated;
-      });
+      if (options?.onSetModel) {
+        let reply: unknown = {};
+        await options.onSetModel(action, () => {
+          reply = applySetModel(action);
+        });
+        return reply;
+      }
+      return applySetModel(action);
     }
     return {};
   });
@@ -215,8 +262,18 @@ async function mountApp(
       return { self: { id: 'self', name: 'devbox' }, hosts: linked, config: { hosts: [] } };
     return { docs: [], skills: [], invalidSkills: [] };
   });
+  const initialItems = options?.items ?? [];
+  const initialQueued = options?.queued ?? [];
   native.invoke.mockImplementation(async (command, args) => {
-    if (command === 'rows') return { entries: currentThreads.map(threadEntry), through: rowSeq };
+    if (command === 'rows')
+      return {
+        entries: [
+          ...currentThreads.map(threadEntry),
+          ...initialItems.map(itemEntry),
+          ...initialQueued.map((message, index) => queuedEntry(message, index + 1)),
+        ],
+        through: rowSeq,
+      };
     if (command === 'views') return { outstandingRequests: [], closable: [] };
     if (command === 'snapshot')
       return {
@@ -229,13 +286,19 @@ async function mountApp(
         launchThreads: null,
         error: null,
       };
-    if (command === 'transcript_page') return { threadId: args?.threadId, items: [], before: null };
+    if (command === 'transcript_page')
+      return {
+        threadId: args?.threadId,
+        items: initialItems.filter((item) => item.threadId === args?.threadId),
+        before: null,
+      };
     if (
       [
         'frontend_loaded',
         'attach_sync_progress',
         'attach_resumed',
         'attach_badge',
+        'set_history_menu',
         'set_tray_state',
         'tail_from',
         'set_thread_menu',
@@ -258,13 +321,45 @@ async function mountApp(
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
-  return { actions };
+  return {
+    actions,
+    addThread(thread: Thread) {
+      currentThreads = [...currentThreads, thread];
+    },
+  };
 }
 
-function press(key: string, code: string, shiftKey = false) {
-  window.dispatchEvent(
-    new KeyboardEvent('keydown', { key, code, metaKey: true, shiftKey, bubbles: true }),
-  );
+function press(key: string, code: string, shiftKey = false, target: EventTarget = window) {
+  const event = new KeyboardEvent('keydown', {
+    key,
+    code,
+    metaKey: true,
+    shiftKey,
+    bubbles: true,
+    cancelable: true,
+  });
+  target.dispatchEvent(event);
+  return event;
+}
+
+function composerInput() {
+  return container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+}
+
+function modelButton() {
+  return container.querySelector<HTMLButtonElement>('button[aria-label="Model"]')!;
+}
+
+async function typeInto(element: HTMLTextAreaElement, value: string, caret = value.length) {
+  await act(async () => {
+    element.focus();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+      element,
+      value,
+    );
+    element.setSelectionRange(caret, caret);
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+  });
 }
 
 /** The commands reported to usage analytics, in order. */
@@ -368,7 +463,7 @@ it('loads model effort metadata before cycling favorite models on a fresh launch
   });
 });
 
-it('drops a pending cold-launch effort cycle if the thread starts running while models load', async () => {
+it('applies a pending cold-launch effort cycle even if the thread starts running while models load', async () => {
   const modelId = `hosted/running-${run}`;
   const listed = deferred<ModelList>();
   const { actions } = await mountApp(makeThread('t-run', modelId, 'high'), () => listed.promise);
@@ -390,7 +485,9 @@ it('drops a pending cold-launch effort cycle if the thread starts running while 
       errors: [],
     });
   });
-  expect(actions).toEqual([]);
+  expect(actions).toEqual([
+    { action: 'set_model', id: 't-run', model: modelId, effort: 'max', contextWindow: null },
+  ]);
 });
 
 it('recovers effort metadata after an initial failed provider listing ages out', async () => {
@@ -617,7 +714,7 @@ it('opens Settings on Providers with Add provider open from the model picker', a
   expect(container.querySelector('.palette')).not.toBeNull();
   const addButton = [
     ...container.querySelectorAll<HTMLButtonElement>('.palette-search button'),
-  ].find((button) => button.textContent === 'Add provider');
+  ].find((button) => button.textContent === 'Add providers');
   expect(addButton).toBeDefined();
   await act(async () => {
     addButton!.click();
@@ -647,6 +744,421 @@ it('hides Add provider in the model picker for a shared-daemon client window', a
   expect(container.querySelector('.palette')).not.toBeNull();
   const addButton = [
     ...container.querySelectorAll<HTMLButtonElement>('.palette-search button'),
-  ].find((button) => button.textContent === 'Add provider');
+  ].find((button) => button.textContent === 'Add providers');
   expect(addButton).toBeUndefined();
+});
+
+it.each([
+  {
+    name: 'idle',
+    patch: { status: 'idle' as const },
+    items: (): Item[] => [],
+    queued: (): QueuedMessage[] => [],
+  },
+  {
+    name: 'running',
+    patch: { status: 'running' as const },
+    items: (): Item[] => [],
+    queued: (): QueuedMessage[] => [],
+  },
+  {
+    name: 'waiting for a tool',
+    patch: { status: 'running' as const, waitingOnTools: true, runningTools: ['call-1'] },
+    items: (): Item[] => [
+      {
+        id: 'tool-1',
+        threadId: 't-state',
+        kind: 'tool',
+        text: 'Running bash',
+        state: 'running',
+        tool: { name: 'bash', arguments: { command: 'cargo test' } },
+      },
+    ],
+    queued: (): QueuedMessage[] => [],
+  },
+  {
+    name: 'waiting for an answer',
+    patch: { status: 'waiting' as const },
+    items: (): Item[] => [
+      {
+        id: 'question-1',
+        threadId: 't-state',
+        kind: 'question',
+        text: 'Which target?',
+        state: 'pending',
+        request: {
+          id: 'req-q1',
+          question: true,
+          questions: [{ id: 'q1', question: 'Which target?', options: ['A', 'B'] }],
+        },
+      },
+    ],
+    queued: (): QueuedMessage[] => [],
+  },
+  {
+    name: 'waiting for an approval',
+    patch: { status: 'waiting' as const },
+    items: (): Item[] => [
+      {
+        id: 'approval-1',
+        threadId: 't-state',
+        kind: 'approval',
+        text: 'Allow bash?',
+        state: 'pending',
+        request: { id: 'req-a1', question: false },
+      },
+    ],
+    queued: (): QueuedMessage[] => [],
+  },
+  {
+    name: 'running with messages queued',
+    patch: { status: 'running' as const },
+    items: (): Item[] => [],
+    queued: (): QueuedMessage[] => [
+      {
+        id: 'q-after',
+        threadId: 't-state',
+        prompt: 'Follow up after turn',
+        skills: [],
+        attachments: [],
+        state: 'queued',
+      },
+    ],
+  },
+])(
+  'cycles effort, favorite models, and context while $name without losing composer focus or text',
+  async ({ patch, items, queued }) => {
+    const modelA = `hosted/state-a-${run}`;
+    const modelB = `hosted/state-b-${run}`;
+    toggleFavoriteModel(modelA);
+    toggleFavoriteModel(modelB);
+    const pending: Array<{ resolve: () => void }> = [];
+    const { actions } = await mountApp(
+      { ...makeThread('t-state', modelA, 'low'), ...patch },
+      async () => ({
+        models: [
+          { id: modelA, model: `state-a-${run}`, api: 'responses', efforts: ['low', 'high'] },
+          { id: modelB, model: `state-b-${run}`, api: 'responses', efforts: ['low', 'high'] },
+        ],
+        errors: [],
+      }),
+      undefined,
+      undefined,
+      {
+        items: items(),
+        queued: queued(),
+        onSetModel: async (_action, apply) => {
+          const gate = deferred<void>();
+          pending.push({
+            resolve: () => {
+              apply();
+              gate.resolve();
+            },
+          });
+          await gate.promise;
+        },
+      },
+    );
+
+    const input = composerInput();
+    await typeInto(input, 'keep my draft', 4);
+    expect(document.activeElement).toBe(input);
+
+    // First press loads the cold catalog and applies effort: low -> high immediately on resolve.
+    await act(async () => {
+      const event = press('.', 'Period', false, input);
+      expect(event.defaultPrevented).toBe(true);
+    });
+    await vi.waitFor(() => expect(actions).toHaveLength(1));
+    expect(modelButton().textContent).toContain('high');
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('keep my draft');
+    expect([input.selectionStart, input.selectionEnd]).toEqual([4, 4]);
+
+    // While the first set_model is still pending, cycle favorite model (modelA -> modelB)
+    // and context window (200K -> 1M): composer shows each choice immediately.
+    await act(async () => {
+      expect(press('?', 'Slash', true, input).defaultPrevented).toBe(true);
+    });
+    expect(modelButton().textContent).toContain(`state-b-${run}`);
+    expect(modelButton().textContent).toContain('high');
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('keep my draft');
+    expect([input.selectionStart, input.selectionEnd]).toEqual([4, 4]);
+
+    await act(async () => {
+      expect(press("'", 'Quote', false, input).defaultPrevented).toBe(true);
+    });
+    expect(modelButton().textContent).toContain('1M');
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('keep my draft');
+    expect([input.selectionStart, input.selectionEnd]).toEqual([4, 4]);
+
+    // Drain the queued set_model intents sequentially.
+    while (pending.length) {
+      const next = pending.shift()!;
+      await act(async () => {
+        next.resolve();
+      });
+    }
+    expect(actions).toEqual([
+      { action: 'set_model', id: 't-state', model: modelA, effort: 'high', contextWindow: null },
+      { action: 'set_model', id: 't-state', model: modelB, effort: 'high', contextWindow: null },
+      {
+        action: 'set_model',
+        id: 't-state',
+        model: modelB,
+        effort: 'high',
+        contextWindow: 1_000_000,
+      },
+    ]);
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('keep my draft');
+  },
+);
+
+it('handles quick repeated cycle presses while running without dropping steps or flickering on turn updates', async () => {
+  const modelA = `hosted/rapid-a-${run}`;
+  const modelB = `hosted/rapid-b-${run}`;
+  const modelC = `hosted/rapid-c-${run}`;
+  toggleFavoriteModel(modelA);
+  toggleFavoriteModel(modelB);
+  toggleFavoriteModel(modelC);
+  const gates: Array<{ resolve: () => void }> = [];
+  const { actions } = await mountApp(
+    { ...makeThread('t-rapid', modelA, 'low'), status: 'running' },
+    async () => ({
+      models: [
+        {
+          id: modelA,
+          model: `rapid-a-${run}`,
+          api: 'responses',
+          efforts: ['low', 'medium', 'high', 'xhigh'],
+        },
+        {
+          id: modelB,
+          model: `rapid-b-${run}`,
+          api: 'responses',
+          efforts: ['low', 'medium', 'high', 'xhigh'],
+        },
+        {
+          id: modelC,
+          model: `rapid-c-${run}`,
+          api: 'responses',
+          efforts: ['low', 'medium', 'high', 'xhigh'],
+        },
+      ],
+      errors: [],
+    }),
+    undefined,
+    undefined,
+    {
+      onSetModel: async (_action, apply) => {
+        const gate = deferred<void>();
+        gates.push({
+          resolve: () => {
+            apply();
+            gate.resolve();
+          },
+        });
+        await gate.promise;
+      },
+    },
+  );
+
+  // Warm the catalog with one effort press (low -> medium) and settle it.
+  const input = composerInput();
+  await typeInto(input, 'still typing', 6);
+  await act(async () => {
+    press('.', 'Period', false, input);
+  });
+  await vi.waitFor(() => expect(gates).toHaveLength(1));
+  await act(async () => {
+    gates.shift()!.resolve();
+  });
+  expect(actions).toEqual([
+    { action: 'set_model', id: 't-rapid', model: modelA, effort: 'medium', contextWindow: null },
+  ]);
+
+  // Held key repeat while running prevents typing into the composer without cycling again.
+  await act(async () => {
+    const repeated = new KeyboardEvent('keydown', {
+      key: '.',
+      code: 'Period',
+      metaKey: true,
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(repeated);
+    expect(repeated.defaultPrevented).toBe(true);
+  });
+  expect(actions).toHaveLength(1);
+
+  // Three quick effort presses and two quick favorite-model presses in a single frame
+  // (before React re-renders and while the host is slow to answer).
+  await act(async () => {
+    press('.', 'Period', false, input); // medium -> high
+    press('.', 'Period', false, input); // high -> xhigh
+    press('.', 'Period', false, input); // xhigh -> low
+    press('?', 'Slash', true, input); // modelA -> modelB
+    press('?', 'Slash', true, input); // modelB -> modelC
+  });
+  // Composer reflects the final choice immediately.
+  expect(modelButton().textContent).toContain(`rapid-c-${run}`);
+  expect(modelButton().textContent).toContain('low');
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe('still typing');
+  expect([input.selectionStart, input.selectionEnd]).toEqual([6, 6]);
+
+  // A running-turn row update carrying the stale host settings must not flicker the composer.
+  await act(async () => {
+    emitRow({
+      ...makeThread('t-rapid', modelA, 'medium'),
+      status: 'running',
+      runningTools: ['bash-1'],
+      waitingOnTools: true,
+    });
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  });
+  expect(modelButton().textContent).toContain(`rapid-c-${run}`);
+  expect(modelButton().textContent).toContain('low');
+
+  // Drain every queued set_model sequentially and verify zero steps were dropped or duplicated.
+  for (let expected = 0; expected < 5; expected++) {
+    await vi.waitFor(() => expect(gates.length).toBeGreaterThan(0));
+    await act(async () => {
+      gates.shift()!.resolve();
+    });
+  }
+  expect(actions.slice(1)).toEqual([
+    { action: 'set_model', id: 't-rapid', model: modelA, effort: 'high', contextWindow: null },
+    { action: 'set_model', id: 't-rapid', model: modelA, effort: 'xhigh', contextWindow: null },
+    { action: 'set_model', id: 't-rapid', model: modelA, effort: 'low', contextWindow: null },
+    { action: 'set_model', id: 't-rapid', model: modelB, effort: 'low', contextWindow: null },
+    { action: 'set_model', id: 't-rapid', model: modelC, effort: 'low', contextWindow: null },
+  ]);
+  expect(modelButton().textContent).toContain(`rapid-c-${run}`);
+  expect(modelButton().textContent).toContain('low');
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe('still typing');
+});
+
+it('works immediately in a new provisional thread and keeps the choice when creation confirms', async () => {
+  const modelA = `hosted/new-a-${run}`;
+  const modelB = `hosted/new-b-${run}`;
+  toggleFavoriteModel(modelA);
+  toggleFavoriteModel(modelB);
+  const createdGate = deferred<Thread>();
+  let createdId = '';
+  vi.mocked(workflow).mockImplementation(async (id: string, op: string) => {
+    if (op === 'create') {
+      createdId = id;
+      return createdGate.promise;
+    }
+    return { prs: [] };
+  });
+
+  const { actions, addThread } = await mountApp(
+    makeThread('t-existing', modelA, 'high'),
+    async () => ({
+      models: [
+        { id: modelA, model: `new-a-${run}`, api: 'responses', efforts: ['low', 'high', 'max'] },
+        { id: modelB, model: `new-b-${run}`, api: 'responses', efforts: ['low', 'high', 'max'] },
+      ],
+      errors: [],
+    }),
+    { defaultModel: modelA, defaultEffort: 'high' },
+  );
+
+  // Warm the catalog on the existing thread first, then create a new thread with Cmd+N.
+  await act(async () => {
+    press('.', 'Period');
+  });
+  await vi.waitFor(() => expect(actions).toHaveLength(1));
+
+  await act(async () => {
+    press('n', 'KeyN');
+  });
+  await vi.waitFor(() => expect(createdId).not.toBe(''));
+  const input = composerInput();
+  await typeInto(input, 'first message', 5);
+
+  // Cycle effort and favorite model while the new thread is still provisional.
+  await act(async () => {
+    press('.', 'Period', false, input); // high -> max
+    press('?', 'Slash', true, input); // modelA -> modelB
+  });
+  expect(modelButton().textContent).toContain(`new-b-${run}`);
+  expect(modelButton().textContent).toContain('max');
+  // Host has not confirmed the new thread yet, so set_model waits.
+  expect(actions).toHaveLength(1);
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe('first message');
+
+  // Creation reply arrives with the initial defaults (before river-pilot-rows):
+  // composer must keep the cycled choice and then send set_model to the host.
+  const created: Thread = {
+    ...makeThread(createdId, modelA, 'high'),
+    rev: 1,
+    title: 'New thread',
+    untitled: true,
+  };
+  addThread(created);
+  await act(async () => {
+    createdGate.resolve(created);
+  });
+  expect(modelButton().textContent).toContain(`new-b-${run}`);
+  expect(modelButton().textContent).toContain('max');
+  await vi.waitFor(() => expect(actions).toHaveLength(3));
+  expect(actions.slice(1)).toEqual([
+    { action: 'set_model', id: createdId, model: modelA, effort: 'max', contextWindow: null },
+    { action: 'set_model', id: createdId, model: modelB, effort: 'max', contextWindow: null },
+  ]);
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe('first message');
+});
+
+it('runs cycle commands from the command palette while a thread is running', async () => {
+  const modelId = `hosted/palette-run-${run}`;
+  const { actions } = await mountApp(
+    { ...makeThread('t-cmd-run', modelId, 'low'), status: 'running' },
+    async () => ({
+      models: [
+        { id: modelId, model: `palette-run-${run}`, api: 'responses', efforts: ['low', 'high'] },
+      ],
+      errors: [],
+    }),
+  );
+
+  // Open the command palette (Cmd+K), filter to Cycle reasoning effort, and run it.
+  await act(async () => {
+    press('k', 'KeyK');
+  });
+  const search = document.querySelector<HTMLInputElement>('.commands input[role="combobox"]')!;
+  expect(search).not.toBeNull();
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+      search,
+      'Cycle reasoning effort',
+    );
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const option = [...document.querySelectorAll<HTMLElement>('.commands [role="option"]')].find(
+    (row) => row.textContent?.includes('Cycle reasoning effort'),
+  );
+  expect(option).toBeDefined();
+  expect(option!.getAttribute('aria-disabled')).not.toBe('true');
+  await act(async () => {
+    option!.click();
+  });
+  await vi.waitFor(() => expect(actions).toHaveLength(1));
+  expect(actions[0]).toEqual({
+    action: 'set_model',
+    id: 't-cmd-run',
+    model: modelId,
+    effort: 'high',
+    contextWindow: null,
+  });
+  expect(modelButton().textContent).toContain('high');
 });

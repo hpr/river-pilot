@@ -296,15 +296,28 @@ impl Client {
 
     /// Commits the result of `call` (rows, coverage and cursor) in one transaction.
     pub fn reply(&mut self, call: &Call, text: &str) -> Result<()> {
+        self.apply(call, text, false)
+    }
+
+    /// Commits the result of `call` as `reply` does. A `turns` page the
+    /// cache takes also marks it `partial` in the same transaction, and the
+    /// next call is a `sync`: a page read at its own `asOf` can hold a row
+    /// a later fold replaced, and that sync settles it. For a reader that
+    /// refuses a partial cache.
+    pub fn reply_marking_pages(&mut self, call: &Call, text: &str) -> Result<()> {
+        self.apply(call, text, true)
+    }
+
+    fn apply(&mut self, call: &Call, text: &str, mark: bool) -> Result<()> {
         match call {
             Call::Directory { after, .. } => {
                 self.directory(after.as_ref(), wire::parse(call, text)?)
             }
             Call::Sync { .. } => self.sync(Sync::parse(call, text)?),
             Call::Turns { thread, before, .. } => {
-                self.turns(thread, *before, wire::parse(call, text)?)
+                self.turns(thread, *before, wire::parse(call, text)?, mark)
             }
-            Call::Newest { threads, .. } => self.newest(threads, wire::parse(call, text)?),
+            Call::Newest { threads, .. } => self.newest(threads, wire::parse(call, text)?, mark),
             Call::Body { body, .. } => {
                 let chunk: Chunk = wire::parse(call, text)?;
                 let write = self.cache.write()?;
@@ -403,7 +416,13 @@ impl Client {
         Ok(())
     }
 
-    fn turns(&mut self, thread: &str, before: Option<i64>, page: TurnsPage) -> Result<()> {
+    fn turns(
+        &mut self,
+        thread: &str,
+        before: Option<i64>,
+        page: TurnsPage,
+        mark: bool,
+    ) -> Result<()> {
         let write = self.cache.write()?;
         let meta = write.meta()?;
         if meta.generation.as_deref() != Some(page.generation.as_str()) {
@@ -438,10 +457,17 @@ impl Client {
         for entry in &page.entries {
             write.put(entry)?;
         }
-        write.commit()
+        if mark {
+            write.partial(true)?;
+        }
+        write.commit()?;
+        if mark {
+            self.behind();
+        }
+        Ok(())
     }
 
-    fn newest(&mut self, threads: &[String], page: TurnsPage) -> Result<()> {
+    fn newest(&mut self, threads: &[String], page: TurnsPage, mark: bool) -> Result<()> {
         let write = self.cache.write()?;
         let meta = write.meta()?;
         if meta.generation.as_deref() != Some(page.generation.as_str()) {
@@ -482,6 +508,13 @@ impl Client {
         for entry in &page.entries {
             write.put(entry)?;
         }
-        write.commit()
+        if mark {
+            write.partial(true)?;
+        }
+        write.commit()?;
+        if mark {
+            self.behind();
+        }
+        Ok(())
     }
 }

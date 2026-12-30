@@ -3,6 +3,7 @@ package ai.river.pilot.ui
 import ai.river.pilot.kit.Item
 import ai.river.pilot.kit.ItemKind
 import ai.river.pilot.kit.ItemState
+import ai.river.pilot.kit.ModelSettings
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStatus
@@ -113,6 +114,24 @@ class ChatParityTest : RiverPilotJourneyBase() {
         open(host.waitingThread)
         compose.onNodeWithTag("explain").assertIsNotEnabled()
         assertEquals(1, host.sends.size)
+    }
+
+    @Test
+    fun explainWaitsForAModelChangeToSettle() {
+        connect()
+        val key = open(host.waitingThread)
+        host.holdSetModel = true
+        compose.runOnIdle {
+            model.store.setModel(key.host, key.thread, ModelSettings("claude-opus-5", "low", null))
+        }
+        settled { host.acted("set_model") != null }
+        compose.onNodeWithTag("explain").assertIsNotEnabled().performClick()
+        assertTrue(host.sends.isEmpty())
+
+        host.finishModelChange(error = "Model unavailable")
+        settled { model.store.modelChange(key)?.isPending != true }
+        compose.onNodeWithTag("explain").assertIsEnabled().performClick()
+        settled { host.sends.size == 1 }
     }
 
     @Test

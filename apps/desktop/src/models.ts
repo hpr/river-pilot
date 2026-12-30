@@ -67,6 +67,11 @@ export function modelEffort(model: string, effort: string, host?: string): strin
   return efforts.includes('high') ? 'high' : efforts[efforts.length - 1];
 }
 
+/** A context window's size in a few characters: `400K`, `1M`. */
+export function windowLabel(tokens: number): string {
+  return tokens >= 1_000_000 ? `${tokens / 1_000_000}M` : `${Math.round(tokens / 1000)}K`;
+}
+
 export function effortLabel(level: string): string {
   return level === 'xhigh' ? 'Extra High' : level;
 }

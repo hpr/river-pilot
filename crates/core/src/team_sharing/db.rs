@@ -96,7 +96,8 @@ const STALE_SHARE: &str = "Team share changed or was revoked while awaiting appr
 pub(crate) type ExpVer<'a> = Option<Option<(&'a str, i64)>>;
 type OptShare = Result<Option<TeamShare>>;
 
-const SHARE_JSON_SQL: &str = "SELECT json_object('id',id,'targetKind',target_kind,'targetId',target_id,'hostIds',json(host_ids_json),'audienceKind',audience_kind,'permission',permission,'writesPaused',json(CASE WHEN writes_paused!=0 THEN 'true' ELSE 'false' END),'version',version,'createdAtMs',created_at_ms,'updatedAtMs',updated_at_ms,'acl',json((SELECT json_group_array(json_object('kind',recipient_kind,'id',recipient_id)) FROM team_share_acl WHERE share_id=team_shares.id))) FROM team_shares";
+const ACTIVE_AUDIENCE_SQL: &str = "audience_kind IN ('org','emails')";
+const SHARE_JSON_SQL: &str = "SELECT json_object('id',id,'targetKind',target_kind,'targetId',target_id,'hostIds',json(host_ids_json),'audienceKind',audience_kind,'permission',permission,'writesPaused',json(CASE WHEN writes_paused!=0 THEN 'true' ELSE 'false' END),'version',version,'createdAtMs',created_at_ms,'updatedAtMs',updated_at_ms,'acl',json((SELECT json_group_array(json_object('kind',recipient_kind,'id',recipient_id)) FROM team_share_acl WHERE share_id=team_shares.id AND recipient_kind='email'))) FROM team_shares";
 
 macro_rules! sql_enum {
     ($name:ident { $($(#[$meta:meta])* $variant:ident => $str:literal),+ $(,)? }) => {
@@ -113,9 +114,9 @@ macro_rules! sql_enum {
 }
 
 sql_enum!(ShareTargetKind { Thread => "thread", Warp => "warp" });
-sql_enum!(AudienceKind { #[serde(alias = "company")] Org => "org", Emails => "emails", Peers => "peers" });
+sql_enum!(AudienceKind { #[serde(alias = "company")] Org => "org", Emails => "emails" });
 sql_enum!(SharePermission { Read => "read", Write => "write" });
-sql_enum!(RecipientKind { Email => "email", Peer => "peer" });
+sql_enum!(RecipientKind { Email => "email" });
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
@@ -546,17 +547,13 @@ pub(crate) fn normalize_acl(
     for entry in raw {
         let id = match entry.kind {
             RecipientKind::Email => entry.id.trim().to_ascii_lowercase(),
-            RecipientKind::Peer => entry.id.trim().to_owned(),
         };
-        let valid = !id.is_empty()
-            && !id.chars().any(char::is_whitespace)
-            && (entry.kind == RecipientKind::Peer || id.contains('@'));
+        let valid = !id.is_empty() && !id.chars().any(char::is_whitespace) && id.contains('@');
         ensure!(valid, "Invalid team share recipient {:?}", entry.id);
         ensure!(
             matches!(
                 (audience, entry.kind),
                 (AudienceKind::Emails, RecipientKind::Email)
-                    | (AudienceKind::Peers, RecipientKind::Peer)
             ),
             "ACL kind {:?} incompatible with audience {:?}",
             entry.kind,
@@ -602,18 +599,30 @@ pub(crate) fn remove_sidecars(root: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn remove_legacy_peers_file(root: &Path) -> Result<bool> {
+    let legacy = root.join("team-peers.toml");
+    match fs_err::symlink_metadata(&legacy) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+    let owned = crate::reset_fs::Owned::resolve(root, crate::reset_fs::home().as_deref())?;
+    crate::reset_fs::remove_owned(&owned, &legacy)?;
+    Ok(true)
+}
+
 /// Removes stale `<root>/team-sharing.sqlite` if its recorded `host_id` differs.
-/// Opens read-only so startup never mutates an off-by-default sidecar.
+/// Opens read-only so startup never mutates an off-by-default sidecar, and leaves
+/// any legacy `team-peers.toml` untouched so an upgrade rollback preserves it.
 pub fn reconcile_host_identity(root: &Path, host_id: &str) -> Result<bool> {
     let _g = super::rpcs::lock_share_mutations();
     reconcile_host_identity_unlocked(root, host_id)
 }
 
 fn reconcile_host_identity_unlocked(root: &Path, host_id: &str) -> Result<bool> {
-    let peers_wiped = super::reconcile_peers_host_identity(root, host_id)?;
     let path = db_path(root);
     if !path.exists() {
-        return Ok(peers_wiped);
+        return Ok(false);
     }
     let mismatch = {
         let conn = open_conn(
@@ -632,7 +641,7 @@ fn reconcile_host_identity_unlocked(root: &Path, host_id: &str) -> Result<bool> 
         super::sync_active_shares_fence_at(root)?;
         return Ok(true);
     }
-    Ok(peers_wiped)
+    Ok(false)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -909,9 +918,11 @@ impl TeamSharingDb {
     }
 
     pub fn has_any_shares(&self) -> Result<bool> {
-        Ok(self
-            .conn
-            .query_row("SELECT EXISTS(SELECT 1 FROM team_shares)", [], |r| r.get(0))?)
+        Ok(self.conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM team_shares WHERE {ACTIVE_AUDIENCE_SQL})"),
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     /// Returns a plain user-facing reason if hosted directory access must fail closed for
@@ -1135,7 +1146,10 @@ impl TeamSharingDb {
     pub fn get_share(&self, share_id: &str) -> Result<Option<TeamShare>> {
         let resolved = resolve_share_id_conn(&self.conn, share_id)?;
         Ok(self
-            .query_shares(&format!("{SHARE_JSON_SQL} WHERE id=?1"), &[&resolved])?
+            .query_shares(
+                &format!("{SHARE_JSON_SQL} WHERE id=?1 AND {ACTIVE_AUDIENCE_SQL}"),
+                &[&resolved],
+            )?
             .pop())
     }
 
@@ -1154,7 +1168,9 @@ impl TeamSharingDb {
         let k = kind.as_str();
         Ok(self
             .query_shares(
-                &format!("{SHARE_JSON_SQL} WHERE target_kind=?1 AND target_id=?2"),
+                &format!(
+                    "{SHARE_JSON_SQL} WHERE target_kind=?1 AND target_id=?2 AND {ACTIVE_AUDIENCE_SQL}"
+                ),
                 &[&k, &target_id],
             )?
             .pop())
@@ -1162,7 +1178,9 @@ impl TeamSharingDb {
 
     pub fn list_shares(&self) -> Result<Vec<TeamShare>> {
         self.query_shares(
-            &format!("{SHARE_JSON_SQL} ORDER BY created_at_ms ASC, id ASC"),
+            &format!(
+                "{SHARE_JSON_SQL} WHERE {ACTIVE_AUDIENCE_SQL} ORDER BY created_at_ms ASC, id ASC"
+            ),
             &[],
         )
     }
@@ -1183,30 +1201,35 @@ impl TeamSharingDb {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .optional()?;
+        let active_cur = cur.as_ref().filter(|(_, _, _, aud)| aud != "peers");
         if let Some(exp) = exp {
             let want = exp
                 .map(|(e, v)| Ok::<_, anyhow::Error>((resolve_share_id_conn(&tx, e)?, v)))
                 .transpose()?;
-            let got = cur.as_ref().map(|(id, v, _, _)| (id.as_str(), *v));
+            let got = active_cur.map(|(id, v, _, _)| (id.as_str(), *v));
             ensure!(
                 got == want.as_ref().map(|(id, v)| (id.as_str(), *v)),
                 "{STALE_SHARE}"
             );
         }
-        let prev_non_peers = cur
-            .as_ref()
-            .filter(|(_, _, _, aud)| aud != "peers")
-            .map(|(_, v, _, _)| *v);
-        if i.audience_kind != AudienceKind::Peers || prev_non_peers.is_some() {
-            check_pending_owner_pre_tx(
-                &tx,
-                (i.target_kind.as_str(), &target_id),
-                prev_non_peers,
-                owner_ref,
-            )?;
+        let prev_non_peers = active_cur.map(|(_, v, _, _)| *v);
+        check_pending_owner_pre_tx(
+            &tx,
+            (i.target_kind.as_str(), &target_id),
+            prev_non_peers,
+            owner_ref,
+        )?;
+        // Replace any pre-PR1 retired `peers` row on this target cleanly so its old ID/peer ACL
+        // cannot linger under the newly created hosted share.
+        if let Some((legacy_id, _, _, aud)) = cur.as_ref()
+            && aud == "peers"
+        {
+            tx.execute("DELETE FROM team_shares WHERE id=?1", [legacy_id])?;
         }
         let def = || (i.id.unwrap_or_else(|| Uuid::new_v4().to_string()), now);
-        let (id, created_at_ms) = cur.map(|(id, _, ts, _)| (id, ts)).unwrap_or_else(def);
+        let (id, created_at_ms) = active_cur
+            .map(|(id, _, ts, _)| (id.clone(), *ts))
+            .unwrap_or_else(def);
         let version = bump_version(&tx)?;
         tx.execute(
             "INSERT INTO team_shares(id,target_kind,target_id,host_ids_json,audience_kind,permission,writes_paused,version,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(target_kind,target_id) DO UPDATE SET host_ids_json=excluded.host_ids_json,audience_kind=excluded.audience_kind,permission=excluded.permission,writes_paused=excluded.writes_paused,version=excluded.version,updated_at_ms=excluded.updated_at_ms",
@@ -1220,22 +1243,15 @@ impl TeamSharingDb {
         }
         let del_r = "DELETE FROM team_share_revocations WHERE target_kind=?1 AND target_id=?2";
         tx.execute(del_r, params![i.target_kind.as_str(), &target_id])?;
-        let (op, has_prev) = if i.audience_kind == AudienceKind::Peers {
-            ("revoke", prev_non_peers.is_some())
-        } else {
-            ("upsert", false)
-        };
-        if op == "upsert" || has_prev {
-            Self::mark_dir_pending_tx(
-                &tx,
-                (i.target_kind.as_str(), &target_id),
-                op,
-                None,
-                version,
-                prev_non_peers,
-                owner_ref,
-            )?;
-        }
+        Self::mark_dir_pending_tx(
+            &tx,
+            (i.target_kind.as_str(), &target_id),
+            "upsert",
+            None,
+            version,
+            prev_non_peers,
+            owner_ref,
+        )?;
         tx.commit()?;
         self.get_share(&id)?.context("upserted team share missing")
     }
@@ -1246,37 +1262,35 @@ impl TeamSharingDb {
     pub(crate) fn pause_if(&mut self, id: &str, p: bool, exp: Option<i64>) -> OptShare {
         let (tx, owner_ref) = self.write_tx_owner()?;
         let resolved = resolve_share_id_conn(&tx, id)?;
-        let cur: Option<(i64, String, String, String)> = tx
+        let cur: Option<(i64, String, String)> = tx
             .query_row(
-                "SELECT version,target_kind,target_id,audience_kind FROM team_shares WHERE id=?1",
+                &format!(
+                    "SELECT version,target_kind,target_id FROM team_shares WHERE id=?1 AND {ACTIVE_AUDIENCE_SQL}"
+                ),
                 [&resolved],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         ensure!(
             exp.is_none_or(|e| cur.as_ref().map(|c| c.0) == Some(e)),
             "{STALE_SHARE}"
         );
-        let Some((prev_ver, tk, tid, aud)) = cur else {
+        let Some((prev_ver, tk, tid)) = cur else {
             return Ok(None);
         };
-        if aud != "peers" {
-            check_pending_owner_pre_tx(&tx, (&tk, &tid), Some(prev_ver), owner_ref)?;
-        }
+        check_pending_owner_pre_tx(&tx, (&tk, &tid), Some(prev_ver), owner_ref)?;
         let ver = bump_version(&tx)?;
         let q = "UPDATE team_shares SET writes_paused=?2,version=?3,updated_at_ms=?4 WHERE id=?1";
         tx.execute(q, params![&resolved, i64::from(p), ver, now_ms()])?;
-        if aud != "peers" {
-            Self::mark_dir_pending_tx(
-                &tx,
-                (&tk, &tid),
-                "pause",
-                None,
-                ver,
-                Some(prev_ver),
-                owner_ref,
-            )?;
-        }
+        Self::mark_dir_pending_tx(
+            &tx,
+            (&tk, &tid),
+            "pause",
+            None,
+            ver,
+            Some(prev_ver),
+            owner_ref,
+        )?;
         tx.commit()?;
         self.get_share(&resolved)
     }
@@ -1397,7 +1411,7 @@ impl TeamSharingDb {
         self.durable(|db| {
             let (tx, owner) = db.write_tx_owner()?;
             let resolved = resolve_share_id_conn(&tx, share_id)?;
-            let q = "SELECT target_kind,target_id FROM team_shares WHERE id=?1";
+            let q = "SELECT target_kind,target_id FROM team_shares WHERE id=?1 AND audience_kind IN ('org','emails')";
             let row: Option<(String, String)> = tx
                 .query_row(q, [&resolved], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
@@ -1565,44 +1579,6 @@ impl TeamSharingDb {
             "DELETE FROM remote_routes WHERE namespace=?1 AND owner_id=?2",
             params![namespace, owner_id],
         )?)
-    }
-
-    pub fn delete_all_oss_remote_routes(&mut self) -> Result<usize> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM remote_routes WHERE namespace LIKE 'oss:%'", [])?)
-    }
-
-    pub fn remove_peer_acl_and_routes(&mut self, peer_id: &str) -> Result<bool> {
-        let ns = super::oss_namespace(peer_id);
-        let now = chrono::Utc::now().timestamp_millis();
-        self.durable(|db| {
-            let tx = db.write_tx()?;
-            let affected: Vec<String> = tx
-                .prepare("SELECT DISTINCT share_id FROM team_share_acl WHERE recipient_kind='peer' AND recipient_id=?1")?
-                .query_map([peer_id], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            let acl_removed = tx.execute(
-                "DELETE FROM team_share_acl WHERE recipient_kind='peer' AND recipient_id=?1",
-                [peer_id],
-            )?;
-            if !affected.is_empty() {
-                let ver = bump_version(&tx)?;
-                for sid in &affected {
-                    tx.execute(
-                        "UPDATE team_shares SET version=?1, updated_at_ms=?2 WHERE id=?3",
-                        params![ver, now, sid],
-                    )?;
-                }
-            }
-            tx.execute("DELETE FROM remote_routes WHERE namespace=?1 AND owner_id=?2", params![ns, peer_id])?;
-            tx.execute("DELETE FROM team_reply_outbox WHERE peer_id=?1", [peer_id])?;
-            let rm = "DELETE FROM team_meta WHERE key IN (SELECT 'hosted_route_owner:'||request_id FROM remote_request_routes WHERE peer_id=?1 UNION ALL SELECT 'hosted_route_probe:'||request_id FROM remote_request_routes WHERE peer_id=?1)";
-            tx.execute(rm, [peer_id])?;
-            tx.execute("DELETE FROM remote_request_routes WHERE peer_id=?1", [peer_id])?;
-            tx.commit()?;
-            Ok(acl_removed > 0)
-        })
     }
 
     pub fn directory_pending_state(
@@ -2118,9 +2094,6 @@ impl TeamSharingDb {
 
             let (mut seen_remote_ids, mut seen_targets) = (BTreeSet::new(), BTreeSet::new());
             for s in shares {
-                if s.audience_kind == AudienceKind::Peers {
-                    continue;
-                }
                 seen_remote_ids.insert(s.id.clone());
                 let (tk, tid) = (s.target_kind.as_str(), s.target_id.as_str());
                 seen_targets.insert((tk, tid));
@@ -2142,6 +2115,8 @@ impl TeamSharingDb {
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                     )
                     .optional()?;
+                // Preserve any pre-PR1 `peers` narrowing written by a rollback binary (`339e680d281`)
+                // instead of restoring broader hosted Org/Emails permissions from a stale snapshot.
                 if cur_local.as_ref().is_some_and(|(_, aud, ..)| aud == "peers") {
                     if d.pending != 0
                         || d.rv > 0
@@ -2918,7 +2893,10 @@ impl TeamSharingDb {
     pub(crate) fn blocking_move_entries(&self) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for (sql, label) in [
-            ("SELECT count(*) FROM team_shares", "active team share(s)"),
+            (
+                "SELECT count(*) FROM team_shares WHERE audience_kind IN ('org','emails')",
+                "active team share(s)",
+            ),
             (
                 "SELECT count(*) FROM team_reply_outbox",
                 "unsent team-sharing reply(ies)",
@@ -2947,11 +2925,15 @@ impl TeamSharingDb {
         self.durable(|db| {
             let (tx, owner_ref) = db.write_tx_owner()?;
             let mut cleared = Vec::new();
-            let n: i64 = tx.query_row("SELECT count(*) FROM team_shares", [], |r| r.get(0))?;
+            let n: i64 = tx.query_row(
+                "SELECT count(*) FROM team_shares WHERE audience_kind IN ('org','emails')",
+                [],
+                |r| r.get(0),
+            )?;
             if n > 0 {
                 let non_peers: Vec<(String, String)> = tx
                     .prepare(
-                        "SELECT target_kind, target_id FROM team_shares WHERE audience_kind!='peers'",
+                        "SELECT target_kind, target_id FROM team_shares WHERE audience_kind IN ('org','emails')",
                     )?
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<_>>()?;
@@ -2962,9 +2944,12 @@ impl TeamSharingDb {
                 };
                 let eff_owner = owner_ref.or_else(|| bound.as_deref().map(Some));
                 let (v, at) = (bump_version(&tx)?, now_ms());
-                let sql = "INSERT OR REPLACE INTO team_share_revocations(target_kind,target_id,revoked_version,revoked_at_ms) SELECT target_kind,target_id,?1,?2 FROM team_shares";
+                let sql = "INSERT OR REPLACE INTO team_share_revocations(target_kind,target_id,revoked_version,revoked_at_ms) SELECT target_kind,target_id,?1,?2 FROM team_shares WHERE audience_kind IN ('org','emails')";
                 tx.execute(sql, params![v, at])?;
-                tx.execute("DELETE FROM team_shares", [])?;
+                tx.execute(
+                    "DELETE FROM team_shares WHERE audience_kind IN ('org','emails')",
+                    [],
+                )?;
                 for (tk, tid) in non_peers {
                     Self::mark_dir_pending_tx(&tx, (&tk, &tid), "revoke", None, v, None, eff_owner)?;
                 }

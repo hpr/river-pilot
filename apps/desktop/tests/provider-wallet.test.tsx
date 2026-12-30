@@ -327,6 +327,21 @@ describe('providerWallets pure helpers', () => {
     // Staff / non-sharing hosted account sees NO trace-shared label.
     expect(routePrivacyFor({ model: 'hosted/kimi-3.1-pro' }, config, sharedOff)).toBeNull();
     expect(routePrivacyFor({ model: 'hosted/kimi-3.1-pro' }, config, [])).toBeNull();
+    // Nor does a plan that offers no sharing, whose offer is here only for what the service says.
+    const noneOffered: SharingOffer[] = [
+      {
+        ...sharedOff[0],
+        offered: false,
+        title: '',
+        disclosure: '',
+        notice: 'Example doesn’t record your conversations on this plan.',
+      },
+    ];
+    expect(routePrivacyFor({ model: 'hosted/kimi-3.1-pro' }, config, noneOffered)).toBeNull();
+    // A thread kept private stays marked private on it.
+    expect(
+      routePrivacyFor({ model: 'hosted/kimi-3.1-pro', privacyLocked: true }, config, noneOffered),
+    ).toMatchObject({ kind: 'private', label: 'Hosted · private', locked: true });
     // BYOK sees NO privacy label.
     expect(routePrivacyFor({ model: 'openai/gpt-5.5' }, config, sharedOn)).toBeNull();
     // Wallet provider (via wallet snapshot or preset capability) & privacy-locked threads show private label.
@@ -409,6 +424,16 @@ describe('ProviderWalletCard, StatusLimitsWidget, and overflow CTA', () => {
       await stale;
     });
     expect(host.textContent).toBe('New');
+    // Nor does it come back when it cannot be read after a resync.
+    reads.mockResolvedValue({
+      accounts: ['hosted-api'],
+      wallets: [],
+      transient: { 'hosted-api': 2 },
+    });
+    await act(async () => {
+      for (const cb of listeners.get('river-pilot-resync') ?? []) cb({ payload: null });
+    });
+    expect(host.textContent).toBe('');
     reads.mockResolvedValue({ accounts: [], wallets: [] });
     await act(async () => {
       for (const cb of listeners.get('river-pilot-resync') ?? []) cb({ payload: null });

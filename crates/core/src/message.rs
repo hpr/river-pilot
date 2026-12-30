@@ -215,6 +215,21 @@ pub enum Notice {
 }
 
 impl Message {
+    /// Whether this input takes a thread's turn out of the background: what
+    /// someone typed or answered, a reminder, a resume. Another thread's
+    /// request or answer, a safety-net tick and a restart notice leave it
+    /// there (`Store::folds_reply`).
+    pub fn foreground(&self) -> bool {
+        match self {
+            Self::Text { .. } => true,
+            Self::Request { .. } => false,
+            Self::Answer { from, .. } => from.is_none(),
+            Self::Notice { notice } => {
+                matches!(notice, Notice::Reminder { .. } | Notice::Interrupted { .. })
+            }
+        }
+    }
+
     /// The question record an answer message describes, as earlier clients
     /// read it from an answer item's `request`.
     pub fn answered_request(&self) -> Option<Request> {

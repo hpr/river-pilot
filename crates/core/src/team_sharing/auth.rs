@@ -12,10 +12,9 @@ use serde_json::Value;
 
 use super::{
     AudienceKind, EXTERNAL_DTO_VERSION, EXTERNAL_PAYLOAD_BUDGET_BYTES, ExternalBrief,
-    ExternalGrantSummary, ExternalGrantsList, ExternalReadThreadResponse, ExternalThreadRecords,
-    ExternalThreadState, ExternalThreadSummary, ExternalTranscriptPage, ExternalWarpThreads,
-    RecipientKind, SharePermission, ShareTargetKind, TeamShare, TeamSharingConfig, TeamSharingDb,
-    project_external_read_thread,
+    ExternalReadThreadResponse, ExternalThreadRecords, ExternalThreadState, ExternalThreadSummary,
+    ExternalTranscriptPage, ExternalWarpThreads, RecipientKind, SharePermission, ShareTargetKind,
+    TeamShare, TeamSharingConfig, TeamSharingDb, project_external_read_thread,
 };
 use crate::{
     app::Core,
@@ -247,10 +246,6 @@ pub struct AuthorizedShareAccess {
 pub fn share_admits_caller(share: &TeamShare, caller: &ExternalCallerIdentity) -> bool {
     match share.audience_kind {
         AudienceKind::Org => caller.verified_org,
-        AudienceKind::Peers => share
-            .acl
-            .iter()
-            .any(|e| e.kind == RecipientKind::Peer && e.id == caller.peer_id),
         AudienceKind::Emails => caller.email.as_deref().is_some_and(|email| {
             share
                 .acl
@@ -310,9 +305,7 @@ fn check_share_header(
     if !share_admits_caller(&share, caller) {
         return Ok(Err(AuthDenyReason::PeerNotAdmitted));
     }
-    if share.audience_kind != AudienceKind::Peers
-        && db.directory_policy_freshness_error()?.is_some()
-    {
+    if db.directory_policy_freshness_error()?.is_some() {
         return Ok(Err(AuthDenyReason::SharingOff));
     }
     Ok(Ok((share, version)))
@@ -799,105 +792,5 @@ impl<'a> ExternalTeamAuthContext<'a> {
                 )?)))
             },
         )
-    }
-
-    pub fn list_grants_for_caller(
-        &self,
-        core: &Core,
-        caller: &ExternalCallerIdentity,
-    ) -> Result<AuthOutcome<ExternalGrantsList>> {
-        if self.hosted.is_some_and(|s| !s.is_live()) {
-            return Ok(Err(AuthDenyReason::PeerNotAdmitted));
-        }
-        let (_, db) = match Self::open_read_pair(core)? {
-            Ok(pair) => pair,
-            Err(AuthDenyReason::ShareNotFound) => {
-                return Ok(Ok(ExternalGrantsList {
-                    version: EXTERNAL_DTO_VERSION,
-                    share_set_version: 0,
-                    truncated: false,
-                    grants: Vec::new(),
-                }));
-            }
-            Err(r) => return Ok(Err(r)),
-        };
-        let reader = core.state.reader.lock();
-        let (pre_ver, candidates) = {
-            let ver = caller_version(&db, caller)?;
-            let mut ids = Vec::new();
-            for share in db.list_shares()? {
-                if share_admits_caller(&share, caller) {
-                    ids.push(share.id);
-                }
-            }
-            #[cfg(test)]
-            run_test_external_read_mid_tx_hook(&core.state.host);
-            (ver, ids)
-        };
-        // Post-snapshot committed re-check on both DBs and live config.
-        if self.hosted.is_some_and(|s| !s.is_live()) {
-            return Ok(Err(AuthDenyReason::PeerNotAdmitted));
-        }
-        let (fresh_cfg, fresh_db) = match Self::open_read_pair(core)? {
-            Ok(pair) => pair,
-            Err(AuthDenyReason::ShareNotFound) => {
-                return Ok(Ok(ExternalGrantsList {
-                    version: EXTERNAL_DTO_VERSION,
-                    share_set_version: pre_ver,
-                    truncated: false,
-                    grants: Vec::new(),
-                }));
-            }
-            Err(r) => return Ok(Err(r)),
-        };
-        let share_set_version = caller_version(&fresh_db, caller)?.max(pre_ver);
-        let mut grants = Vec::new();
-        let hosted_stale = fresh_db.directory_policy_freshness_error()?.is_some();
-        for sid in candidates {
-            let Some(share) = fresh_db.get_share(&sid)? else {
-                continue;
-            };
-            if !share_admits_caller(&share, caller)
-                || (share.audience_kind != AudienceKind::Peers && hosted_stale)
-            {
-                continue;
-            }
-            let title = match share.target_kind {
-                ShareTargetKind::Thread => {
-                    let q = ShareAccessRequest {
-                        caller,
-                        share_id: &share.id,
-                        target_thread_id: &share.target_id,
-                        mode: ExternalAccessMode::Read,
-                        min_share_set_version: None,
-                    };
-                    match evaluate_share_access(&reader, &fresh_db, &fresh_cfg, q)? {
-                        Ok(a) => a.thread.title,
-                        Err(_) => continue,
-                    }
-                }
-                ShareTargetKind::Warp => match reader.warp(&share.target_id) {
-                    Ok(w) if w.shared_host.is_none() => w.name,
-                    _ => continue,
-                },
-            };
-            grants.push(ExternalGrantSummary {
-                share_id: share.id,
-                target_kind: share.target_kind,
-                target_id: share.target_id,
-                title,
-                permission: share.permission,
-                writes_paused: share.writes_paused,
-                version: share.version,
-                host_ids: share.host_ids,
-            });
-        }
-        Ok(Ok(ExternalGrantsList {
-            version: EXTERNAL_DTO_VERSION,
-            share_set_version,
-            truncated: false,
-            grants,
-        }
-        .bounded(EXTERNAL_PAYLOAD_BUDGET_BYTES)?))
     }
 }

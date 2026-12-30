@@ -57,6 +57,7 @@ impl Session {
                 shared: false,
                 os: None,
                 home: None,
+                iroh: None,
             },
         )
         .await
@@ -324,6 +325,7 @@ async fn an_attached_client_calls_the_core_and_hears_its_events() -> Result<()> 
             shared: true,
             os: None,
             home: None,
+            iroh: None,
         },
     )
     .await?;
@@ -348,6 +350,7 @@ async fn an_attached_client_calls_the_core_and_hears_its_events() -> Result<()> 
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         },
     )
     .await?;
@@ -403,6 +406,7 @@ async fn an_attached_client_calls_the_core_and_hears_its_events() -> Result<()> 
             shared: true,
             os: None,
             home: None,
+            iroh: None,
         },
     )
     .await?;
@@ -431,6 +435,7 @@ async fn an_attached_client_calls_the_core_and_hears_its_events() -> Result<()> 
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         },
     )
     .await?;
@@ -458,6 +463,7 @@ async fn an_attached_client_calls_the_core_and_hears_its_events() -> Result<()> 
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         },
     )
     .await?;
@@ -495,6 +501,7 @@ async fn an_attached_client_calls_the_core_and_hears_its_events() -> Result<()> 
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         },
     )
     .await?;
@@ -702,6 +709,7 @@ async fn an_attached_client_calls_the_core_and_hears_its_events() -> Result<()> 
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         },
     )
     .await?;
@@ -791,6 +799,7 @@ done
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         },
     )
     .await?;

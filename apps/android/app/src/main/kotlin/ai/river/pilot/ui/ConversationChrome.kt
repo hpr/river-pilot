@@ -2,6 +2,7 @@ package ai.river.pilot.ui
 
 import ai.river.pilot.R
 import ai.river.pilot.kit.ActionFeedback
+import ai.river.pilot.kit.ModelDisplay
 import ai.river.pilot.kit.ModelList
 import ai.river.pilot.kit.Question
 import ai.river.pilot.kit.QuestionDraft
@@ -18,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.foundation.border
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
@@ -89,11 +91,9 @@ internal fun composerModelLabel(
     contextWindow: Long?,
     fallback: String,
 ): ComposerModelLabel {
-    val trimmed = model.trim()
-    val shortModel = trimmed.substringAfterLast('/').trim().ifEmpty { trimmed.ifEmpty { fallback } }
     return ComposerModelLabel(
-        shortModel,
-        effort?.trim()?.takeIf { it.isNotEmpty() },
+        ModelDisplay.displayName(model).ifEmpty { fallback },
+        effort?.let(ModelDisplay::effortLabel)?.takeIf { it.isNotEmpty() },
         contextWindow?.takeIf { it > 0 }?.let { ModelList.windowLabel(it) },
     )
 }
@@ -189,6 +189,9 @@ internal fun ConversationComposer(
     /** Inline model selector label; null when model selection is unavailable or while answering a question. */
     modelLabel: ComposerModelLabel? = null, canChooseModel: Boolean = false, onChooseModel: (() -> Unit)? = null,
     modelPickerOpen: Boolean = false,
+    modelSaving: Boolean = false,
+    /** Wraps the model pill in the menu that opens from it. */
+    modelMenu: @Composable (pill: @Composable () -> Unit) -> Unit = { it() },
     dictation: DictationControls? = null,
     sendOptionsOpen: Boolean = false,
     onQueueAfterTurn: (() -> Unit)? = null,
@@ -269,12 +272,16 @@ internal fun ConversationComposer(
                     if (session != null && canFitTwoRows) {
                         Box(Modifier.layoutId(ComposerSlot.ModelPill).clipToBounds()) { DictationMeter(session) }
                     } else if (showModelPill && canFitTwoRows) {
-                        ComposerModelPill(
-                            label = checkNotNull(modelLabel),
-                            enabled = canChooseModel,
-                            onClick = checkNotNull(onChooseModel),
-                            modifier = Modifier.layoutId(ComposerSlot.ModelPill),
-                        )
+                        Box(Modifier.layoutId(ComposerSlot.ModelPill)) {
+                            modelMenu {
+                                ComposerModelPill(
+                                    label = checkNotNull(modelLabel),
+                                    enabled = canChooseModel,
+                                    onClick = checkNotNull(onChooseModel),
+                                    saving = modelSaving,
+                                )
+                            }
+                        }
                     }
                     Box(Modifier.layoutId(ComposerSlot.Trailing)) {
                         Row(
@@ -489,6 +496,7 @@ internal fun ComposerModelPill(
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    saving: Boolean = false,
     tag: String = "composer-model",
 ) {
     val colors = MaterialTheme.colorScheme
@@ -511,20 +519,32 @@ internal fun ComposerModelPill(
         contentAlignment = Alignment.CenterStart,
     ) {
         Surface(shape = CircleShape, color = pillFill) {
-            ModelPillText(label, pillContent)
+            ModelPillText(label, pillContent, showChevron = enabled, saving = saving)
         }
     }
 }
 
 /** Keep a whole effort label ahead of the optional context window when space is tight. */
 @Composable
-private fun ModelPillText(label: ComposerModelLabel, color: Color) {
+private fun ModelPillText(
+    label: ComposerModelLabel,
+    color: Color,
+    showChevron: Boolean = false,
+    saving: Boolean = false,
+) {
     Layout(
         modifier =
             Modifier.heightIn(min = 38.dp)
                 .padding(horizontal = 14.dp, vertical = 6.dp)
                 .clearAndSetSemantics { text = AnnotatedString(label.full) },
         content = {
+            if (saving) {
+                CircularProgressIndicator(
+                    Modifier.size(12.dp).testTag("composer-model-saving"),
+                    color = color,
+                    strokeWidth = 1.5.dp,
+                )
+            }
             for ((index, part) in
                 listOfNotNull(label.model, label.effort, label.window).withIndex()) {
                 Text(
@@ -539,22 +559,44 @@ private fun ModelPillText(label: ComposerModelLabel, color: Color) {
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (showChevron) {
+                Icon(
+                    Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         },
     ) { children, constraints ->
         val gap = 4.dp.roundToPx()
         val loose = constraints.copy(minWidth = 0, minHeight = 0)
         var remaining = constraints.maxWidth
+        val spinner =
+            if (saving) {
+                children.first().measure(loose).takeIf { it.width + gap + 24.dp.roundToPx() <= remaining }?.also {
+                    remaining -= it.width + gap
+                }
+            } else null
+        val textStart = if (saving) 1 else 0
+        val textEnd = if (showChevron) children.lastIndex else children.size
         val suffix =
             children
-                .drop(1)
+                .subList(textStart + 1, textEnd)
                 .map { it.measure(loose) }
                 .takeWhile { part ->
                     val fits = part.width + gap + 24.dp.roundToPx() <= remaining
                     if (fits) remaining -= part.width + gap
                     fits
                 }
-        val model = children.first().measure(loose.copy(maxWidth = remaining))
-        val parts = listOf(model) + suffix
+        val model = children[textStart].measure(loose.copy(maxWidth = remaining))
+        remaining -= model.width
+        // Decoration never displaces a character of the model or its settings.
+        val chevron =
+            if (showChevron) {
+                children.last().measure(loose).takeIf { it.width + gap <= remaining }
+            } else null
+        val parts = listOfNotNull(spinner, model) + suffix + listOfNotNull(chevron)
         val height = maxOf(constraints.minHeight, parts.maxOf { it.height })
         val width = parts.sumOf { it.width } + gap * (parts.size - 1)
         layout(maxOf(constraints.minWidth, width), height) {

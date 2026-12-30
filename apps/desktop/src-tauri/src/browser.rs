@@ -50,6 +50,15 @@ struct PageChange {
     title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     loading: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps: Option<Steps>,
+}
+
+/// Whether a page has one to go back and one to go forward to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Steps {
+    back: bool,
+    forward: bool,
 }
 
 /// Where a tab's page is now, and what it is called.
@@ -58,6 +67,9 @@ pub struct Seen {
     url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
+    /// None where the web view does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps: Option<Steps>,
 }
 
 /// Where the window puts a page: logical pixels from the window's top left.
@@ -281,7 +293,8 @@ trait PageOps {
     fn destroy(&self, id: &str) -> Result<(), String>;
     fn navigate(&self, id: &str, url: Url) -> Result<(), String>;
     async fn reload(&self, id: &str, fallback: Option<Url>) -> Result<(), String>;
-    fn go(&self, id: &str, steps: i32) -> Result<(), String>;
+    /// Goes `steps` through the page's history; whether it had a page there.
+    async fn go(&self, id: &str, steps: i32) -> Result<bool, String>;
 }
 
 struct TauriPageOps<'a>(&'a AppHandle);
@@ -335,11 +348,20 @@ impl PageOps for TauriPageOps<'_> {
         webview.reload().map_err(|error| error.to_string())
     }
 
-    fn go(&self, id: &str, steps: i32) -> Result<(), String> {
+    async fn go(&self, id: &str, steps: i32) -> Result<bool, String> {
         let webview = tab(self.0, id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
-        webview
-            .eval(format!("history.go({steps})"))
-            .map_err(|error| error.to_string())
+        #[cfg(target_os = "macos")]
+        {
+            Ok(macos::step(&webview, steps).await)
+        }
+        // The window offers no browser tabs here, so nothing asks whether there was a page.
+        #[cfg(not(target_os = "macos"))]
+        {
+            webview
+                .eval(format!("history.go({steps})"))
+                .map_err(|error| error.to_string())?;
+            Ok(true)
+        }
     }
 }
 
@@ -427,16 +449,16 @@ async fn step_locked(
     pages: &Pages,
     id: &str,
     steps: i32,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if !ops.has_page(id)? {
         if pages.has_pending_creation(id) {
             if !pages.main_hidden.load(Ordering::Acquire) {
                 settle_locked(ops, pages, id).await?;
                 if steps == 0 {
-                    return Ok(());
+                    return Ok(true);
                 }
             } else if steps == 0 {
-                return Ok(());
+                return Ok(true);
             } else {
                 return Err("that browser tab has no page".to_owned());
             }
@@ -445,9 +467,10 @@ async fn step_locked(
         }
     }
     if steps == 0 {
-        ops.reload(id, pages.last_url(id)).await
+        ops.reload(id, pages.last_url(id)).await?;
+        Ok(true)
     } else {
-        ops.go(id, steps)
+        ops.go(id, steps).await
     }
 }
 
@@ -625,6 +648,20 @@ async fn current_url(page: &WebviewWindow) -> Option<Url> {
     }
 }
 
+/// Which ways `page` can step through its history, on macOS, the one platform the window offers
+/// browser tabs on; elsewhere no one says.
+async fn steps_of(page: &WebviewWindow) -> Option<Steps> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::steps(page).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::future::ready(page).await;
+        None
+    }
+}
+
 /// Shows tab `id`'s page in `frame`, opening it at `url` if the tab has no page yet. A page
 /// that takes a while to make is shown only if the window still wants it shown by then.
 #[tauri::command]
@@ -640,10 +677,17 @@ pub async fn browser_show(
     // The page may have gone elsewhere while its tab was out of the window, where no one
     // heard: the window is told where the page is now.
     let seen = match tab(&app, &id)? {
-        Some(page) => current_url(&page).await.map(|url| Seen {
-            url: url.to_string(),
-            title: pages.titles.lock().get(&id).cloned(),
-        }),
+        Some(page) => match current_url(&page).await {
+            Some(url) => {
+                let steps = steps_of(&page).await;
+                Some(Seen {
+                    url: url.to_string(),
+                    title: pages.titles.lock().get(&id).cloned(),
+                    steps,
+                })
+            }
+            None => None,
+        },
         None => None,
     };
     Ok(seen)
@@ -708,6 +752,7 @@ async fn make(app: &AppHandle, id: &str, url: Url) -> Result<WebviewWindow, Stri
                     url: Some(payload.url().to_string()),
                     title: None,
                     loading: Some(matches!(payload.event(), PageLoadEvent::Started)),
+                    steps: None,
                 },
             );
         })
@@ -724,6 +769,7 @@ async fn make(app: &AppHandle, id: &str, url: Url) -> Result<WebviewWindow, Stri
                     url: None,
                     title: Some(title),
                     loading: None,
+                    steps: None,
                 },
             );
         });
@@ -736,6 +782,25 @@ async fn make(app: &AppHandle, id: &str, url: Url) -> Result<WebviewWindow, Stri
     #[cfg(not(target_os = "macos"))]
     let builder = builder.data_store_identifier(store_id);
     let page = builder.build().map_err(|error| error.to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        let app = app.clone();
+        let followed = macos::follow_history(&page, move |steps| {
+            tell(
+                &app,
+                PageChange {
+                    id: id.clone(),
+                    url: None,
+                    title: None,
+                    loading: None,
+                    steps: Some(steps),
+                },
+            );
+        });
+        if let Err(error) = followed {
+            tracing::error!(%error, "following a browser tab's history");
+        }
+    }
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     if let Err(error) = crate::frame_keys::forward_browser(&page) {
         tracing::error!(
@@ -794,10 +859,18 @@ pub use macos::{wkwebview_url, wkwebview_url_from_ptr};
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::ffi::c_void;
+    use std::{cell::RefCell, collections::HashMap, ffi::c_void};
 
     use block2::RcBlock;
-    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+    use objc2::{
+        DefinedClass, MainThreadOnly, class, define_class, msg_send,
+        rc::Retained,
+        runtime::{AnyObject, NSObject},
+    };
+    use objc2_foundation::{
+        NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol,
+        NSString, ns_string,
+    };
     use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
     use parking_lot::Mutex;
     use tauri::{AppHandle, Url, WebviewWindow};
@@ -843,6 +916,154 @@ mod macos {
         })
         .ok()?;
         receive.await.ok().flatten()
+    }
+
+    /// Which ways `page` can step through its history now.
+    pub async fn steps(page: &WebviewWindow) -> Option<super::Steps> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        page.with_webview(move |webview| {
+            // SAFETY: `inner()` is the page's live `WKWebView` (or null) and `with_webview` runs
+            // this closure on the main thread that owns it.
+            let view = unsafe { webview.inner().cast::<WKWebView>().as_ref() };
+            let _ = send.send(view.map(steps_now));
+        })
+        .ok()?;
+        receive.await.ok().flatten()
+    }
+
+    /// Goes a page back or forward in `page`'s history; whether it had one there. Asked and gone
+    /// at once, so the answer is about the step itself.
+    pub async fn step(page: &WebviewWindow, steps: i32) -> bool {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let asked = page.with_webview(move |webview| {
+            // SAFETY: `inner()` is the page's live `WKWebView` (or null) and `with_webview` runs
+            // this closure on the main thread that owns it.
+            let view = unsafe { webview.inner().cast::<WKWebView>().as_ref() };
+            let went = view.is_some_and(|view| {
+                // SAFETY: public methods of a live `WKWebView`, called on the main thread. Each
+                // answers nil where there is no page to go to.
+                unsafe {
+                    if steps < 0 {
+                        view.goBack().is_some()
+                    } else {
+                        view.goForward().is_some()
+                    }
+                }
+            });
+            let _ = send.send(went);
+        });
+        asked.is_ok() && receive.await.unwrap_or(false)
+    }
+
+    fn steps_now(view: &WKWebView) -> super::Steps {
+        // SAFETY: public properties of a live `WKWebView`, read on the main thread.
+        unsafe {
+            super::Steps {
+                back: view.canGoBack(),
+                forward: view.canGoForward(),
+            }
+        }
+    }
+
+    /// The key paths that say which ways a page can step; WebKit documents both as observable.
+    fn history_paths() -> [&'static NSString; 2] {
+        [ns_string!("canGoBack"), ns_string!("canGoForward")]
+    }
+
+    struct HistoryIvars {
+        view: Retained<WKWebView>,
+        changed: Box<dyn Fn(super::Steps)>,
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements. `Drop` only ends the observation the
+        // object itself began.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "RiverPilotPageHistory"]
+        #[ivars = HistoryIvars]
+        struct PageHistory;
+
+        impl PageHistory {
+            #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+            fn observe(
+                &self,
+                _path: *mut AnyObject,
+                _object: *mut AnyObject,
+                _change: *mut AnyObject,
+                _context: *mut c_void,
+            ) {
+                let HistoryIvars { view, changed } = self.ivars();
+                changed(steps_now(view));
+            }
+        }
+
+        // SAFETY: NSObjectProtocol has no safety requirements.
+        unsafe impl NSObjectProtocol for PageHistory {}
+    );
+
+    impl PageHistory {
+        fn follow(view: Retained<WKWebView>, changed: Box<dyn Fn(super::Steps)>) -> Retained<Self> {
+            let this = Self::alloc(view.mtm()).set_ivars(HistoryIvars { view, changed });
+            // SAFETY: NSObject's `init`.
+            let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+            for path in history_paths() {
+                // SAFETY: the observer answers `observeValueForKeyPath:…`, uses no context, and
+                // stops observing before it goes (`Drop`).
+                unsafe {
+                    this.ivars().view.addObserver_forKeyPath_options_context(
+                        &this,
+                        path,
+                        NSKeyValueObservingOptions::New,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+            this
+        }
+    }
+
+    impl Drop for PageHistory {
+        fn drop(&mut self) {
+            for path in history_paths() {
+                // SAFETY: `follow` added this observer for each path.
+                unsafe { self.ivars().view.removeObserver_forKeyPath(self, path) };
+            }
+        }
+    }
+
+    thread_local! {
+        /// The history each open page's window follows, by the window's label. On the main
+        /// thread, where its web view lives.
+        static FOLLOWED: RefCell<HashMap<String, Retained<PageHistory>>> = RefCell::default();
+    }
+
+    /// Tells `changed` each time the ways `page` can step change, until its window closes, and
+    /// lets a two-finger swipe step it, as in Safari, where the system setting allows that.
+    pub fn follow_history(
+        page: &WebviewWindow,
+        changed: impl Fn(super::Steps) + Send + 'static,
+    ) -> Result<(), String> {
+        let label = page.label().to_owned();
+        let closed = label.clone();
+        page.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                let last = FOLLOWED.with_borrow_mut(|followed| followed.remove(&closed));
+                drop(last);
+            }
+        });
+        page.with_webview(move |webview| {
+            // SAFETY: `inner()` is the page's live `WKWebView` (or null), on the main thread.
+            let Some(view) = (unsafe { Retained::retain(webview.inner().cast::<WKWebView>()) })
+            else {
+                return;
+            };
+            // SAFETY: a public property of a live `WKWebView`, set on the main thread.
+            unsafe { view.setAllowsBackForwardNavigationGestures(true) };
+            let history = PageHistory::follow(view, Box::new(changed));
+            FOLLOWED.with_borrow_mut(|followed| followed.insert(label, history));
+        })
+        .map_err(|error| error.to_string())
     }
 
     pub struct MainThreadConfig(Retained<WKWebViewConfiguration>);
@@ -953,9 +1174,9 @@ pub async fn browser_navigate(app: AppHandle, id: String, url: String) -> Result
 }
 
 /// Moves tab `id` through its history: back for a negative `steps`, forward for a positive, and
-/// a reload for none.
+/// a reload for none. Answers whether there was a page to go to.
 #[tauri::command]
-pub async fn browser_step(app: AppHandle, id: String, steps: i32) -> Result<(), String> {
+pub async fn browser_step(app: AppHandle, id: String, steps: i32) -> Result<bool, String> {
     let pages = app.state::<Pages>();
     let _settling = pages.settling.lock().await;
     step_locked(&TauriPageOps(&app), &pages, &id, steps).await
@@ -1260,14 +1481,14 @@ mod tests {
             Ok(())
         }
 
-        fn go(&self, id: &str, steps: i32) -> Result<(), String> {
+        async fn go(&self, id: &str, steps: i32) -> Result<bool, String> {
             let mut map = self.pages.lock();
             let entry = map
                 .get_mut(id)
                 .ok_or_else(|| "that browser tab has no page".to_owned())?;
             entry.history_steps.push(steps);
             self.events.lock().push(format!("go:{id}:{steps}"));
-            Ok(())
+            Ok(true)
         }
     }
 

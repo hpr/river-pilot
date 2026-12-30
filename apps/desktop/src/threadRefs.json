@@ -85,6 +85,9 @@
     "revoke_grant": [
       "action.id"
     ],
+    "roll": [
+      "action.id"
+    ],
     "save_draft": [
       "action.id"
     ],
@@ -95,6 +98,9 @@
       "action.id"
     ],
     "send_queued": [
+      "action.id"
+    ],
+    "set_code_mode": [
       "action.id"
     ],
     "set_delegate": [

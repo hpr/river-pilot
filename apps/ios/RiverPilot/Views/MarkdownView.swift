@@ -161,8 +161,10 @@ enum MarkdownCache {
                     let nextIdx = text.index(after: idx)
                     if nextIdx < text.endIndex {
                         let rest = text[nextIdx...]
-                        let firstNonSpace = rest.first { $0 != " " && $0 != "\t" }
-                        if let ch = firstNonSpace, ch != "-" && ch != "*" && ch != "|" && !ch.isNumber {
+                        // Do not split before list markers, tables, or indented continuation paragraphs inside loose lists.
+                        if let first = rest.first,
+                           first != " " && first != "\t" && first != "-" && first != "*" && first != "+" && first != "|" && !first.isNumber
+                        {
                             lastBlankBoundary = nextIdx
                         }
                     }
@@ -182,7 +184,7 @@ enum MarkdownCache {
         case .quote(let id, let sub):
             return max(id, sub.map(maxID).max() ?? id)
         case .list(let id, _, let items):
-            return max(id, items.flatMap { $0 }.map(maxID).max() ?? id)
+            return max(id, items.flatMap(\.blocks).map(maxID).max() ?? id)
         }
     }
 
@@ -194,7 +196,11 @@ enum MarkdownCache {
         case .code(let id, let lang, let t): return .code(id: id + offset, language: lang, text: t)
         case .quote(let id, let sub): return .quote(id: id + offset, blocks: sub.map { offsetIDs($0, by: offset) })
         case .list(let id, let ord, let items):
-            return .list(id: id + offset, ordered: ord, items: items.map { $0.map { offsetIDs($0, by: offset) } })
+            return .list(
+                id: id + offset,
+                ordered: ord,
+                items: items.map { MarkdownListItem(task: $0.task, blocks: $0.blocks.map { offsetIDs($0, by: offset) }) }
+            )
         case .table(let id, let h, let r): return .table(id: id + offset, header: h, rows: r)
         case .rule(let id): return .rule(id: id + offset)
         }
@@ -228,7 +234,7 @@ struct MarkdownBlockView: View, Equatable {
         case .quote(_, let inner):
             inner.contains(where: containsPicture)
         case .list(_, _, let items):
-            items.contains { $0.contains(where: containsPicture) }
+            items.contains { $0.blocks.contains(where: containsPicture) }
         case .paragraph, .heading, .code, .table, .rule:
             false
         }
@@ -256,62 +262,132 @@ struct MarkdownBlockView: View, Equatable {
                 }
             }
         case .list(_, let ordered, let items):
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
-                    let task = Self.task(item)
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Group {
-                            if let task {
-                                TaskMark(done: task.done)
-                            } else if ordered {
-                                Text("\(index + 1).").monospacedDigit().foregroundStyle(Theme.Palette.muted)
-                            } else {
-                                Circle().fill(Theme.Palette.muted).frame(width: 5, height: 5)
-                                    .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 3.5 }
-                            }
-                        }
-                        .frame(minWidth: 12, alignment: ordered && task == nil ? .trailing : .center)
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(task?.blocks ?? item) { MarkdownBlockView(block: $0) }
-                        }
-                        .foregroundStyle(task?.done == true ? Theme.Palette.muted : Color.primary)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityValue(task.map { $0.done ? "Done" : "Not done" } ?? "")
-                }
-            }
+            MarkdownListView(ordered: ordered, items: items)
         case .table(_, let header, let rows):
             MarkdownTable(header: header, rows: rows)
         case .rule:
             Divider()
         }
     }
+}
 
-    /// A task-list item: whether it is done, and its blocks without the box the parser wrote.
-    private static func task(_ item: [MarkdownBlock]) -> (done: Bool, blocks: [MarkdownBlock])? {
-        guard case .paragraph(let id, let inline) = item.first, let task = MarkdownParser.task(inline) else { return nil }
-        if task.text.isEmpty { return (task.done, Array(item.dropFirst())) }
-        return (task.done, [.paragraph(id: id, inline: task.text)] + item.dropFirst())
+/// Renders a Markdown list and applies desktop `remarkNextTask` (`LiveTasks`): while a thread
+/// runs, a task list with no explicit `[/]` item displays its first `[ ]` item as in progress.
+private struct MarkdownListView: View {
+    let ordered: Bool
+    let items: [MarkdownListItem]
+
+    @Environment(\.liveTasks) private var liveTasks
+
+    private var nextLiveIndex: Int? {
+        guard liveTasks else { return nil }
+        guard !items.contains(where: { $0.task == .inProgress }) else { return nil }
+        return items.firstIndex(where: { $0.task == .todo })
+    }
+
+    var body: some View {
+        let promoted = nextLiveIndex
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                let effectiveTask = (index == promoted) ? MarkdownTaskState.inProgress : item.task
+                MarkdownListItemRow(item: item, task: effectiveTask, ordered: ordered, index: index)
+            }
+        }
     }
 }
 
-/// A task's box, drawn: empty, or filled with its tick.
-private struct TaskMark: View {
-    let done: Bool
+/// One row of a Markdown list (task item, bullet, or numbered item).
+/// Keeps nested lists and complex block containers outside VoiceOver `.combine` so VoiceOver
+/// reads `"Done, <text>"` / `"In progress, <text>"` / `"To do, <text>"` per task without merging
+/// nested subtasks or collapsing interactive `CodeCard` controls.
+private struct MarkdownListItemRow: View {
+    let item: MarkdownListItem
+    let task: MarkdownTaskState?
+    let ordered: Bool
+    let index: Int
+
+    @Environment(\.readingFontSize) private var readingFontSize
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var em: CGFloat { ReadingSize.scaledValue(readingFontSize, for: dynamicTypeSize) }
+    private var markWidth: CGFloat { task != nil ? em : max(12, em * 0.8) }
+    private var gap: CGFloat { task != nil ? max(7, em * 0.5) : 8 }
+
+    private var alignsToBaseline: Bool {
+        switch item.blocks.first {
+        case .paragraph, .heading: true
+        default: false
+        }
+    }
+
+    /// Whether the first block is simple leaf content that safely combines with the leading mark.
+    private var combinesFirstBlock: Bool {
+        switch item.blocks.first {
+        case .paragraph, .heading, .picture: true
+        default: false
+        }
+    }
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(done ? Theme.Palette.success.opacity(0.9) : Color.clear)
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .strokeBorder(done ? Color.clear : Theme.Palette.controlBorder, lineWidth: 1.5)
-            if done {
-                Image(systemName: "checkmark").font(.system(size: 9, weight: .heavy)).foregroundStyle(Theme.Palette.card)
+        if let task {
+            taskRow(task)
+        } else {
+            plainListRow
+        }
+    }
+
+    @ViewBuilder
+    private func taskRow(_ state: MarkdownTaskState) -> some View {
+        let first = item.blocks.first
+        let rest = Array(item.blocks.dropFirst())
+        if let first, combinesFirstBlock {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: alignsToBaseline ? .firstTextBaseline : .top, spacing: gap) {
+                    TaskMark(state: state)
+                        .frame(minWidth: markWidth, alignment: .center)
+                    MarkdownBlockView(block: first)
+                        .equatable()
+                }
+                .accessibilityElement(children: .combine)
+                if !rest.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(rest) { MarkdownBlockView(block: $0).equatable() }
+                    }
+                    .padding(.leading, markWidth + gap)
+                }
+            }
+        } else {
+            HStack(alignment: .top, spacing: gap) {
+                TaskMark(state: state)
+                    .frame(minWidth: markWidth, alignment: .center)
+                if !item.blocks.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(item.blocks) { MarkdownBlockView(block: $0).equatable() }
+                    }
+                }
+            }
+            .accessibilityElement(children: .contain)
+        }
+    }
+
+    @ViewBuilder
+    private var plainListRow: some View {
+        let singleSimpleBlock = item.blocks.count == 1 && alignsToBaseline
+        HStack(alignment: alignsToBaseline ? .firstTextBaseline : .top, spacing: gap) {
+            if ordered {
+                Text("\(index + 1).").monospacedDigit().foregroundStyle(Theme.Palette.muted)
+                    .frame(minWidth: markWidth, alignment: .trailing)
+            } else {
+                Circle().fill(Theme.Palette.muted).frame(width: 5, height: 5)
+                    .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 3.5 }
+                    .frame(minWidth: markWidth, alignment: .center)
+                    .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(item.blocks) { MarkdownBlockView(block: $0).equatable() }
             }
         }
-        .frame(width: 15, height: 15)
-        .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2.5 }
-        .accessibilityHidden(true)
+        .accessibilityElement(children: ordered && singleSimpleBlock ? .combine : .contain)
     }
 }
 

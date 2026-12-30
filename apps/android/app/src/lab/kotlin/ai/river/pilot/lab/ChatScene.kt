@@ -3,11 +3,13 @@ package ai.river.pilot.lab
 import ai.river.pilot.R
 import ai.river.pilot.ThreadAlertChoice
 import ai.river.pilot.kit.*
+import ai.river.pilot.kit.PinnedModels
 import ai.river.pilot.lab.fixtures.ChatFixtures
 import ai.river.pilot.lab.fixtures.reviewNotes
 import ai.river.pilot.lab.fixtures.runNotes
 import ai.river.pilot.lab.fixtures.runNotesText
 import ai.river.pilot.ui.*
+import ai.river.pilot.ui.modelSettings
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -77,7 +79,8 @@ internal fun chatReady(id: String): String =
 
 private enum class Overlay {
     FilePreview,
-    Model,
+    ModelMenu,
+    Models,
     ForceStop,
     Rename,
     Offline,
@@ -106,6 +109,7 @@ private class SampleChat(val sample: ChatFixtures, quoteHeader: String) {
                 else -> ""
             }
         )
+    var pinnedModels by mutableStateOf(samplePins)
     var attachments by
         mutableStateOf(
             when (id) {
@@ -121,9 +125,9 @@ private class SampleChat(val sample: ChatFixtures, quoteHeader: String) {
         mutableStateOf(
             when (id) {
                 "file-preview" -> Overlay.FilePreview
-                "model",
+                "model" -> Overlay.ModelMenu
                 "model-choice",
-                "model-none" -> Overlay.Model
+                "model-none" -> Overlay.Models
                 "force-stop" -> Overlay.ForceStop
                 else -> null
             }
@@ -155,6 +159,15 @@ private class SampleChat(val sample: ChatFixtures, quoteHeader: String) {
         items = items + item.copy(request = resolved, state = ItemState.Resolved)
         request = null
         thread = thread.copy(status = ThreadStatus.Idle)
+    }
+
+    fun choose(settings: ModelSettings) {
+        thread =
+            thread.copy(
+                model = settings.model,
+                effort = settings.effort,
+                contextWindow = settings.contextWindow,
+            )
     }
 
     fun approval(allow: Boolean) {
@@ -321,7 +334,7 @@ internal fun ChatScene(id: String) {
                 notifications = { ThreadNotificationOptions(chat.alert, true) { chat.alert = it } },
                 onRename = { chat.overlay = Overlay.Rename },
                 onSettings = { open("settings") },
-                onChooseModel = { chat.overlay = Overlay.Model },
+                onChooseModel = { chat.overlay = Overlay.Models },
                 initialMenu =
                     when (id) {
                         "chat-menu",
@@ -703,8 +716,20 @@ private fun ChatComposer(chat: SampleChat, focus: FocusRequester) {
                 stringResource(R.string.conversation_model_default),
             ),
         canChooseModel = chat.online,
-        onChooseModel = { chat.overlay = Overlay.Model },
-        modelPickerOpen = chat.overlay == Overlay.Model,
+        onChooseModel = { chat.overlay = Overlay.ModelMenu },
+        modelPickerOpen = chat.overlay == Overlay.ModelMenu || chat.overlay == Overlay.Models,
+        modelMenu = { pill ->
+            SampleModelMenu(
+                expanded = chat.overlay == Overlay.ModelMenu,
+                onDismiss = { chat.overlay = null },
+                settings = thread.modelSettings,
+                pinned = chat.pinnedModels,
+                onAll = { chat.overlay = Overlay.Models },
+                onChoose = chat::choose,
+                running = thread.isRunning,
+                button = pill,
+            )
+        },
         dictation = voice,
         onQueueAfterTurn = if (thread.isRunning) ({ send(true) }) else null,
         sendOptionsOpen = chat.id == "send-options",
@@ -726,23 +751,15 @@ private fun ChatOverlay(chat: SampleChat, computer: String) {
     val open = LocalOpenScene.current
     val dismiss = { chat.overlay = null }
     when (chat.overlay) {
-        Overlay.Model ->
-            SampleModelPicker(
-                initial = null,
-                onDismiss = dismiss,
-                thread = chat.thread,
-                selection =
-                    if (chat.id == "model-choice") ModelSettings("sample-fast", "medium", null)
-                    else null,
+        Overlay.Models ->
+            SampleModelSheet(
+                chat.thread.modelSettings,
+                chat.pinnedModels,
+                { chat.pinnedModels = PinnedModels.toggle(chat.pinnedModels, it) },
+                dismiss,
                 query = if (chat.id == "model-none") "cobalt" else "",
-            ) {
-                chat.thread =
-                    chat.thread.copy(
-                        model = it.model,
-                        effort = it.effort,
-                        contextWindow = it.contextWindow,
-                    )
-            }
+                onChoose = chat::choose,
+            )
         Overlay.FilePreview ->
             AttachmentPreviewSheet(
                 runNotes,
@@ -768,6 +785,7 @@ private fun ChatOverlay(chat: SampleChat, computer: String) {
                 dismiss,
                 onSettings = { open("settings-offline") },
             )
+        Overlay.ModelMenu,
         null -> Unit
     }
 }

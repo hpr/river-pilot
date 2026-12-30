@@ -13,7 +13,7 @@ use crate::{
     config::Config,
     events_archive::{self, KINDS, Limits},
     model::Workspace,
-    store::{Store, rows},
+    store::{Exclusive, Store, StoreLock, rows},
 };
 
 /// Archives every eligible row however young its compaction, in segments
@@ -953,5 +953,222 @@ fn archive_reader_accepts_legacy_writer_metadata_larger_than_body_estimates() ->
         events_archive::load(&store.conn, &encoded.segment)?,
         vec![row]
     );
+    Ok(())
+}
+
+fn core(root: &std::path::Path) -> Result<Core> {
+    let state = State::new(
+        Install {
+            root: root.to_path_buf(),
+            resource_dir: root.to_path_buf(),
+            system_config_dir: root.to_path_buf(),
+            version: "test".into(),
+        },
+        crate::stop_all_tests::locked_store(root)?,
+        Config::default(),
+        None,
+    )?;
+    Ok(Core::new(
+        Arc::new(state),
+        Arc::new(Quiet),
+        Arc::new(NoopPlatform),
+    ))
+}
+
+async fn background_pass(core: &Core) -> Result<events_archive::Report> {
+    let worker = core.clone();
+    tokio::task::spawn_blocking(move || events_archive::run_background_pass(&worker, &NOW)).await?
+}
+
+#[tokio::test]
+async fn a_background_pass_archives_what_a_store_pass_does_and_reclaims_the_pages() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let (source, written, kept, before) = {
+        let mut store = core.state.store.lock();
+        let source = compacted_thread(&mut store, root.path().to_str().unwrap())?;
+        let written = events(&store, &source)?;
+        let kept = hot_kept(&store, &source)?;
+        let before = history(&store, &source)?;
+        (source, written, kept, before)
+    };
+
+    let report = background_pass(&core).await?;
+    assert!(report.rows > 0 && report.segments > 1, "{report:?}");
+    assert!(report.holds.len() > report.segments, "{report:?}");
+    {
+        let store = core.state.store.lock();
+        assert!(events(&store, &source)?.len() < written.len());
+        assert_eq!(hot_kept(&store, &source)?, kept);
+        assert_eq!(history(&store, &source)?, before);
+        assert_eq!(user_version(&store)?, 4);
+        let free: i64 = store
+            .conn
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        assert_eq!(free, 0, "the pass returns the pages it freed");
+    }
+    assert_eq!(background_pass(&core).await?.rows, 0, "nothing is new");
+    let mut store = core.state.store.lock();
+    store.rehydrate_cold_events()?;
+    assert_eq!(events(&store, &source)?, written);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_background_pass_moves_nothing_once_the_daemon_shuts_down() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let source = {
+        let mut store = core.state.store.lock();
+        compacted_thread(&mut store, root.path().to_str().unwrap())?
+    };
+    core.state.agent.shutdown();
+    let report = background_pass(&core).await?;
+    assert_eq!(report.segments, 0, "{report:?}");
+    let segments = events_archive::segments(&core.state.store.lock().conn, &source, i64::MAX)?;
+    assert!(segments.is_empty());
+    let waiting = core
+        .runtime()
+        .spawn(events_archive::run_in_background(core.clone()));
+    tokio::time::timeout(Duration::from_secs(10), waiting).await??;
+    Ok(())
+}
+
+#[test]
+fn the_kill_switch_turns_background_archiving_off() {
+    for off in ["0", "false", "FALSE", " 0 "] {
+        assert!(!events_archive::enabled(Some(off)), "{off:?}");
+    }
+    for on in [None, Some(""), Some("1"), Some("true")] {
+        assert!(events_archive::enabled(on), "{on:?}");
+    }
+}
+
+/// Every table's rows and the schema, as text.
+fn contents(conn: &rusqlite::Connection) -> Result<Vec<Value>> {
+    let mut contents = rows(
+        conn,
+        "SELECT json_array(type, name, sql) FROM sqlite_master ORDER BY type, name",
+        [],
+    )?;
+    for query in [
+        "SELECT json_array(seq, at, thread_id, body) FROM events ORDER BY seq",
+        "SELECT json_array(id, body) FROM threads ORDER BY id",
+        "SELECT json_array(thread_id, first_seq, last_seq, rows, sha256, hex(data)) FROM events_archive_segments ORDER BY thread_id, first_seq",
+        "SELECT json_array(thread_id, through, anchor) FROM events_archive_threads ORDER BY thread_id",
+    ] {
+        contents.extend(rows(conn, query, [])?);
+    }
+    Ok(contents)
+}
+
+#[test]
+fn compacting_a_store_made_before_incremental_vacuum_converts_and_shrinks_it() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    {
+        let conn = rusqlite::Connection::open(root.path().join("threads.sqlite"))?;
+        conn.execute_batch("CREATE TABLE legacy(x)")?;
+    }
+    let (source, before, contents_before) = {
+        let mut store = Store::open(root.path())?;
+        let cwd = root.path().to_str().unwrap().to_owned();
+        let source = compacted_thread(&mut store, &cwd)?;
+        for _ in 0..3 {
+            compacted_thread(&mut store, &cwd)?;
+        }
+        store.archive_cold_events(&NOW)?;
+        let mode: i64 = store
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        assert_eq!(mode, 0);
+        assert_eq!(user_version(&store)?, 4);
+        let before = history(&store, &source)?;
+        (source, before, contents(&store.conn)?)
+    };
+
+    let lock = StoreLock::new(Exclusive::acquire(root.path(), "a test")?);
+    let compacted = events_archive::compact_store(root.path(), &lock, &NOW)?;
+    drop(lock);
+    assert_eq!(compacted.archived_rows, 0, "{compacted:?}");
+    assert_eq!(compacted.auto_vacuum_before, 0);
+    assert_eq!(compacted.user_version, 4);
+    assert!(
+        compacted.bytes_after < compacted.bytes_before,
+        "{compacted:?}"
+    );
+    assert!(!root.path().join("threads.sqlite.compacting").exists());
+
+    {
+        let conn = rusqlite::Connection::open(root.path().join("threads.sqlite"))?;
+        let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let check: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        assert_eq!(mode, 2, "the copy reclaims incrementally");
+        assert_eq!(version, 4);
+        assert_eq!(check, "ok");
+        assert_eq!(contents(&conn)?, contents_before);
+    }
+    let store = Store::open(root.path())?;
+    assert_eq!(history(&store, &source)?, before);
+    Ok(())
+}
+
+#[test]
+fn compacting_leaves_the_store_as_it_was_when_another_connection_keeps_its_log() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (source, before, contents_before) = {
+        let mut store = Store::open(root.path())?;
+        let source = compacted_thread(&mut store, root.path().to_str().unwrap())?;
+        store.archive_cold_events(&NOW)?;
+        let before = history(&store, &source)?;
+        (source, before, contents(&store.conn)?)
+    };
+    let other = rusqlite::Connection::open(root.path().join("threads.sqlite"))?;
+    other.execute_batch("CREATE TABLE other(x); INSERT INTO other VALUES (1);")?;
+
+    let lock = StoreLock::new(Exclusive::acquire(root.path(), "a test")?);
+    let error = events_archive::compact_store(root.path(), &lock, &NOW)
+        .expect_err("a log another connection keeps is not replaced");
+    drop(lock);
+    assert!(
+        format!("{error:#}").contains("threads.sqlite-wal"),
+        "{error:#}"
+    );
+    assert!(!root.path().join("threads.sqlite.compacting").exists());
+    other.execute_batch("DROP TABLE other;")?;
+    drop(other);
+
+    let store = Store::open(root.path())?;
+    let mode: i64 = store
+        .conn
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+    assert_eq!(mode, 2, "the store itself is unchanged");
+    assert_eq!(contents(&store.conn)?, contents_before);
+    assert_eq!(history(&store, &source)?, before);
+    Ok(())
+}
+
+#[test]
+fn rehydrating_a_store_puts_every_archived_row_back_and_lifts_the_fence() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (source, written) = {
+        let mut store = Store::open(root.path())?;
+        let source = compacted_thread(&mut store, root.path().to_str().unwrap())?;
+        let written = events(&store, &source)?;
+        assert!(store.archive_cold_events(&NOW)?.rows > 0);
+        assert_eq!(user_version(&store)?, 4);
+        (source, written)
+    };
+
+    let lock = StoreLock::new(Exclusive::acquire(root.path(), "a test")?);
+    let rehydrated = events_archive::rehydrate_store(root.path(), &lock)?;
+    drop(lock);
+    assert!(rehydrated.restored > 0, "{rehydrated:?}");
+    assert!(rehydrated.user_version < 4, "{rehydrated:?}");
+
+    let store = Store::open(root.path())?;
+    assert_eq!(events(&store, &source)?, written);
+    assert!(events_archive::segments(&store.conn, &source, i64::MAX)?.is_empty());
+    assert_eq!(user_version(&store)?, rehydrated.user_version);
     Ok(())
 }

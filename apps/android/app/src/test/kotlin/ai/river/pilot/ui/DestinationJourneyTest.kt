@@ -2,6 +2,7 @@ package ai.river.pilot.ui
 
 import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.HostState
+import ai.river.pilot.kit.ModelSettings
 import ai.river.pilot.kit.NewThreadOptions
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.RemoteFolder
@@ -10,10 +11,10 @@ import ai.river.pilot.kit.Snapshot
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.toJson
 import android.app.Application
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getBoundsInRoot
@@ -27,6 +28,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.Insets
@@ -322,6 +324,29 @@ class DestinationJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun aMessageToAThreadWaitsWhileItsModelChanges() {
+        connect(newThreads = false)
+        val thread = checkNotNull(model.store.host(host.id)?.thread(host.runningThread))
+        host.holdSetModel = true
+        compose.runOnIdle {
+            model.store.setModel(host.id, thread.id, ModelSettings("claude-opus-5", "high", null))
+        }
+        settled { host.acted("set_model") != null }
+        draft()
+        val target = hasText(thread.title) and hasAnyAncestor(hasTestTag("new-message-list"))
+        node("new-message-list").performScrollToNode(hasText(thread.title))
+        compose.onNode(target).performClick()
+        node("new-message-status").assertIsDisplayed()
+        node("new-message-send").assertIsNotEnabled()
+        host.finishModelChange()
+        waitFor("new-message-status", present = false)
+        node("new-message-text").assertTextContains("Check the changes")
+        assertTrue(host.sends.isEmpty())
+        node("new-message-send").assertIsEnabled().performClick()
+        settled { host.sends.size == 1 }
+    }
+
+    @Test
     fun onlyConfirmCommitsTheReturnedPathEvenAfterScrollingAndALateReply() {
         connect()
         val calls = LinkedBlockingQueue<Pair<String, String?>>()
@@ -387,32 +412,35 @@ class DestinationJourneyTest : RiverPilotJourneyBase() {
 
     @Test
     @Config(qualifiers = "w360dp-h400dp")
-    fun shortModelSheetKeepsSearchResultsAndDraftActionsReachableWithoutChangingLiveSettings() {
+    fun aDraftChoosesItsModelInTheMenuWithoutChangingLiveSettings() {
         connect()
         draft()
         val original = model.messageDraft(null).creation
-        node("new-thread-model").performScrollTo().performClick()
+        fun openMenu() {
+            node("new-thread-model").performScrollTo().performClick()
+            waitFor("model-effort")
+        }
+        openMenu()
+        node("model-gpt-6-astra").assertIsSelected()
+        node("model-all").performScrollTo().performClick()
         waitFor("model-search")
         node("model-search").performTextInput("claude")
         node("model-claude-opus-5").assertIsDisplayed().performClick()
-        node("model-search").assertIsNotFocused()
-        node("effort-high").performScrollTo().performClick()
-        node("window-1000000")
-            .performScrollTo()
-            .assertIsDisplayed()
-            .performClick()
-            .assertIsSelected()
-        node("model-apply").assertIsDisplayed().assertIsEnabled().performClick()
         waitFor("model-sheet", present = false)
+        openMenu()
+        node("model-effort").performScrollTo().performSemanticsAction(
+            SemanticsActions.SetProgress
+        ) {
+            it(2f)
+        }
+        assertEquals("high", model.messageDraft(null).creation?.effort)
+        node("window-1000000").performScrollTo().performClick()
+        node("model-claude-opus-5").performScrollTo().assertIsSelected().performClick()
+        waitFor("model-menu", present = false)
         assertEquals(
             original?.copy(model = "claude-opus-5", effort = "high", contextWindow = 1000000),
             model.messageDraft(null).creation,
         )
-        node("new-thread-model").performScrollTo().performClick()
-        waitFor("model-reset")
-        node("model-claude-opus-5").assertIsSelected()
-        node("model-reset").assertIsDisplayed().performClick()
-        assertEquals(original, model.messageDraft(null).creation)
         node("new-message-text").assertTextContains("Check the changes")
         assertNull(host.acted("set_model"))
         assertTrue(host.creations.isEmpty())

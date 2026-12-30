@@ -1,5 +1,6 @@
 import { openWebUrl, safeWebUrl } from './openLink';
 import {
+  useCallback,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -8,10 +9,10 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { backend } from './api';
+import { act as send, backend } from './api';
 import { ProviderGlyph, ProviderGuide, ProviderSheet } from './ProviderSheet';
 import { SavedResets } from './SavedResets';
-import { AddProvider } from './AddProvider';
+import { AddProvider, type SheetOpening } from './AddProvider';
 import {
   AccountControls,
   ChatgptUsageLink,
@@ -27,11 +28,13 @@ import {
 import { ErrorDetails } from './ErrorDetails';
 import { isLocal } from './hosts';
 import { imeKey } from './keys';
-import { rankModels } from './models';
-import { modelCount, problemLabel, problemText } from './providerCheck';
+import { modelEffort, rankModels, windowLabel } from './models';
+import { modelCount, problemLabel, problemOf, problemText } from './providerCheck';
+import { useProviderChoices } from './ProviderChoices';
 import { groupLead, providerGroups } from './providerGroups';
 import { ProviderBillingCard } from './ProviderBillingCard';
 import { refreshProviderBilling, useAccountBilling } from './providerBilling';
+import { refreshSharing } from './sharingOffers';
 import {
   CreditBalance,
   LastChecked,
@@ -46,6 +49,7 @@ import { markPreset, ProviderIcon } from './ProviderIcon';
 import { SettingsGroup, useSettingsSearching } from './settingsSearch';
 import type {
   ModelList,
+  ModelOption,
   ProviderApi,
   ProviderConfig,
   ProviderLimits,
@@ -365,9 +369,10 @@ export function rowStatus(
     if (!status.ready) return { text: 'Account not ready', tone: 'warn' };
   }
   const error = catalog.list?.errors.find((entry) => ids.has(entry.endpoint))?.error;
-  const who = account
-    ? `${planName(account.status?.plan) || account.status?.email || 'Signed in'} · `
+  const identity = account
+    ? planName(account.status?.plan) || account.status?.email || 'Signed in'
     : '';
+  const who = identity ? `${identity} · ` : '';
   const models = groupModels(group, catalog.list);
   if (error) return { text: `${who}${problemLabel(error, local)}`, tone: 'error', error, models };
   const unavailable = catalog.list?.unavailable?.find((entry) => ids.has(entry.provider));
@@ -382,7 +387,7 @@ export function rowStatus(
     return { text: `${who}Loading models…`, tone: 'quiet' };
   if (!catalog.list) return { text: account ? 'Signed in' : '', tone: 'quiet' };
   if (count === 0) return { text: `${who}No models listed`, tone: 'warn' };
-  return { text: `${account ? who : 'Connected · '}${modelCount(count)}`, tone: 'ok', models };
+  return { text: identity || 'Connected', tone: 'ok', models };
 }
 
 /**
@@ -419,19 +424,38 @@ export interface ProviderCatalog {
   refetch(): Promise<void>;
 }
 
+/** The model new threads start on, as Settings holds it: the Providers page shows and sets it. */
+export interface DefaultModelSetting {
+  /** The reference saved, with an edit not saved yet over it. */
+  current: string;
+  /** Saves another; true once the host has it. */
+  set(model: string): Promise<boolean>;
+}
+
+/** Whether `model`, a list entry, is one of the group `ids` lead by `ids[0]`. */
+function inGroup(model: ModelOption, ids: readonly string[]): boolean {
+  return model.group
+    ? model.group === ids[0]
+    : ids.includes(model.endpoint ?? model.provider ?? '');
+}
+
 /**
- * The provider list: one row a provider, which says how it stands and
- * opens on its settings, and "Add provider", which adds one after checking
- * it. The providers one sign-in adds show as one, their first provider's,
- * and move and go together (`providerGroups`). `providers` holds unsaved
- * edits over `saved`; a field stages its edit as it is typed and saves it
- * on blur, as Settings' other fields do.
+ * The provider list: one row a provider, which says how it stands, what is
+ * left of its usage and how many models it offers, and opens on its own page; and
+ * "Add provider", which adds one after checking it. The providers one
+ * sign-in adds show as one row and are removed together
+ * (`providerGroups`). `providers` holds unsaved edits over `saved`; a field
+ * stages its edit as it is typed and saves it on blur, as Settings' other
+ * fields do.
  */
 export function ProviderSettings({
   toolbar,
   initialProvider,
   adding: controlledAdding,
   setAdding: setControlledAdding,
+  page: controlledPage,
+  setPage: setControlledPage,
+  defaultModel,
   providers,
   saved,
   stage,
@@ -451,6 +475,10 @@ export function ProviderSettings({
   initialProvider?: string;
   adding?: boolean;
   setAdding?(open: boolean): void;
+  /** The provider whose page shows, by its group's lead; Settings holds it to draw the way back. */
+  page?: string | null;
+  setPage?(id: string | null): void;
+  defaultModel?: DefaultModelSetting;
   providers: ProviderConfig[];
   saved: ProviderConfig[];
   stage(providers: ProviderConfig[]): void;
@@ -466,7 +494,7 @@ export function ProviderSettings({
   saveAutoOverflowToWallet?(enabled: boolean): Promise<boolean>;
   chatgpt: ChatgptAccount;
   catalog: ProviderCatalog;
-  /** The threads there are, to say which use a provider about to go. */
+  /** The threads there are, to say which use a provider. */
   threads: readonly Thread[];
   /** Whether the host checks a provider before it is added (`check_provider`). */
   canCheck: boolean;
@@ -483,19 +511,52 @@ export function ProviderSettings({
   const [localAdding, setLocalAdding] = useState(false);
   const adding = controlledAdding ?? localAdding;
   const setAdding = setControlledAdding ?? setLocalAdding;
-  const [open, setOpen] = useState<string | null>(null);
+  // How the sheet opens: on one way to connect, or on a provider found already.
+  const [opening, setOpening] = useState<SheetOpening>({});
+  const openSheet = (how: SheetOpening = {}) => {
+    setOpening(how);
+    setAdding(true);
+  };
+  const closeSheet = () => {
+    setOpening({});
+    setAdding(false);
+  };
+  const [localPage, setLocalPage] = useState<string | null>(null);
+  const open = controlledPage === undefined ? localPage : controlledPage;
+  const setOpen = setControlledPage ?? setLocalPage;
+  // A search reads every provider's settings, so every row shows them while it does.
+  const searching = useSettingsSearching();
   const list = useRef<HTMLDivElement>(null);
+  // A migration can outlive its sheet, but only this page can finish the removal.
+  const removal = useRef<RemovalState | null>(null);
+  useLayoutEffect(() => {
+    removal.current = { defaultModel, threads, models: catalog.list?.models ?? [] };
+    return () => {
+      removal.current = null;
+    };
+  });
   // The list as it stands now, for work the sheet finishes after the render
   // that started it, such as taking back a sign-in canceled as it closed.
   const latest = useRef(providers);
   useLayoutEffect(() => {
     latest.current = providers;
   });
+  // How each row stands, as it says: the list counts the ones that need the user.
+  const [tones, setTones] = useState<Record<string, RowStatus['tone']>>({});
+  const report = useCallback(
+    (id: string, tone: RowStatus['tone']) =>
+      setTones((current) => (current[id] === tone ? current : { ...current, [id]: tone })),
+    [],
+  );
+  // The row just added, marked for a moment.
+  const [added, setAdded] = useState<string | null>(null);
   const changed = (index: number, change: Partial<ProviderConfig>) =>
     providers.map((provider, at) => (at === index ? { ...provider, ...change } : provider));
   const keyBacked = (account: string | undefined) => !!account?.match(/^key-[0-9a-f]{8}-/);
   const update = (index: number, change: Partial<ProviderConfig>) =>
     void save(changed(index, change));
+  const removeProviders = (ids: readonly string[]) =>
+    save(latest.current.filter((provider) => !ids.includes(provider.id)));
   const savedOf = (id: string) => saved.find((provider) => provider.id === id);
   // Sets up a missing sign-in for `provider`'s account from its preset.
   const repair = (preset: ProviderPreset, provider: ProviderConfig) => {
@@ -505,223 +566,229 @@ export function ProviderSettings({
   };
   const groups = providerGroups(providers);
   const readings = useProviderLimits();
-  // A group moves past the next whole group, its providers together.
-  const move = (at: number, by: number) => {
-    const next = [...groups];
-    const [moved] = next.splice(at, 1);
-    next.splice(at + by, 0, moved);
-    void save(next.flat());
-  };
-  // Open the group the status bar or Add provider sheet linked to.
-  const show = (id: string) => {
-    setOpen(id);
+  const refresh = () =>
+    Promise.allSettled([
+      catalog.refetch(),
+      refreshProviderLimits(true),
+      refreshProviderBilling(),
+      refreshProviderWallets(true),
+      refreshSharing(),
+    ]);
+  // Back on the list, the row a sheet named has the focus.
+  const reveal = (id: string) => {
+    setOpen(null);
     requestAnimationFrame(() => {
       const row = list.current?.querySelector<HTMLElement>(`[data-provider="${id}"]`);
       row?.scrollIntoView({ block: 'nearest' });
       row?.querySelector<HTMLElement>('.provider-summary')?.focus();
     });
   };
+  // Open the page of the group the status bar or a notice linked to.
+  const openLinked = useEffectEvent((id: string) => {
+    const lead = groupLead(latest.current, id);
+    if (lead) setOpen(lead.id);
+  });
   useEffect(() => {
-    const lead = initialProvider && groupLead(latest.current, initialProvider);
-    if (lead) show(lead.id);
+    if (initialProvider) openLinked(initialProvider);
   }, [initialProvider]);
+  const paging = !searching && groups.some(([lead]) => lead.id === open);
   const add = (
     <button
       type="button"
-      className="primary"
       data-search="providers.add"
       disabled={saving || !addable}
-      onClick={() => setAdding(true)}
+      onClick={() => openSheet()}
     >
       <ProviderGlyph name="add" />
       Add provider
     </button>
   );
+  // A provider's page keeps Refresh, which reads its usage and plan again too.
   const tools = groups.length > 0 && (
     <div className="provider-intro">
-      <RefreshButton
-        label="Refresh providers"
-        disabled={saving}
-        refresh={() =>
-          Promise.allSettled([
-            catalog.refetch(),
-            refreshProviderLimits(true),
-            refreshProviderBilling(),
-            refreshProviderWallets(true),
-          ])
-        }
-      />
-      {add}
+      <RefreshButton label="Refresh providers" disabled={saving} refresh={refresh} />
+      {!paging && add}
     </div>
   );
+  const need = groups.filter(([lead]) => tones[lead.id] === 'warn' || tones[lead.id] === 'error');
+  const rows = groups.map((group) => {
+    const [provider] = group;
+    if (paging && provider.id !== open) return null;
+    const index = providers.indexOf(provider);
+    const preset = presets?.find((entry) => entry.id === provider.preset);
+    const account = provider.credential.startsWith('session:')
+      ? provider.credential.slice('session:'.length)
+      : undefined;
+    const ids = group.map(({ id }) => id);
+    const row = {
+      group,
+      preset,
+      mark: markPreset(provider, presets),
+      mode: paging ? ('page' as const) : ('row' as const),
+      toggle: () => setOpen(provider.id),
+      catalog,
+      using: threadsUsing(ids, threads),
+      others: (catalog.list?.models ?? []).filter((model) => !inGroup(model, ids)),
+      defaultModel,
+      saving,
+      flash: added === provider.id,
+      refresh,
+      report,
+      currentState: () => removal.current,
+      remove: () => {
+        if (open === provider.id) setOpen(null);
+        void removeProviders(ids);
+      },
+      fail,
+      nameField: (
+        <label className="provider-name-field" data-search={`providers.${provider.id}.name`}>
+          <span>Name</span>
+          <Field
+            label={`${provider.id} name`}
+            saved={savedOf(provider.id)?.name}
+            value={provider.name ?? ''}
+            placeholder={provider.id}
+            allowEmpty
+            disabled={saving}
+            edit={(name) => stage(changed(index, { name }))}
+            commit={(name) => update(index, { name })}
+          />
+        </label>
+      ),
+      credential: (!account || keyBacked(account)) && (
+        <label data-search={`providers.${provider.id}.credential`}>
+          <span>Key</span>
+          <CredentialField
+            provider={provider}
+            saved={savedOf(provider.id)?.credential}
+            disabled={saving}
+            edit={(credential) => stage(changed(index, { credential, tokenId: undefined }))}
+            commit={(credential) => update(index, { credential, tokenId: undefined })}
+          />
+        </label>
+      ),
+      advanced: group.length === 1 && (
+        // A group's providers each have their own base URL, set by its
+        // preset, which one field could not tell apart.
+        <label data-search={`providers.${provider.id}.baseUrl`}>
+          <span>Base URL</span>
+          <Field
+            label={`${provider.id} base URL`}
+            saved={savedOf(provider.id)?.baseUrl}
+            value={provider.baseUrl}
+            disabled={saving}
+            edit={(baseUrl) => stage(changed(index, { baseUrl }))}
+            commit={(baseUrl) => update(index, { baseUrl })}
+          />
+        </label>
+      ),
+    };
+    if (!account || keyBacked(account)) return <ProviderRow key={provider.id} {...row} />;
+    const signIn = signIns[account] ?? preset?.oauth;
+    const out = account === 'chatgpt' ? null : leftOut(signIn);
+    const missing =
+      account === 'chatgpt'
+        ? chatgptOffered === false
+          ? 'This build of River Pilot has no ChatGPT sign-in. Remove this provider.'
+          : undefined
+        : out
+          ? `This build of River Pilot has no ${out.name} sign-in. Remove this provider.`
+          : !signIns[account]
+            ? `No sign-in named ${account} is set up.`
+            : undefined;
+    const disabled = !!missing || out === undefined || (account === 'chatgpt' && !chatgptOffered);
+    const fix =
+      !missing || !preset || saving || leftOut(preset.oauth) !== null || out
+        ? undefined
+        : repair(preset, provider);
+    const unavailable = disabled
+      ? {
+          status: missing
+            ? ({
+                text:
+                  out || account === 'chatgpt'
+                    ? 'This build of River Pilot can’t sign in to it'
+                    : 'Sign-in not set up',
+                tone: 'warn',
+              } satisfies RowStatus)
+            : undefined,
+          notice: missing && (
+            <div className="row">
+              <p className="muted" role="status">
+                {missing}
+                {!fix && !out && account !== 'chatgpt' && ' Remove this provider and add it again.'}
+              </p>
+              {fix && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    fix();
+                  }}
+                >
+                  Set up sign-in
+                </button>
+              )}
+            </div>
+          ),
+        }
+      : undefined;
+    const label = account === 'chatgpt' ? 'ChatGPT' : signIns[account]?.name || account;
+    // Every provider of one account signs in together: a group is one account.
+    // Keep the same row component while presets and desktop sign-ins resolve so
+    // ProviderRow updates in place instead of unmounting and dropping focus.
+    return account === 'chatgpt' ? (
+      <AccountRow
+        key={provider.id}
+        {...row}
+        account={chatgpt}
+        limits={readings?.find((entry) => entry.account === account)}
+        accountId="chatgpt"
+        label={label}
+        connectLabel="Sign in with ChatGPT"
+        unavailable={unavailable}
+      />
+    ) : (
+      <OAuthRow
+        key={provider.id}
+        {...row}
+        account={account}
+        limits={readings?.find((entry) => entry.account === account)}
+        label={label}
+        unavailable={unavailable}
+        autoOverflowToWallet={autoOverflowToWallet}
+        saveAutoOverflowToWallet={saveAutoOverflowToWallet}
+      />
+    );
+  });
   return (
     <>
       <SettingsGroup>
         {toolbar ? createPortal(tools, toolbar) : tools}
         {groups.length === 0 ? (
-          <div className="provider-empty">
-            <p role="status">No providers yet. Add one to choose models for your threads.</p>
-            {add}
-          </div>
+          <ProviderEmpty presets={addable} adding={!saving && !!addable} add={openSheet} />
+        ) : paging ? (
+          rows
         ) : (
-          <div className="provider-list" ref={list}>
-            {groups.map((group, at) => {
-              const [provider] = group;
-              const index = providers.indexOf(provider);
-              const preset = presets?.find((entry) => entry.id === provider.preset);
-              const account = provider.credential.startsWith('session:')
-                ? provider.credential.slice('session:'.length)
-                : undefined;
-              const row = {
-                group,
-                preset,
-                mark: markPreset(provider, presets),
-                open: open === provider.id,
-                toggle: () => setOpen((current) => (current === provider.id ? null : provider.id)),
-                catalog,
-                using: threadsUsing(
-                  group.map(({ id }) => id),
-                  threads,
-                ).length,
-                saving,
-                first: at === 0,
-                last: at === groups.length - 1,
-                move: (by: number) => move(at, by),
-                remove: () => {
-                  if (open === provider.id) setOpen(null);
-                  void save(providers.filter((other) => !group.includes(other)));
-                },
-                fail,
-                nameField: (
-                  <label
-                    className="provider-name-field"
-                    data-search={`providers.${provider.id}.name`}
-                  >
-                    <span>Name</span>
-                    <Field
-                      label={`${provider.id} name`}
-                      saved={savedOf(provider.id)?.name}
-                      value={provider.name ?? ''}
-                      placeholder={provider.id}
-                      allowEmpty
-                      disabled={saving}
-                      edit={(name) => stage(changed(index, { name }))}
-                      commit={(name) => update(index, { name })}
-                    />
-                  </label>
-                ),
-                credential: (!account || keyBacked(account)) && (
-                  <label data-search={`providers.${provider.id}.credential`}>
-                    <span>Key</span>
-                    <CredentialField
-                      provider={provider}
-                      saved={savedOf(provider.id)?.credential}
-                      disabled={saving}
-                      edit={(credential) =>
-                        stage(changed(index, { credential, tokenId: undefined }))
-                      }
-                      commit={(credential) => update(index, { credential, tokenId: undefined })}
-                    />
-                  </label>
-                ),
-                advanced: group.length === 1 && (
-                  // A group's providers each have their own base URL, set by its
-                  // preset, which one field could not tell apart.
-                  <label data-search={`providers.${provider.id}.baseUrl`}>
-                    <span>Base URL</span>
-                    <Field
-                      label={`${provider.id} base URL`}
-                      saved={savedOf(provider.id)?.baseUrl}
-                      value={provider.baseUrl}
-                      disabled={saving}
-                      edit={(baseUrl) => stage(changed(index, { baseUrl }))}
-                      commit={(baseUrl) => update(index, { baseUrl })}
-                    />
-                  </label>
-                ),
-              };
-              if (!account || keyBacked(account)) return <ProviderRow key={provider.id} {...row} />;
-              const signIn = signIns[account] ?? preset?.oauth;
-              const out = account === 'chatgpt' ? null : leftOut(signIn);
-              const missing =
-                account === 'chatgpt'
-                  ? chatgptOffered === false
-                    ? 'This build of River Pilot has no ChatGPT sign-in. Remove this provider.'
-                    : undefined
-                  : out
-                    ? `This build of River Pilot has no ${out.name} sign-in. Remove this provider.`
-                    : !signIns[account]
-                      ? `No sign-in named ${account} is set up.`
-                      : undefined;
-              const disabled =
-                !!missing || out === undefined || (account === 'chatgpt' && !chatgptOffered);
-              const fix =
-                !missing || !preset || saving || leftOut(preset.oauth) !== null || out
-                  ? undefined
-                  : repair(preset, provider);
-              const unavailable = disabled
-                ? {
-                    status: missing
-                      ? ({
-                          text:
-                            out || account === 'chatgpt'
-                              ? 'This build of River Pilot can’t sign in to it'
-                              : 'Sign-in not set up',
-                          tone: 'warn',
-                        } satisfies RowStatus)
-                      : undefined,
-                    notice: missing && (
-                      <div className="row">
-                        <p className="muted" role="status">
-                          {missing}
-                          {!fix &&
-                            !out &&
-                            account !== 'chatgpt' &&
-                            ' Remove this provider and add it again.'}
-                        </p>
-                        {fix && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              fix();
-                            }}
-                          >
-                            Set up sign-in
-                          </button>
-                        )}
-                      </div>
-                    ),
-                  }
-                : undefined;
-              const label = account === 'chatgpt' ? 'ChatGPT' : signIns[account]?.name || account;
-              // Every provider of one account signs in together: a group is one account.
-              // Keep the same row component while presets and desktop sign-ins resolve so
-              // ProviderRow updates in place instead of unmounting and dropping focus.
-              return account === 'chatgpt' ? (
-                <AccountRow
-                  key={provider.id}
-                  {...row}
-                  account={chatgpt}
-                  limits={readings?.find((entry) => entry.account === account)}
-                  accountId="chatgpt"
-                  label={label}
-                  connectLabel="Sign in with ChatGPT"
-                  unavailable={unavailable}
-                />
-              ) : (
-                <OAuthRow
-                  key={provider.id}
-                  {...row}
-                  account={account}
-                  limits={readings?.find((entry) => entry.account === account)}
-                  label={label}
-                  unavailable={unavailable}
-                  autoOverflowToWallet={autoOverflowToWallet}
-                  saveAutoOverflowToWallet={saveAutoOverflowToWallet}
-                />
-              );
-            })}
-          </div>
+          <>
+            {/* Said only when a row needs the user: how many do. */}
+            {!searching && need.length > 0 && (
+              <div className="provider-listhead">
+                <span className="provider-liststate" role="status" data-tone="warn">
+                  {need.length} need{need.length === 1 ? 's' : ''} you
+                </span>
+              </div>
+            )}
+            <div className="provider-list" ref={list}>
+              {!searching && (
+                <div className="provider-cols" aria-hidden="true">
+                  <span>Provider</span>
+                  <span>Models</span>
+                  <span>Usage left</span>
+                </div>
+              )}
+              {rows}
+            </div>
+          </>
         )}
         {catalog.error && <p role="alert">{catalog.error}</p>}
         <ProviderGuide />
@@ -735,16 +802,21 @@ export function ProviderSettings({
           canCheck={canCheck}
           models={catalog.list}
           loading={catalog.loading}
+          first={opening.first}
+          defaultModel={defaultModel}
           add={async (added, signIn) => {
             if (signIn && !(await saveSignIn(signIn.account, signIn.config))) return false;
             return save([...latest.current, ...added]);
           }}
-          remove={(ids) => save(latest.current.filter((provider) => !ids.includes(provider.id)))}
-          show={(id) => {
-            setAdding(false);
-            show(id);
+          remove={removeProviders}
+          show={(id, source) => {
+            closeSheet();
+            // The one account there is opens on its page; one just added shows in the list.
+            if (source === 'existing') return setOpen(id);
+            setAdded(id);
+            reveal(id);
           }}
-          close={() => setAdding(false)}
+          close={closeSheet}
           fail={fail}
         />
       )}
@@ -752,25 +824,79 @@ export function ProviderSettings({
   );
 }
 
+/**
+ * No provider yet, as setup's Connect step offers them: each first-run sign-in, in its offer's
+ * card where it has one, then a button each for the next few providers and "More providers".
+ */
+function ProviderEmpty({
+  presets,
+  adding,
+  add,
+}: {
+  presets: ProviderPreset[] | undefined;
+  adding: boolean;
+  add(how: SheetOpening): void;
+}) {
+  const signIns = (presets ?? []).filter((preset) => preset.firstRun && preset.signIn);
+  const signIn = (preset: ProviderPreset, label = `Sign in to ${preset.name}`) => (
+    <button
+      key={preset.id}
+      type="button"
+      className="primary"
+      disabled={!adding}
+      onClick={() => add({ first: preset })}
+    >
+      {label}
+    </button>
+  );
+  const { subtitle, lead } = useProviderChoices({
+    signIns,
+    presets,
+    providers: NO_PROVIDERS,
+    busy: !adding,
+    signInButton: signIn,
+    add,
+  });
+  return (
+    <div className="provider-empty">
+      <h4>Connect a provider</h4>
+      <p role="status">{subtitle}</p>
+      {lead}
+    </div>
+  );
+}
+
+/** The providers of a host that has none, the same list at every render. */
+const NO_PROVIDERS: readonly ProviderConfig[] = [];
+
 interface RowProps {
   group: ProviderConfig[];
   preset: ProviderPreset | undefined;
   /** The preset whose mark it shows (`markPreset`). */
   mark: ProviderPreset | undefined;
-  open: boolean;
+  /** A row of the list, or the one provider's page. */
+  mode: 'row' | 'page';
+  /** Opens its page. */
   toggle(): void;
   catalog: ProviderCatalog;
-  /** How many threads use it, which removing it leaves without a model. */
-  using: number;
+  /** The threads that use it, which removing it leaves without a model. */
+  using: Thread[];
+  /** The models the other providers list, where those threads can go. */
+  others: ModelOption[];
+  defaultModel: DefaultModelSetting | undefined;
   saving: boolean;
-  first: boolean;
-  last: boolean;
-  move(by: number): void;
+  /** Just added: marked for a moment. */
+  flash: boolean;
+  /** Checks every provider again. */
+  refresh(): Promise<unknown>;
+  /** Tells the list how it stands. */
+  report(id: string, tone: RowStatus['tone']): void;
+  currentState(): RemovalState | null;
   remove(): void;
   fail(error: unknown): void;
   nameField: ReactNode;
   credential: ReactNode;
-  /** Settings few need, under Advanced. */
+  /** Its address, where it has one of its own. */
   advanced: ReactNode;
 }
 
@@ -805,6 +931,10 @@ function AccountRow({
   const supportsWallet = !!row.preset?.wallet;
   if (unavailable)
     return <ProviderRow {...row} status={unavailable.status} notice={unavailable.notice} />;
+  const paged = row.mode === 'page' || searching;
+  // Its page shows each limit in full, with when it resets; a row, what is left of them.
+  const meters =
+    row.mode === 'page' && !!limits && (limits.windows.length > 0 || !!limits.pools?.length);
   return (
     <ProviderRow
       {...row}
@@ -812,14 +942,14 @@ function AccountRow({
       footer={identity && limits && !limits.credits && <LastChecked limits={limits} />}
       summaryExtra={
         identity && limits ? (
-          <ProviderLimitsInline limits={limits} />
-        ) : !row.open && signedIn && wallet ? (
+          !meters && <ProviderLimitsInline limits={limits} />
+        ) : !paged && signedIn && wallet ? (
           <ProviderWalletInline wallet={wallet} />
         ) : undefined
       }
       action={
-        // Open, the row shows the account's own controls instead.
-        !row.open &&
+        // On its page, the account's own controls do this.
+        !paged &&
         status &&
         !status.unavailable &&
         !status.appealUrl &&
@@ -828,6 +958,7 @@ function AccountRow({
           !status.signedIn || status.requiresReauth ? (
             <button
               type="button"
+              className="primary"
               disabled={account.phase !== null}
               onClick={() => void act('begin')}
             >
@@ -844,6 +975,10 @@ function AccountRow({
               Sign out
             </button>
           )
+        ) : !paged && signedIn && wallet?.lowBalance && wallet.canTopUp ? (
+          <button type="button" onClick={row.toggle}>
+            Add credit
+          </button>
         ) : undefined
       }
       account={
@@ -854,7 +989,9 @@ function AccountRow({
             connectLabel={connectLabel}
             heading={false}
           />
-          {identity && !!limits?.pools?.length && <ProviderLimitPools limits={limits} />}
+          {identity && limits && (meters || !!limits.pools?.length) && (
+            <ProviderLimitPools limits={limits} />
+          )}
           {identity && limits && <CreditBalance limits={limits} />}
           {identity && accountId === 'chatgpt' && !limits && (
             <div className="usage-missing">
@@ -930,21 +1067,25 @@ function OAuthRow({
 }
 
 /**
- * One provider, or one sign-in's providers: its logo, name and how it
- * stands, which opens on its settings, its order, and Remove.
+ * One provider, or one sign-in's providers. In the list, a row: its logo,
+ * name and status, any action to fix a problem, model count and usage left.
+ * Open the row for its account or connection, models, threads and Remove.
  */
 function ProviderRow({
   group,
   preset,
   mark,
-  open,
+  mode,
   toggle,
   catalog,
   using,
+  others,
+  defaultModel,
   saving,
-  first,
-  last,
-  move,
+  flash,
+  refresh,
+  report,
+  currentState,
   remove,
   fail,
   nameField,
@@ -971,15 +1112,153 @@ function ProviderRow({
   const name = provider.name || provider.id;
   // A search reads every provider's settings, so every row shows them while it does.
   const searching = useSettingsSearching();
-  const shown = open || searching;
-  const [confirming, setConfirming] = useState(false);
+  const paged = mode === 'page';
+  const [removing, setRemoving] = useState(false);
   const local = preset?.connect === 'local';
   const status = given ?? rowStatus(group, catalog, undefined, local);
   const detailsId = `provider-details-${provider.id}`;
-  const confirm = useRef<HTMLButtonElement>(null);
+  const tell = useEffectEvent(() => report(provider.id, status.tone));
   useEffect(() => {
-    if (confirming) confirm.current?.focus();
-  }, [confirming]);
+    tell();
+  }, [status.tone]);
+  const problem = status.error && !account ? problemOf(status.error) : undefined;
+  // What a row offers to do about what is wrong with it.
+  const fix =
+    action ??
+    (!paged && !searching && problem ? (
+      problem === 'key' || problem === 'env' ? (
+        <button type="button" className="primary" onClick={toggle}>
+          {problem === 'key' ? 'Replace key' : 'Change key'}
+        </button>
+      ) : (
+        <button type="button" disabled={catalog.refreshing} onClick={() => void refresh()}>
+          Check again
+        </button>
+      )
+    ) : undefined);
+  const askRemove = () => (using.length > 0 ? setRemoving(true) : remove());
+  const badges = preset?.experimental && <span className="settings-badge">Experimental</span>;
+  const details = (paged || searching) && (
+    <>
+      <SettingsGroup title={name} untitled className="provider-details" id={detailsId}>
+        {notice}
+        {preset && <PresetNotice preset={preset} fail={fail} />}
+        {account && <div className="provider-account">{account}</div>}
+        {status.error && (
+          <ErrorDetails
+            message={problemText(status.error, { name, baseUrl: provider.baseUrl, local })}
+            detail={status.error}
+          />
+        )}
+        <div className="provider-section provider-connection">
+          <h5 className="provider-kicker" data-group-heading>
+            {account ? 'Details' : 'Connection'}
+          </h5>
+          {/* A group of its own, so a search shows the one field it finds. */}
+          <SettingsGroup
+            title={account ? 'Details' : 'Connection'}
+            untitled
+            className="provider-card provider-fields"
+          >
+            {credential}
+            {nameField}
+            {advanced}
+            <p className="muted">
+              Its models read as <code>{provider.id}/model</code>, through the {apiList(group)} API
+              {group.length > 1 && 's'}.
+            </p>
+          </SettingsGroup>
+        </div>
+        {!!status.models?.length && (
+          <ProviderModels
+            group={provider.id}
+            name={name}
+            models={status.models}
+            stale={!!(status.error || catalog.error)}
+            using={using}
+            defaultModel={defaultModel}
+            saving={saving}
+          />
+        )}
+        {paged && using.length > 0 && (
+          <div className="provider-section provider-threads">
+            <h5 className="provider-kicker">
+              Used by {using.length === 1 ? '1 thread' : `${using.length} threads`}
+            </h5>
+            <ul className="provider-card" aria-label={`Threads on ${name}`}>
+              {using.map((thread) => (
+                <li key={thread.id}>
+                  <ProviderGlyph name="thread" />
+                  <span>{thread.title}</span>
+                  <code>{thread.model.slice(thread.model.indexOf('/') + 1)}</code>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {footer}
+      </SettingsGroup>
+      <div className="provider-danger" data-search="Remove">
+        <span className="muted">
+          {using.length === 0
+            ? `No thread uses ${name}.`
+            : `${using.length === 1 ? '1 thread uses' : `${using.length} threads use`} ${name}.`}
+        </span>
+        <button
+          type="button"
+          className="danger"
+          disabled={saving || removing}
+          aria-label={`Remove ${provider.id}`}
+          onClick={askRemove}
+        >
+          <ProviderGlyph name="remove" />
+          Remove
+        </button>
+      </div>
+    </>
+  );
+  const confirm = removing && (
+    <RemoveProvider
+      name={name}
+      ids={group.map(({ id }) => id)}
+      using={using}
+      others={others}
+      providers={catalog.list?.providers}
+      defaultModel={defaultModel}
+      saving={saving}
+      currentState={currentState}
+      remove={remove}
+      close={() => setRemoving(false)}
+      fail={fail}
+    />
+  );
+  if (paged)
+    return (
+      <SettingsGroup
+        title={name}
+        untitled
+        className="provider-page"
+        data-provider={provider.id}
+        data-search-also={summaryExtra ? 'Usage limits' : undefined}
+      >
+        <div className="provider-hero" data-group-heading>
+          <ProviderIcon preset={mark} name={name} />
+          <div className="provider-title">
+            <h4 className="provider-name">
+              {name}
+              {badges}
+            </h4>
+            <span className="provider-status" data-tone={status.tone}>
+              {status.text}
+              {status.tone === 'ok' && status.models && ` · ${modelCount(status.models.length)}`}
+            </span>
+          </div>
+          {summaryExtra}
+        </div>
+        {details}
+        {confirm}
+      </SettingsGroup>
+    );
   return (
     <SettingsGroup
       title={name}
@@ -987,176 +1266,304 @@ function ProviderRow({
       className="provider-row"
       data-provider={provider.id}
       data-search-also={summaryExtra ? 'Usage limits' : undefined}
-      data-open={shown || undefined}
+      data-open={searching || undefined}
+      data-tone={status.tone === 'warn' || status.tone === 'error' ? status.tone : undefined}
+      data-added={flash || undefined}
     >
       {/* The row's own heading: search shows it with any of its settings that match. */}
       <div
         className="provider-line"
         data-group-heading
         onClick={(event) => {
-          // The whole line opens the row, but for the controls on it.
+          // The whole line opens its page, but for the controls on it.
           if (!(event.target as Element).closest('button')) toggle();
         }}
       >
         <button
           type="button"
           className="provider-summary"
-          aria-expanded={shown}
-          aria-controls={detailsId}
+          aria-expanded={searching ? true : undefined}
+          aria-controls={searching ? detailsId : undefined}
           onClick={toggle}
         >
           <ProviderIcon preset={mark} name={name} />
           <span className="provider-title">
             <span className="provider-name">
               {name}
-              {preset?.experimental && <span className="settings-badge">Experimental</span>}
+              {badges}
             </span>
             <span className="provider-status" data-tone={status.tone}>
               {status.text}
             </span>
           </span>
         </button>
-        {summaryExtra}
-        {action}
+        {fix && <span className="provider-fix">{fix}</span>}
+        <span className="provider-count">{status.models && modelCount(status.models.length)}</span>
+        <span className="provider-usage">{summaryExtra}</span>
         <svg className="provider-chevron" viewBox="0 0 16 16" aria-hidden="true">
           <path d="M6 4l4 4-4 4" />
         </svg>
       </div>
-      {shown && (
-        <SettingsGroup title={name} untitled className="provider-details" id={detailsId}>
-          {notice}
-          {preset && <PresetNotice preset={preset} fail={fail} />}
-          {account}
-          {credential}
-          {status.error && (
-            <ErrorDetails
-              message={problemText(status.error, { name, baseUrl: provider.baseUrl, local })}
-              detail={status.error}
-            />
-          )}
-          {!!status.models?.length && (
-            <ProviderModels
-              group={provider.id}
-              name={name}
-              models={status.models}
-              stale={!!(status.error || catalog.error)}
-            />
-          )}
-          <details className="settings-more provider-options" open={searching || undefined}>
-            <summary>Provider settings</summary>
-            <div className="provider-advanced">
-              <div className="provider-edit-row">
-                {nameField}
-                <div className="provider-actions" data-search="Move up Move down Remove">
-                  <button
-                    type="button"
-                    disabled={saving || first}
-                    title="Move up"
-                    aria-label={`Move ${provider.id} up`}
-                    onClick={() => move(-1)}
-                  >
-                    <ProviderGlyph name="up" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={saving || last}
-                    title="Move down"
-                    aria-label={`Move ${provider.id} down`}
-                    onClick={() => move(1)}
-                  >
-                    <ProviderGlyph name="down" />
-                  </button>
-                  <button
-                    type="button"
-                    className="danger"
-                    title="Remove"
-                    disabled={saving || confirming}
-                    aria-label={`Remove ${provider.id}`}
-                    onClick={() => (using > 0 ? setConfirming(true) : remove())}
-                  >
-                    <ProviderGlyph name="remove" />
-                  </button>
-                </div>
-              </div>
-
-              {advanced}
-              <p className="muted">
-                Its models read as <code>{provider.id}/model</code>, through the {apiList(group)}{' '}
-                API{group.length > 1 && 's'}.
-              </p>
-              {confirming && (
-                <div className="provider-confirm" role="group" aria-label={`Remove ${name}`}>
-                  <p>
-                    {using === 1 ? '1 thread uses' : `${using} threads use`} {name}. It will need
-                    another model to keep working.
-                  </p>
-                  <div className="row">
-                    <button type="button" onClick={() => setConfirming(false)}>
-                      Cancel
-                    </button>
-                    <button
-                      ref={confirm}
-                      type="button"
-                      className="danger"
-                      disabled={saving}
-                      onClick={remove}
-                    >
-                      Remove {name}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          </details>
-          {footer}
-        </SettingsGroup>
-      )}
+      {details}
+      {confirm}
     </SettingsGroup>
   );
 }
 
+interface RemovalState {
+  defaultModel: DefaultModelSetting | undefined;
+  threads: readonly Thread[];
+  models: readonly ModelOption[];
+}
+
+/**
+ * Asks before removing a provider that threads use, and where they go: each
+ * to a model another provider lists, the same model first. New threads
+ * follow when their model was its own.
+ */
+function RemoveProvider({
+  name,
+  ids,
+  using,
+  others,
+  providers,
+  defaultModel,
+  saving,
+  currentState,
+  remove,
+  close,
+  fail,
+}: {
+  name: string;
+  ids: readonly string[];
+  using: Thread[];
+  others: ModelOption[];
+  /** The host's providers in their order, as the model list names them. */
+  providers: string[] | undefined;
+  defaultModel: DefaultModelSetting | undefined;
+  saving: boolean;
+  currentState(): RemovalState | null;
+  remove(): void;
+  close(): void;
+  fail(error: unknown): void;
+}) {
+  const rows = rankModels(others, '', [], [], providers);
+  // The same model on another provider, else the first there is.
+  const next = (model: string, choices = rows) => {
+    const served = model.slice(model.indexOf('/') + 1);
+    return (choices.find((row) => row.model.model === served) ?? choices[0])?.model.id ?? '';
+  };
+  // Only store explicit choices. Threads and available models can change while the sheet is open.
+  const [targets, setTargets] = useState<Record<string, string>>({});
+  const moves = using.map((thread) => {
+    const choice = targets[thread.id];
+    const model =
+      choice === '' || rows.some((row) => row.model.id === choice) ? choice : next(thread.model);
+    return { thread, model };
+  });
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const confirm = useRef<HTMLButtonElement>(null);
+  useEffect(() => confirm.current?.focus(), []);
+  const ours = (model: string) => ids.some((id) => model.startsWith(`${id}/`));
+  const start = defaultModel && ours(defaultModel.current) ? next(defaultModel.current) : '';
+  const checkState = () => {
+    const state = currentState();
+    if (!state) return null;
+    const known = new Set(using.map((thread) => thread.id));
+    const available = new Set(state.models.map((model) => model.id));
+    if (
+      threadsUsing(ids, state.threads).some((thread) => !known.has(thread.id)) ||
+      moves.some(({ model }) => model && !available.has(model))
+    )
+      throw new Error('The threads or models changed during removal');
+    return state;
+  };
+  const go = async () => {
+    setBusy(true);
+    setFailed(false);
+    try {
+      await Promise.all(
+        moves.flatMap(({ thread, model }) => {
+          return model
+            ? [
+                send({
+                  action: 'set_model',
+                  id: thread.id,
+                  model,
+                  effort: modelEffort(model, thread.effort),
+                }),
+              ]
+            : [];
+        }),
+      );
+      const state = checkState();
+      if (!state) return;
+      const latest = state.defaultModel;
+      if (latest && ours(latest.current)) {
+        const remaining = state.models.filter((model) => !inGroup(model, ids));
+        const target = next(latest.current, rankModels(remaining, '', [], [], providers));
+        if (target && !(await latest.set(target)))
+          throw new Error('The default model was not saved');
+        if (!checkState()) return;
+      }
+    } catch (error) {
+      // Nothing is removed while a thread would be left behind.
+      fail(error);
+      setBusy(false);
+      setFailed(true);
+      return;
+    }
+    remove();
+  };
+  const count = using.length === 1 ? '1 thread uses' : `${using.length} threads use`;
+  return (
+    <ProviderSheet title={`Remove ${name}?`} close={close}>
+      <div className="provider-confirm" role="group" aria-label={`Remove ${name}`}>
+        {rows.length === 0 ? (
+          <p>
+            {count} {name}. It will need another model to keep working.
+          </p>
+        ) : (
+          <>
+            <p>
+              {count} {name}. Choose what {using.length === 1 ? 'it runs' : 'they run'} on next.
+            </p>
+            <ul className="provider-moves">
+              {moves.map(({ thread, model }) => (
+                <li key={thread.id}>
+                  <span>{thread.title}</span>
+                  <select
+                    aria-label={`Model for ${thread.title}`}
+                    value={model}
+                    disabled={busy}
+                    onChange={(event) =>
+                      setTargets((current) => ({ ...current, [thread.id]: event.target.value }))
+                    }
+                  >
+                    {rows.map(({ model, bare, group }) => (
+                      <option key={model.id} value={model.id}>
+                        {bare ? `${model.model} · ${group}` : model.id}
+                      </option>
+                    ))}
+                    <option value="">Leave it without a model</option>
+                  </select>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+        {start && (
+          <p className="muted">
+            New threads start on <code>{start}</code> from now on.
+          </p>
+        )}
+        {failed && (
+          <p role="alert">Couldn’t move its threads, so nothing was removed. Try again.</p>
+        )}
+        <div className="row">
+          <button type="button" disabled={busy} onClick={close}>
+            Cancel
+          </button>
+          <button
+            ref={confirm}
+            type="button"
+            className="danger"
+            disabled={saving || busy}
+            onClick={() => void go()}
+          >
+            Remove {name}
+          </button>
+        </div>
+      </div>
+    </ProviderSheet>
+  );
+}
+
+/** A provider's models, searchable in place: what each can do, and which threads use it. */
 function ProviderModels({
   group,
   name,
   models,
   stale,
+  using,
+  defaultModel,
+  saving,
 }: {
   group: string;
   name: string;
   models: ModelList['models'];
   stale: boolean;
+  using: readonly Thread[];
+  defaultModel: DefaultModelSetting | undefined;
+  saving: boolean;
 }) {
-  const [open, setOpen] = useState(false);
-  const trigger = useRef<HTMLButtonElement>(null);
+  const [query, setQuery] = useState('');
+  const [all, setAll] = useState(false);
+  // Older hosts omit group. Disambiguate names across the whole list.
+  const rows = rankModels(
+    models.map((model) => (model.group ? model : { ...model, group })),
+    query.trim(),
+    [],
+  );
+  const few = 6;
+  const shown = all || query.trim() ? rows : rows.slice(0, few);
   return (
-    <div className="provider-models">
-      <button type="button" ref={trigger} aria-haspopup="dialog" onClick={() => setOpen(true)}>
-        View models
-        <ProviderGlyph name="next" />
-      </button>
-      {open && (
-        <ProviderSheet
-          title={`${name} models`}
-          close={() => {
-            setOpen(false);
-            // The button is inert until React removes the modal dialog.
-            requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
-          }}
-        >
-          {stale && <p>This list may be out of date.</p>}
-          <ul aria-label={`${name} models`} tabIndex={0}>
-            {/* Older hosts omit group. Disambiguate names across the whole sheet. */}
-            {rankModels(
-              models.map((model) => (model.group ? model : { ...model, group })),
-              '',
-              [],
-            ).map(({ model, bare }) => (
-              <li key={model.id} title={model.id}>
-                {bare ? model.model : model.id}
-              </li>
-            ))}
-          </ul>
-        </ProviderSheet>
+    <div className="provider-section provider-models">
+      <div className="provider-section-head">
+        <h5 className="provider-kicker">Models · {models.length}</h5>
+        {models.length > few && (
+          <input
+            type="search"
+            aria-label={`Search ${name} models`}
+            placeholder="Search models"
+            value={query}
+            spellCheck={false}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        )}
+      </div>
+      {stale && <p className="muted">This list may be out of date.</p>}
+      <ul className="provider-card" aria-label={`${name} models`}>
+        {shown.map(({ model, bare }) => {
+          const threads = using.filter((thread) => thread.model === model.id).length;
+          const starts = defaultModel?.current === model.id;
+          return (
+            <li key={model.id} title={model.id}>
+              <code>{bare ? model.model : model.id}</code>
+              <span className="provider-caps">
+                {starts && <span className="settings-badge provider-leads">New threads</span>}
+                {model.defaultContextWindow && (
+                  <span>{windowLabel(model.defaultContextWindow)}</span>
+                )}
+                {model.images && <span>Images</span>}
+                {!!model.efforts?.length && <span>Effort</span>}
+              </span>
+              <span className="muted provider-model-threads">
+                {threads > 0 && (threads === 1 ? '1 thread' : `${threads} threads`)}
+              </span>
+              {defaultModel && (
+                <button
+                  type="button"
+                  className="provider-start"
+                  aria-pressed={starts}
+                  disabled={saving || starts}
+                  title={starts ? 'New threads start on this model' : 'Use for new threads'}
+                  aria-label={`Use ${model.id} for new threads`}
+                  onClick={() => void defaultModel.set(model.id)}
+                >
+                  <ProviderGlyph name="star" />
+                </button>
+              )}
+            </li>
+          );
+        })}
+        {shown.length === 0 && <li className="muted">No model matches “{query.trim()}”.</li>}
+      </ul>
+      {!query.trim() && rows.length > few && (
+        <button type="button" className="provider-all" onClick={() => setAll(!all)}>
+          {all ? 'Show fewer' : `Show all ${rows.length}`}
+        </button>
       )}
     </div>
   );

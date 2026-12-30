@@ -11,8 +11,16 @@ export function storedPreference<T extends string>(
   const listeners = new Set<() => void>();
   const get = () => parse(localStorage.getItem(key));
   const subscribe = (listener: () => void) => {
+    // Another window's choice arrives as a storage event, with no key when all is cleared.
+    const stored = (event: StorageEvent) => {
+      if (event.key === key || event.key === null) listener();
+    };
     listeners.add(listener);
-    return () => listeners.delete(listener);
+    window.addEventListener('storage', stored);
+    return () => {
+      listeners.delete(listener);
+      window.removeEventListener('storage', stored);
+    };
   };
   return {
     get,

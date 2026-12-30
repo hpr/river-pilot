@@ -62,9 +62,12 @@ const saving = new Map<string, Promise<void>>();
 const scrolls = new Map<string, { patch: ThreadPatch; save: Save }>();
 /** Each thread's newest reading position owns its wait for the thread's host; a newer one ends it. */
 const scrollWaits = new Map<string, AbortController>();
-const listeners = new Set<() => void>();
+const threadListeners = new Map<string, Set<() => void>>();
+const orphanListeners = new Set<(changedId?: string) => void>();
+const legacyListeners = new Set<() => void>();
 let lastRev = 0;
-let version = 0;
+let orphanVersion = 0;
+const EMPTY_ORPHANS: OrphanDraft[] = [];
 /**
  * The hosts this window shows threads of, following `hosts.ts`; `undefined`
  * until the list is loaded, and then nothing is orphaned.
@@ -77,18 +80,44 @@ subscribeHosts(() => {
   if (!hosts.size) return;
   if (hosts.size === composeHosts?.size && [...hosts].every((id) => composeHosts?.has(id))) return;
   composeHosts = hosts;
-  changed();
+  notifyOrphans();
 });
-const subscribe = (listener: () => void) => {
-  listeners.add(listener);
+
+/** Subscribes to draft changes for a single thread so typing never wakes unrelated threads. */
+export function subscribeComposerDraft(id: string, listener: () => void): () => void {
+  let set = threadListeners.get(id);
+  if (!set) {
+    set = new Set();
+    threadListeners.set(id, set);
+  }
+  set.add(listener);
   return () => {
-    listeners.delete(listener);
+    set.delete(listener);
+    if (set.size === 0) threadListeners.delete(id);
+  };
+}
+
+function notifyThread(id: string) {
+  const set = threadListeners.get(id);
+  if (!set) return;
+  for (const listener of set) listener();
+}
+
+function notifyOrphans(changedId?: string) {
+  orphanVersion++;
+  for (const listener of orphanListeners) listener(changedId);
+}
+
+const subscribeLegacy = (listener: () => void) => {
+  legacyListeners.add(listener);
+  return () => {
+    legacyListeners.delete(listener);
   };
 };
-const changed = () => {
-  version++;
-  for (const listener of listeners) listener();
-};
+
+function notifyLegacy() {
+  for (const listener of legacyListeners) listener();
+}
 
 /** Monotonic across restarts: the store ignores any save older than its copy. */
 function nextRev(): number {
@@ -136,6 +165,7 @@ export function hasComposerDraft(thread: Pick<Thread, 'id' | 'draft'>): boolean 
 }
 
 const presence = new Set<() => void>();
+const threadPresence = new Map<string, Set<() => void>>();
 let presenceVersion = 0;
 const subscribePresence = (listener: () => void) => {
   presence.add(listener);
@@ -143,6 +173,27 @@ const subscribePresence = (listener: () => void) => {
     presence.delete(listener);
   };
 };
+
+/** Subscribes to draft-presence changes (`hasComposerDraft`) for a single thread. */
+export function subscribeDraftPresence(id: string, listener: () => void): () => void {
+  let set = threadPresence.get(id);
+  if (!set) {
+    set = new Set();
+    threadPresence.set(id, set);
+  }
+  set.add(listener);
+  return () => {
+    set.delete(listener);
+    if (set.size === 0) threadPresence.delete(id);
+  };
+}
+
+/** Per-thread draft-presence store for sidebar rows. */
+export function draftPresenceFor(id: string) {
+  return {
+    subscribe: (listener: () => void) => subscribeDraftPresence(id, listener),
+  };
+}
 
 /** Subscribes to draft-presence changes (`hasComposerDraft`) for per-row sidebar selectors. */
 export const draftPresenceStore = {
@@ -162,6 +213,10 @@ function setDraft(id: string, next: ComposerDraft) {
   if (had !== has) {
     presenceVersion++;
     for (const listener of presence) listener();
+    const scoped = threadPresence.get(id);
+    if (scoped) {
+      for (const listener of scoped) listener();
+    }
   }
 }
 
@@ -169,8 +224,12 @@ export function useComposerDraft(
   thread: Pick<Thread, 'id' | 'draft'>,
   fail: (error: unknown) => void,
 ) {
-  const draft = useSyncExternalStore(subscribe, () => composerDraft(thread));
   const id = thread.id;
+  const subscribeForThread = useCallback(
+    (listener: () => void) => subscribeComposerDraft(id, listener),
+    [id],
+  );
+  const draft = useSyncExternalStore(subscribeForThread, () => composerDraft(thread));
   const update = useCallback(
     (change: (current: ComposerDraft) => ComposerDraft) => updateComposerDraft(id, change, fail),
     [id, fail],
@@ -252,7 +311,7 @@ export function showsComposeHost(host: string | undefined, hosts: ReadonlySet<st
 /** Names the hosts this window shows outright, for tests; the host list drives it otherwise. */
 export function setComposeHosts(hosts: Iterable<string>) {
   composeHosts = new Set(hosts);
-  changed();
+  notifyOrphans();
 }
 
 const hasContent = (draft: ComposerDraft) =>
@@ -264,7 +323,7 @@ const hasContent = (draft: ComposerDraft) =>
  * orphaned, only out of sight.
  */
 export function orphanDrafts(threadIds: ReadonlySet<string>): OrphanDraft[] {
-  if (composeHosts === undefined) return [];
+  if (composeHosts === undefined) return EMPTY_ORPHANS;
   const orphans: OrphanDraft[] = [];
   for (const id of new Set([...stored.keys(), ...drafts.keys()])) {
     if (threadIds.has(id)) continue;
@@ -275,16 +334,30 @@ export function orphanDrafts(threadIds: ReadonlySet<string>): OrphanDraft[] {
     if (shown && draft && hasContent(draft))
       orphans.push({ threadId: id, text: draft.text, attachments: draft.attachments });
   }
-  return orphans;
+  return orphans.length === 0 ? EMPTY_ORPHANS : orphans;
 }
 
 let orphanCache:
   { version: number; threadIds: ReadonlySet<string>; orphans: OrphanDraft[] } | undefined;
 
 export function useOrphanDrafts(threadIds: ReadonlySet<string>): OrphanDraft[] {
-  return useSyncExternalStore(subscribe, () => {
-    if (orphanCache?.version !== version || orphanCache.threadIds !== threadIds)
-      orphanCache = { version, threadIds, orphans: orphanDrafts(threadIds) };
+  const subscribeOrphans = useCallback(
+    (listener: () => void) => {
+      const onChange = (changedId?: string) => {
+        if (changedId !== undefined && threadIds.has(changedId)) return;
+        listener();
+      };
+      orphanListeners.add(onChange);
+      return () => {
+        orphanListeners.delete(onChange);
+      };
+    },
+    [threadIds],
+  );
+  return useSyncExternalStore(subscribeOrphans, () => {
+    if (orphanCache?.version !== orphanVersion || orphanCache.threadIds !== threadIds) {
+      orphanCache = { version: orphanVersion, threadIds, orphans: orphanDrafts(threadIds) };
+    }
     return orphanCache.orphans;
   });
 }
@@ -309,7 +382,8 @@ export async function discardDraft(id: string, rev: number): Promise<boolean> {
   stored.delete(id);
   setDraft(id, { text: '', attachments: [] });
   drafts.delete(id);
-  changed();
+  notifyThread(id);
+  notifyOrphans(id);
   return true;
 }
 
@@ -339,7 +413,8 @@ export function clearSent(id: string, sent: ComposerDraft, rev: number) {
     unsaved.delete(id);
   }
   setDraft(id, { text: '', attachments: [] });
-  changed();
+  notifyThread(id);
+  notifyOrphans(id);
 }
 
 /** Keep the desktop's choice separate from the owner's row or create reply. */
@@ -358,7 +433,7 @@ export function clearFirstRoute(id: string, replacement?: string) {
   const draft = drafts.get(id);
   if (!draft?.firstRoute || draft.firstRoute.pin === replacement) return;
   setDraft(id, { ...draft, firstRoute: undefined });
-  changed();
+  notifyThread(id);
 }
 
 /** A legacy owner can keep the pin as a bare ID at a different provider. */
@@ -376,7 +451,7 @@ export async function checkFirstRoute(id: string) {
   if (!draft?.firstRoute) return false;
   if (draft.firstRoute === route && confirmed) return true;
   setDraft(id, { ...draft, firstRoute: { ...draft.firstRoute, held: true } });
-  changed();
+  notifyThread(id);
   return false;
 }
 
@@ -385,7 +460,8 @@ export function seedComposerDraft(id: string, draft: ComposerDraft, fail = repor
   const firstRoute = drafts.get(id)?.firstRoute;
   setDraft(id, draft.firstRoute === firstRoute ? draft : { ...draft, firstRoute });
   schedule(id, draft, fail);
-  changed();
+  notifyThread(id);
+  notifyOrphans(id);
 }
 
 export function rememberScroll(
@@ -497,7 +573,7 @@ export function legacyFailedSends(): LegacyFailedSend[] {
 let legacyCache: { version: number; sends: LegacyFailedSend[] } | undefined;
 
 export function useLegacyFailedSends() {
-  return useSyncExternalStore(subscribe, () => {
+  return useSyncExternalStore(subscribeLegacy, () => {
     if (legacyCache?.version !== handledVersion)
       legacyCache = { version: handledVersion, sends: legacyFailedSends() };
     return legacyCache.sends;
@@ -510,7 +586,7 @@ export function handleLegacyFailedSend(id: string) {
   ids.add(id);
   localStorage.setItem(HANDLED_KEY, JSON.stringify([...ids]));
   handledVersion++;
-  changed();
+  notifyLegacy();
 }
 
 async function flushScroll(id: string) {

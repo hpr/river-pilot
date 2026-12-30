@@ -771,6 +771,14 @@ impl Store {
                 "UPDATE requests SET body=json_remove(json_set(body,'$.inputId',?2),'$.notificationId','$.completionReplyId') WHERE id=(SELECT json_extract(body,'$.requestId') FROM threads WHERE id=?1) AND thread_id=?1",
                 params![owner, answer.id],
             )?;
+            if message.foreground() {
+                // The user's answer brings the turn out of the background
+                // (`Store::folds_reply`); another thread's leaves it there.
+                tx.execute(
+                    "UPDATE threads SET body=json_remove(body,'$.backgroundTurn') WHERE id=?1",
+                    [owner],
+                )?;
+            }
             reply["seq"] = json!(seq);
             transcript.push(reply);
             model.push(item);

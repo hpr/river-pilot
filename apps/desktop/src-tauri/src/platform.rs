@@ -246,6 +246,41 @@ fn preferred_linux_monospace_family(family: &str) -> Option<&str> {
     Some(candidate)
 }
 
+/// What the desktop's notification server says it supports.
+#[cfg(target_os = "linux")]
+async fn notification_capabilities() -> Result<Vec<String>> {
+    const SERVER: &str = "org.freedesktop.Notifications";
+    let ask = async {
+        let reply = zbus::Connection::session()
+            .await?
+            .call_method(
+                Some(SERVER),
+                "/org/freedesktop/Notifications",
+                Some(SERVER),
+                "GetCapabilities",
+                &(),
+            )
+            .await?;
+        anyhow::Ok(reply.body().deserialize()?)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), ask)
+        .await
+        .context("no answer from the notification server")?
+}
+
+/// A server with `body-markup` reads the body as markup and may drop
+/// `<String>` as an unknown tag, so it gets the text escaped. Any other
+/// server shows the body as it is, and would show the escapes too.
+#[cfg(target_os = "linux")]
+fn notification_body(body: String, capabilities: &[String]) -> String {
+    if !capabilities.iter().any(|name| name == "body-markup") {
+        return body;
+    }
+    body.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 #[cfg(target_os = "linux")]
 fn pango_font_families(context: &gtk::pango::Context) -> Vec<String> {
     use gtk::pango::prelude::FontFamilyExt as _;
@@ -462,13 +497,28 @@ impl Platform for TauriPlatform {
         } else {
             "message-new-instant"
         };
-        let mut notification = self.app.notification().builder().title(title).body(body);
+        let mut notification = self.app.notification().builder().title(title);
         if !sound.is_empty() {
             notification = notification.sound(sound);
         }
-        if let Err(err) = notification.show() {
-            debug!(%err, "showing notification");
+        let body = body.to_owned();
+        let show = move |body: String| {
+            if let Err(err) = notification.body(body).show() {
+                debug!(%err, "showing notification");
+            }
+        };
+        #[cfg(target_os = "linux")]
+        if body.contains(['&', '<', '>']) {
+            tauri::async_runtime::spawn(async move {
+                let capabilities = notification_capabilities().await.unwrap_or_else(|error| {
+                    debug!(%error, "asking what the notification server supports");
+                    Vec::new()
+                });
+                show(notification_body(body, &capabilities));
+            });
+            return;
         }
+        show(body);
     }
 
     /// The window sets the dock badge itself (`attach_badge`), counting
@@ -682,6 +732,27 @@ mod tests {
         );
         assert_eq!(preferred_linux_monospace_family(".HiddenMono"), None);
         assert_eq!(preferred_linux_monospace_family("   "), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notification_shows_angle_brackets_on_every_linux_server() {
+        let markup = ["body".to_owned(), "body-markup".to_owned()];
+        let plain = ["body".to_owned()];
+        for text in [
+            "The <div> is closed twice",
+            "Only when a < b && b > c",
+            "It returns Vec<String> now",
+            "Write &lt; here",
+            "Wrap it in <b>bold</b>, it's \"fine\"",
+            "Tests pass",
+        ] {
+            // Pango is what servers that read markup commonly draw it with.
+            let sent = notification_body(text.to_owned(), &markup);
+            let (_, shown, _) = gtk::pango::parse_markup(&sent, '\0').expect("valid markup");
+            assert_eq!(shown, text);
+            assert_eq!(notification_body(text.to_owned(), &plain), text);
+        }
     }
 
     #[test]

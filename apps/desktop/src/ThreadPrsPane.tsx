@@ -11,6 +11,7 @@ import { workflow } from './api';
 import { RepoUrls, useListedRepositories } from './githubRepositories';
 import { DaemonCapabilities, OpenBrowserTab, OpenThread, ThreadTitles } from './hooks';
 import { isExternalBrowserClick } from './keys';
+import { hasPrFetchError } from './prMergeTokens';
 import {
   countPrFilters,
   filterPrEntries,
@@ -119,7 +120,12 @@ function rowStatus(entry: ThreadPrEntry, nowMs: number): { tone: string; label: 
   }
   if (pr.isDraft) return { tone: 'draft', label: 'Draft' };
   const blocker = mergeBlocker(pr);
-  if (blocker && !pr.error) {
+  if (
+    blocker &&
+    !hasPrFetchError(pr) &&
+    blocker.label !== 'Status unavailable' &&
+    blocker.label !== 'Required checks unknown'
+  ) {
     return { tone: blocker.kind === 'behind' ? 'pending' : 'failed', label: blocker.label };
   }
   if (pr.checks === 'failed') {
@@ -137,6 +143,7 @@ function rowStatus(entry: ThreadPrEntry, nowMs: number): { tone: string; label: 
   if (pr.reviewDecision === 'REVIEW_REQUIRED') return { tone: 'unknown', label: 'Awaiting review' };
   if (pr.checks === 'passed') return { tone: 'passed', label: 'Checks passed' };
   if (pr.checks === 'cancelled') return { tone: 'unknown', label: 'Checks cancelled' };
+  if (pr.checks === 'unknown') return { tone: 'unknown', label: 'Required checks unknown' };
   return { tone: 'unknown', label: 'Open' };
 }
 

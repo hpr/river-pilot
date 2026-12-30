@@ -88,6 +88,10 @@ pub struct State {
     pub watcher: Mutex<Option<crate::config::ConfigWatcher>>,
     pub files: crate::files::Files,
     pub shares: crate::artifact_shares::Shares,
+    /// Per-`cwd` cache of workspace skill/doc discovery for `thread_context`.
+    pub(crate) discovery_cache: crate::session::DiscoveryCache,
+    /// Per-`cwd` cache of `workflow("workspace")` git status probes.
+    pub(crate) workspace_cache: crate::workflow::WorkspaceCache,
     pub root: PathBuf,
     /// The app bundle's resources; `daemon/` holds the `river-pilot-daemon` binaries.
     pub resource_dir: PathBuf,
@@ -138,6 +142,8 @@ pub struct State {
     pub emit_seq: std::sync::atomic::AtomicU64,
     /// Per-core phone event feed subscribed to by phone transports.
     pub phone_feed: Arc<crate::phone_feed::Feed>,
+    /// Process-local watermark and snapshot cache for mobile dashboard RPCs.
+    pub(crate) dashboard_cache: crate::mobile_dashboard::Cache,
     /// Asks the daemon to stop so that its supervisor starts it again, as
     /// deleting local history does (`crate::local_history`).
     pub restart: tokio::sync::Notify,
@@ -181,10 +187,12 @@ impl State {
         }
         store.set_nudge_after_secs(config.nudge.after_secs())?;
         store.ticks = config.ticks.clone();
+        store.background_replies = config.background_replies;
         rustls_provider::set_http1_only(config.http.http1_only);
         let agent = Arc::new(Agent::with_delivery_wait(
             config.worktree_timeout.setup_wait(),
         ));
+        store.live_running = agent.live_running.clone();
         let mut archive = store.archive_reader()?;
         end_reads_at_shutdown(&mut archive, &agent)?;
         let mut archiver = store.archive_reader()?;
@@ -230,6 +238,7 @@ impl State {
             replicas,
             emit_seq: std::sync::atomic::AtomicU64::new(0),
             phone_feed: Arc::new(crate::phone_feed::Feed::new()),
+            dashboard_cache: crate::mobile_dashboard::Cache::default(),
             restart: tokio::sync::Notify::new(),
             #[cfg(river_pilot_chatgpt_sign_in)]
             chatgpt,
@@ -264,6 +273,8 @@ impl State {
             watcher: Mutex::new(None),
             files: crate::files::Files::default(),
             shares: crate::artifact_shares::Shares::default(),
+            discovery_cache: crate::session::DiscoveryCache::default(),
+            workspace_cache: crate::workflow::WorkspaceCache::default(),
             root: install.root,
             resource_dir: install.resource_dir,
             system_config_dir: install.system_config_dir,
@@ -372,6 +383,10 @@ pub trait Events: Send + Sync {
     /// shared refusal) so the one-way classification is persisted immediately
     /// even if the other lane never connects.
     fn on_remote_shared(&self, _host: Option<&str>) {}
+
+    /// `host`, the daemon at the other end of a new link, said which relays it
+    /// uses.
+    fn on_iroh_route(&self, _host: &str, _route: &crate::link::wire::IrohRoute) {}
 }
 
 /// The desktop-only effects the core asks for.
@@ -802,6 +817,8 @@ pub fn start(core: &Core) {
     // The Linux daemon's installer follows this host's update setting, also
     // when it was changed while the daemon was stopped.
     crate::update_setting::set(core.state.config.lock().updates.automatic);
+    let skipped = core.state.config.lock().provider_headers_skipped.clone();
+    crate::config::sync_provider_headers_notice(core, &skipped);
     crate::update_setting::start(core);
     if let Err(error) = crate::search::configure(core) {
         error!(error = format!("{error:#}"), "configuring search");
@@ -1004,6 +1021,8 @@ pub fn start(core: &Core) {
             }
         }
     });
+    core.runtime()
+        .spawn(crate::events_archive::run_in_background(core.clone()));
     let pruner = core.clone();
     core.runtime().spawn(async move {
         if let Err(error) = prune_streamed_snapshots(&pruner).await {
@@ -1391,6 +1410,7 @@ pub(crate) async fn list_models_until(
         None
     };
     let warm = published.is_some();
+    let sign_ins = catalog.sign_ins(config);
     let results = futures_util::future::join_all(config.providers.iter().map(|provider| {
         let recovery = provider
             .account()
@@ -1472,6 +1492,9 @@ pub(crate) async fn list_models_until(
                 "owner": entry.owned_by,
                 "efforts": dialect.efforts,
             });
+            if let Some(offer) = &entry.offer {
+                model["offer"] = json!(offer);
+            }
             if dialect.open_router {
                 if dialect.efforts.is_empty() {
                     model["efforts"] = json!(entry.chat.efforts);
@@ -1501,7 +1524,8 @@ pub(crate) async fn list_models_until(
         .iter()
         .filter_map(|error| error["provider"].as_str())
         .collect();
-    if !warm && !config.supposed {
+    // Listed across a change of account, it is no one's to keep.
+    if !warm && !config.supposed && catalog.sign_ins(config) == sign_ins {
         catalog.relist(config, &models, &failed).await;
     }
     let providers: Vec<&str> = config
@@ -1553,10 +1577,34 @@ pub fn may_check_provider(actor: &crate::action::Actor) -> bool {
 /// refusal, replaced: what a listing failed with is shown and kept, the key
 /// never.
 fn without_key(provider: &crate::provider::Provider, text: String) -> String {
-    match provider.credential.key() {
-        Ok(Some(key)) if !key.trim().is_empty() => text.replace(key.trim(), "[key]"),
-        _ => text,
+    let key = provider.credential.key().ok().flatten();
+    let mut reps: Vec<(&str, &str)> = key
+        .as_deref()
+        .into_iter()
+        .map(|s| (s.trim(), "[key]"))
+        .chain(provider.headers.iter().map(|(_, v)| (v.trim(), "[header]")))
+        .filter(|(s, _)| !s.is_empty())
+        .collect();
+    if reps.is_empty() {
+        return text;
     }
+    reps.sort_unstable_by_key(|(v, _)| std::cmp::Reverse(v.len()));
+    let split = ["models: HTTP ", "Interactions models: HTTP "]
+        .into_iter()
+        .find_map(|p| text.strip_prefix(p)?.find(": ").map(|i| p.len() + i + 2))
+        .unwrap_or(0);
+    let (mut out, mut tail) = (text[..split].to_owned(), &text[split..]);
+    while !tail.is_empty() {
+        if let Some((n, label)) = reps.iter().find(|(n, _)| tail.starts_with(n)) {
+            out.push_str(label);
+            tail = &tail[n.len()..];
+        } else {
+            let ch = tail.chars().next().unwrap();
+            out.push(ch);
+            tail = &tail[ch.len_utf8()..];
+        }
+    }
+    out
 }
 
 /// Settings' check of a provider before it is added (`check_provider`):
@@ -1573,8 +1621,9 @@ pub async fn check_provider(
     let object = provider
         .as_object_mut()
         .context("check_provider takes a provider")?;
-    // Clients see `tokenId` beside a stored key; a provider has no such field.
+    // Clients see `tokenId`/`headersId` beside stored secrets; a provider has no such fields.
     object.remove("tokenId");
+    object.remove("headersId");
     if object.get("credential").and_then(Value::as_str) == Some("token") {
         let id = object.get("id").and_then(Value::as_str).unwrap_or_default();
         let Some(saved) = config.providers.iter().find(|saved| saved.id == id) else {
@@ -1582,8 +1631,20 @@ pub async fn check_provider(
         };
         object.insert("credential".into(), saved.credential.to_string().into());
     }
-    let provider: crate::provider::Provider =
+    let mut provider: crate::provider::Provider =
         serde_json::from_value(provider).context("check_provider takes a provider")?;
+    if provider.is_custom()
+        && let Some(saved) = config
+            .providers
+            .iter()
+            .find(|saved| saved.id == provider.id)
+        && saved.is_custom()
+        && !saved.headers.is_empty()
+        && crate::provider::same_origin(&saved.base_url, &provider.base_url)
+        && crate::provider::same_models_url(saved, &provider)
+    {
+        provider.headers = saved.headers.clone();
+    }
     if let Err(error) = provider.validate() {
         return Ok(json!({"error": without_key(&provider, format!("{error:#}"))}));
     }
@@ -1693,6 +1754,9 @@ pub struct OnlineBackfillReport {
     pub log_latest_chunks: u64,
     pub log_latest_elapsed: std::time::Duration,
     pub log_latest_max_lock_hold: std::time::Duration,
+    pub log_tbl_entries_chunks: u64,
+    pub log_tbl_entries_elapsed: std::time::Duration,
+    pub log_tbl_entries_max_lock_hold: std::time::Duration,
     pub latest_items_chunks: u64,
     pub latest_items_elapsed: std::time::Duration,
     pub latest_items_max_lock_hold: std::time::Duration,
@@ -1766,7 +1830,7 @@ pub(crate) async fn repair_dirty_latest_items(
 }
 
 /// Runs one-time online backfills (`log_latest_backfill`,
-/// `thread_latest_items_backfill` + dirty repair, `thread_unread_items_backfill`,
+/// `log_tbl_entries_backfill`, `thread_latest_items_backfill` + dirty repair, `thread_unread_items_backfill`,
 /// and `thread_stats_backfill`)
 /// after the store is already serving. Heavy reads for `log` and `items` run on
 /// the read-only `state.archive` connection off `store.lock()`, and only tiny
@@ -1864,6 +1928,60 @@ pub async fn backfill_online_indexes(core: &Core) -> Result<OnlineBackfillReport
             elapsed_ms = report.log_latest_elapsed.as_millis(),
             max_lock_ms = report.log_latest_max_lock_hold.as_millis(),
             "completed online log-latest backfill"
+        );
+    }
+
+    // 1b. Backfill `log_tbl_entries`.
+    let tbl_entries_started = std::time::Instant::now();
+    while !core.state.agent.shutting_down() {
+        let worker = core.clone();
+        let outcome =
+            tokio::task::spawn_blocking(move || -> Result<Option<(bool, std::time::Duration)>> {
+                let chunk = {
+                    let archive = worker.state.archive.lock();
+                    crate::log::read_tbl_entries_backfill_chunk(
+                        &archive.conn,
+                        Some(log_target),
+                        LOG_BATCH,
+                        READ_BUDGET,
+                    )?
+                };
+                let Some(chunk) = chunk else {
+                    return Ok(None);
+                };
+                let mut lock_hold = std::time::Duration::ZERO;
+                let done = worker.state.store.lock_fair(|store| {
+                    let held = std::time::Instant::now();
+                    let res = crate::log::apply_tbl_entries_backfill_chunk(&mut store.conn, &chunk);
+                    lock_hold = held.elapsed();
+                    res
+                })?;
+                Ok(Some((done, lock_hold)))
+            })
+            .await
+            .context("Joining online log_tbl_entries backfill")?;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) if is_shutdown_interrupt(&error, core) => return Ok(report),
+            Err(error) => return Err(error),
+        };
+        let Some((done, lock_hold)) = outcome else {
+            break;
+        };
+        report.log_tbl_entries_chunks += 1;
+        report.log_tbl_entries_max_lock_hold = report.log_tbl_entries_max_lock_hold.max(lock_hold);
+        if done {
+            break;
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    if report.log_tbl_entries_chunks > 0 && !core.state.agent.shutting_down() {
+        report.log_tbl_entries_elapsed = tbl_entries_started.elapsed();
+        info!(
+            chunks = report.log_tbl_entries_chunks,
+            elapsed_ms = report.log_tbl_entries_elapsed.as_millis(),
+            max_lock_ms = report.log_tbl_entries_max_lock_hold.as_millis(),
+            "completed online log_tbl_entries backfill"
         );
     }
 

@@ -10,11 +10,13 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { ContextMenu } from './ContextMenu';
-import { claimEscape, useDismiss } from './hooks';
+import { claimEscape, useDismiss, useEscapeMenu } from './hooks';
 import { focusPopup } from './inputModality';
 
 /** One item of an `ActionMenu`; `separator` draws a rule above it. */
 export interface MenuAction {
+  /** Tells the item from another that reads the same. */
+  id?: string;
   label: string;
   run(): void;
   separator?: boolean;
@@ -153,6 +155,7 @@ export function ActionMenu({
     setActive(index);
   };
   useDismiss(true, toggle ? [menu, toggle] : menu, close);
+  useEscapeMenu();
   useEffect(() => {
     const previous = document.activeElement;
     if (preserveSelection) {
@@ -356,7 +359,7 @@ export function ActionMenu({
         activeDescendant={preserveSelection && active >= 0 ? `${menuId}-${active}` : undefined}
       >
         {actions.map((action, index) => (
-          <Fragment key={action.label}>
+          <Fragment key={action.id ?? action.label}>
             {action.separator && <hr />}
             <button
               id={preserveSelection ? `${menuId}-${index}` : undefined}
@@ -364,14 +367,13 @@ export function ActionMenu({
               tabIndex={-1}
               aria-current={action.current || undefined}
               aria-disabled={action.unavailable !== undefined}
-              data-active={preserveSelection && active === index ? 'true' : undefined}
+              data-active={active === index ? 'true' : undefined}
               title={action.unavailable}
+              // Beside `:hover`, which WebKit keeps still while a press is dragged over the menu.
               onMouseEnter={
-                preserveSelection && action.unavailable === undefined
-                  ? () => setActiveItem(index)
-                  : undefined
+                action.unavailable === undefined ? () => setActiveItem(index) : undefined
               }
-              onMouseLeave={preserveSelection ? () => setActiveItem(-1) : undefined}
+              onMouseLeave={() => setActiveItem(-1)}
               onClick={() => {
                 if (action.unavailable !== undefined) return;
                 if (

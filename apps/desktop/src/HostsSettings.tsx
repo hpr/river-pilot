@@ -556,7 +556,7 @@ export function HostsSettings({
         </tbody>
       </table>
       <form
-        className="row"
+        className="row hosts-add"
         onSubmit={(event) => {
           event.preventDefault();
           const host = name.trim();

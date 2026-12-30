@@ -69,6 +69,7 @@ fn replay_safe_before(request: &Request) -> bool {
                 | Action::SetPlacement { .. }
                 | Action::SetHold { .. }
                 | Action::SetInstructions { .. }
+                | Action::SetCodeMode { .. }
                 | Action::KillRequest { .. }
                 | Action::SetUsage {}
         ),
@@ -120,7 +121,7 @@ const NOW_SAFE: [&str; 7] = [
 
 /// Backend methods added since every method declared its replay, which no
 /// earlier daemon answered; each only reads, so each is safe.
-const ADDED_SAFE: [&str; 12] = [
+const ADDED_SAFE: [&str; 10] = [
     "list_dir",
     "waiting",
     "tool_output",
@@ -129,8 +130,6 @@ const ADDED_SAFE: [&str; 12] = [
     "provider_offer",
     "extension_metadata",
     "team.shares.list",
-    "team.peers.list",
-    "team.pair.pending",
     "team.metrics",
     "team.directory.status",
 ];
@@ -200,6 +199,7 @@ fn actions() -> Vec<Action> {
         json!({"action": "set_reports_to", "id": "t", "thread": "c"}),
         json!({"action": "set_persistent", "id": "t", "persistent": null}),
         json!({"action": "set_delegate", "id": "t", "delegate": true}),
+        json!({"action": "set_code_mode", "id": "t", "codeMode": true}),
         json!({"action": "set_flag", "id": "t", "flag": "f", "enabled": true}),
         json!({"action": "save_draft", "id": "t", "draft": "x", "scroll": null}),
         json!({"action": "send", "id": "t", "prompt": "hi", "skills": [], "attachments": []}),
@@ -209,6 +209,7 @@ fn actions() -> Vec<Action> {
         json!({"action": "delete_queued", "id": "t", "request": "r"}),
         json!({"action": "send_queued", "id": "t", "request": "r", "delivery": "now"}),
         json!({"action": "stop", "id": "t"}),
+        json!({"action": "roll", "id": "t"}),
         json!({"action": "stop_all"}),
         json!({"action": "resume_all"}),
         json!({"action": "kill_thread", "id": "t"}),

@@ -202,6 +202,33 @@ impl Stopped {
     }
 }
 
+/// Enables login-shell `PATH` resolution for every daemon process entrypoint
+/// (`river-pilot-daemon run` and the desktop app's `river-pilot daemon run`)
+/// unless started from a terminal (`RIVER_PILOT_CLI`) whose `PATH` is already
+/// inherited. On Windows, processes inherit the user and system `PATH` directly.
+fn enable_daemon_login_shell() {
+    #[cfg(unix)]
+    {
+        if std::env::var_os("RIVER_PILOT_CLI").is_some() {
+            return;
+        }
+        match std::env::var_os("SHELL").filter(|shell| !shell.is_empty()) {
+            Some(_) => river_pilot_harness::environment::enable_login_shell(),
+            None => warn!("SHELL is not set; subprocesses use the inherited PATH"),
+        }
+    }
+}
+
+/// Aborts a detached startup warmup task if the daemon exits early before it
+/// settles, so no login shell outlives `run_daemon_inner`.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Runs the daemon (`run_daemon`) on a runtime of its own, its threads named
 /// `thread_name`, to the very end of its process: the runtime dropped, and
 /// every task it ran with it, so every ssh one held is given up on, asked
@@ -217,6 +244,7 @@ pub fn run_daemon_to_its_end(
     isolation: river_pilot_harness::isolation::ToolIsolation,
     thread_name: &str,
 ) -> Result<Stopped> {
+    enable_daemon_login_shell();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name(thread_name)
@@ -340,6 +368,12 @@ async fn run_daemon_inner(
         // launcher starts a process with is too small for a host running
         // many tool commands at once (`open_files`).
         river_pilot_core::open_files::raise();
+        // Warm the login shell's PATH in the background while the daemon opens
+        // its store so normal commands hit the cache immediately and a slow,
+        // hanging, or failing shell never delays startup or blocks serving.
+        let _login_shell_warmup = AbortOnDrop(tokio::spawn(
+            river_pilot_harness::environment::warm_login_shell(),
+        ));
         // Settings that do not load start River Pilot closed rather than stop it
         // (`config::degrade`): the window opens and names the file to fix.
         // A deletion of local history still waits for settings that read.
@@ -1406,31 +1440,6 @@ async fn serve(
         return Ok(());
     }
     let peer_pid = stream.peer_pid();
-    let peer_check = tokio::task::spawn_blocking(move || {
-        river_pilot_harness::external_isolation::check_control_peer(peer_pid)
-    })
-    .await
-    .unwrap_or_else(|_| {
-        Err("Control socket access is forbidden for external team processes".to_owned())
-    });
-    if let Err(reason) = peer_check {
-        warn!(
-            peer = %describe_peer(peer_pid),
-            "refused a control connection from an external-team process"
-        );
-        let (reader, mut writer) = stream.into_split();
-        // Drain at most one bounded initial line (without parsing or
-        // dispatching it) with a short timeout so clients that write before
-        // reading do not race into EPIPE before receiving the JSON refusal.
-        let mut reader = BufReader::new(reader);
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            read_bounded_line(&mut reader, 4096),
-        )
-        .await;
-        write_json_error(&mut writer, reason).await;
-        return Ok(());
-    }
     let (reader, mut writer) = stream.into_split();
     let heard_by = serve::HeardBy::default();
     let mut reader = BufReader::new(serve::Hearing::new(reader, heard_by.clone()));
@@ -2158,6 +2167,10 @@ async fn serve_link(
         .capabilities
         .iter()
         .any(|c| c == river_pilot_core::link::TRANSCRIPT_STALE_RESET);
+    inbound.data_zstd = hello
+        .capabilities
+        .iter()
+        .any(|c| c == river_pilot_core::link::DATA_ZSTD);
     info!(role = ?hello.role, client = %hello.client.0, peer = %hello.host, "link connection opened");
     let reply_shared = if client_only {
         shared
@@ -2189,6 +2202,9 @@ async fn serve_link(
         shared: reply_shared,
         os: Some(std::env::consts::OS.to_owned()),
         home: river_pilot_core::machine::home_dir(),
+        iroh: (!client_only && !reply_shared && hello.role == Role::Control)
+            .then(river_pilot_core::iroh_hosts::own_route)
+            .flatten(),
     };
     let peer = (!client_only).then(|| hello.host.clone());
     let focus = Focus {
@@ -2589,6 +2605,7 @@ mod protocol_tests {
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         };
         let lifecycle = river_pilot_core::simulator::lifecycle::LIFECYCLE_CAPABILITY;
         assert!(is_legacy_local_window(
@@ -2912,6 +2929,7 @@ mod protocol_tests {
                     shared: false,
                     os: None,
                     home: None,
+                    iroh: None,
                 };
                 let line = match role {
                     Role::Control => serde_json::to_string(&Line::<ControlMsg>::Hello(hello))?,

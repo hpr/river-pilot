@@ -239,11 +239,52 @@ pub trait SessionAuth: Send + Sync {
     }
 }
 
+const PROTECTED_HEADERS: &str = "authorization proxy-authorization host connection keep-alive \
+proxy-connection te trailer transfer-encoding upgrade content-length content-type \
+content-encoding accept accept-encoding user-agent cookie origin referer forwarded \
+x-api-key x-goog-api-key api-revision session_id chatgpt-account-id";
+const PROTECTED_PREFIXES: &[&str] = &[
+    "anthropic-",
+    "x-river-pilot-",
+    "x-forwarded-",
+    "sec-",
+    "proxy-",
+];
+
+fn is_protected_header(name: &str) -> bool {
+    PROTECTED_HEADERS.split(' ').any(|h| h == name)
+        || PROTECTED_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// Validates a custom provider request header without quoting its value in errors.
+pub fn custom_header(
+    name: &str,
+    value: &str,
+) -> Result<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {
+    let trimmed = name.trim_matches([' ', '\t']);
+    let header_name = reqwest::header::HeaderName::from_bytes(trimmed.as_bytes())
+        .map_err(|_| anyhow::anyhow!("invalid HTTP header name `{trimmed}`"))?;
+    let canonical = header_name.as_str();
+    if is_protected_header(canonical) {
+        bail!("header `{canonical}` is managed by River Pilot or HTTP and cannot be overridden");
+    }
+    let mut header_value = reqwest::header::HeaderValue::from_str(value.trim_matches([' ', '\t']))
+        .map_err(|_| {
+            anyhow::anyhow!("value for header `{canonical}` is not a valid HTTP header value")
+        })?;
+    if header_value.to_str().is_err() {
+        bail!("value for header `{canonical}` must use printable ASCII characters");
+    }
+    header_value.set_sensitive(true);
+    Ok((header_name, header_value))
+}
+
 /// Applies an endpoint's credential to requests.
 #[derive(Clone)]
 pub struct Authorizer {
     endpoint: Endpoint,
     session: Option<Arc<dyn SessionAuth>>,
+    extra_headers: reqwest::header::HeaderMap,
     header_policy: crate::responses::HeaderPolicy,
     preflight: Option<crate::responses::Preflight>,
     http_override: Option<reqwest::Client>,
@@ -290,6 +331,7 @@ impl Authorizer {
         Ok(Self {
             endpoint,
             session: None,
+            extra_headers: reqwest::header::HeaderMap::new(),
             header_policy: crate::responses::HeaderPolicy::default(),
             preflight: None,
             http_override: None,
@@ -312,6 +354,21 @@ impl Authorizer {
     pub fn with_session(mut self, session: Option<Arc<dyn SessionAuth>>) -> Self {
         self.session = session;
         self
+    }
+
+    /// Attaches fixed custom provider headers (validated with [`custom_header`]);
+    /// built-in request and credential headers always take precedence.
+    pub fn with_extra_headers<'a>(
+        mut self,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self> {
+        let mut extra = reqwest::header::HeaderMap::new();
+        for (name, value) in headers {
+            let (header_name, header_value) = custom_header(name, value)?;
+            extra.insert(header_name, header_value);
+        }
+        self.extra_headers = extra;
+        Ok(self)
     }
 
     /// Attaches a response-header verification policy enforced on every raw
@@ -363,27 +420,41 @@ impl Authorizer {
         })
     }
 
-    fn apply(&self, request: reqwest::RequestBuilder, secret: &Secret) -> reqwest::RequestBuilder {
-        let request = match crate::responses::retry_mark() {
+    async fn send_applied(
+        &self,
+        client: &reqwest::Client,
+        request: reqwest::RequestBuilder,
+        secret: &Secret,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let mut request = match crate::responses::retry_mark() {
             Some(mark) => request.header(crate::responses::RETRY_HEADER, mark),
             None => request,
         };
         let (token, headers) = match secret {
-            Secret::None => return request,
-            Secret::Key(key) => (key.as_str(), &[][..]),
-            Secret::Session(credentials) => {
-                (credentials.access_token.as_str(), &credentials.headers[..])
+            Secret::None => (None, &[][..]),
+            Secret::Key(key) => (Some(key.as_str()), &[][..]),
+            Secret::Session(creds) => (Some(creds.access_token.as_str()), &creds.headers[..]),
+        };
+        if let Some(token) = token {
+            request = match self.endpoint.auth {
+                AuthScheme::Bearer => request.bearer_auth(token),
+                AuthScheme::ApiKey => request.header("x-api-key", token),
+                AuthScheme::GoogApiKey => request.header("x-goog-api-key", token),
+            };
+            for (name, value) in headers {
+                request = request.header(name, value);
             }
-        };
-        let mut request = match self.endpoint.auth {
-            AuthScheme::Bearer => request.bearer_auth(token),
-            AuthScheme::ApiKey => request.header("x-api-key", token),
-            AuthScheme::GoogApiKey => request.header("x-goog-api-key", token),
-        };
-        for (name, value) in headers {
-            request = request.header(name, value);
         }
-        request
+        if !self.extra_headers.is_empty() {
+            let mut built = request.build()?;
+            for (name, value) in &self.extra_headers {
+                if !built.headers().contains_key(name) {
+                    built.headers_mut().insert(name.clone(), value.clone());
+                }
+            }
+            return client.execute(built).await;
+        }
+        request.send().await
     }
 
     /// Sends the request `build` makes with the credential applied. A
@@ -425,8 +496,7 @@ impl Authorizer {
                 .checkout()
                 .map_err(|e| RequestError::Terminal(format!("{e:#}")))?;
             let response = self
-                .apply(build(&lease.client), &secret)
-                .send()
+                .send_applied(&lease.client, build(&lease.client), &secret)
                 .await
                 .map_err(|error| {
                     let message = describe(&error);
@@ -482,8 +552,7 @@ impl Authorizer {
             .checkout()
             .map_err(|e| RequestError::Terminal(format!("{e:#}")))?;
         let response = self
-            .apply(build(&lease.client), &secret)
-            .send()
+            .send_applied(&lease.client, build(&lease.client), &secret)
             .await
             .map_err(|error| {
                 let message = format!("request to {what} failed: {error}");
@@ -510,19 +579,28 @@ impl Authorizer {
     ) -> Result<SentResponse> {
         self.send(what, build, None)
             .await
-            .map_err(|error| anyhow::anyhow!("{error}"))
+            .map_err(anyhow::Error::new)
     }
 }
 
-/// Reads a model-listing response: its body, and the largest request its
-/// server takes, if it says (`MAX_REQUEST_BYTES_HEADER`). Rejects non-2xx
+/// A model-listing response: its body, and what its headers say of the
+/// requests its server takes.
+pub(crate) struct ListingBody {
+    pub(crate) text: String,
+    /// `MAX_REQUEST_BYTES_HEADER`, if it says.
+    pub(crate) max_request_bytes: Option<u64>,
+    /// Whether `REQUEST_ENCODING_HEADER` names zstd.
+    pub(crate) accepts_zstd: bool,
+}
+
+/// Reads a model-listing response. Rejects non-2xx
 /// answers cleanly, turning HTML error pages into plain-language errors
 /// instead of raw markup.
 pub(crate) async fn read_listing_body(
     sent: SentResponse,
     url: &str,
     label: &str,
-) -> Result<(String, Option<u64>)> {
+) -> Result<ListingBody> {
     let response = sent.response;
     let status = response.status();
     let max_request_bytes = response
@@ -530,6 +608,10 @@ pub(crate) async fn read_listing_body(
         .get(crate::responses::MAX_REQUEST_BYTES_HEADER)
         .and_then(|value| value.to_str().ok()?.parse().ok())
         .filter(|bytes| *bytes > 0);
+    let accepts_zstd = response
+        .headers()
+        .get(crate::responses::REQUEST_ENCODING_HEADER)
+        .is_some_and(|value| value == "zstd");
     let html_content_type = crate::responses::is_html_content_type(response.headers());
     // A body cut short, by a dropped connection or a proxy's timeout, fails
     // the listing and says so, rather than reading as an empty one.
@@ -553,15 +635,21 @@ pub(crate) async fn read_listing_body(
         }
         bail!("{label}: HTTP {status}: {}", refusal_text(&text));
     }
-    Ok((text, max_request_bytes))
+    Ok(ListingBody {
+        text,
+        max_request_bytes,
+        accepts_zstd,
+    })
 }
 
 /// The models an OpenAI-shaped listing at `url` names: `data[]` entries
-/// with `id` and, where the server gives one, `owned_by`. `build` makes the
-/// `GET` request, with any headers the wire API wants.
+/// with `id` and, where the server gives one, `owned_by`, and its offer in
+/// `offer_field`. `build` makes the `GET` request, with any headers the wire
+/// API wants.
 pub async fn list_models(
     authorizer: &Authorizer,
     url: &str,
+    offer_field: Option<&str>,
     build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
 ) -> Result<Vec<crate::responses::ModelEntry>> {
     let sent = authorizer
@@ -570,8 +658,9 @@ pub async fn list_models(
         })
         .await
         .with_context(|| format!("listing models at {url}"))?;
-    let (text, max_request_bytes) = read_listing_body(sent, url, "models").await?;
-    let body: serde_json::Value = serde_json::from_str(&text).context("decoding model list")?;
+    let listing = read_listing_body(sent, url, "models").await?;
+    let body: serde_json::Value =
+        serde_json::from_str(&listing.text).context("decoding model list")?;
     Ok(body["data"]
         .as_array()
         .context("model list has no data array")?
@@ -581,7 +670,14 @@ pub async fn list_models(
                 id: model["id"].as_str()?.to_owned(),
                 owned_by: model["owned_by"].as_str().map(str::to_owned),
                 chat: crate::responses::ChatCapabilities::from_listing(model),
-                max_request_bytes,
+                max_request_bytes: listing.max_request_bytes,
+                accepts_zstd: listing.accepts_zstd,
+                offer: offer_field
+                    .and_then(|field| crate::responses::ModelOffer::from_listing(model, field)),
+                prefers_search_tool: model
+                    .get("prefers_search_tool")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
             })
         })
         .collect())
@@ -613,9 +709,23 @@ pub async fn list_models_at(
     endpoint: Endpoint,
     session: Option<Arc<dyn SessionAuth>>,
     url: &str,
+    offer_field: Option<&str>,
 ) -> Result<Vec<crate::responses::ModelEntry>> {
-    let authorizer = Authorizer::new(endpoint)?.with_session(session);
-    list_models(&authorizer, url, |http| http.get(url)).await
+    list_models_at_with_headers(endpoint, session, url, offer_field, std::iter::empty()).await
+}
+
+/// [`list_models_at`] with fixed custom provider headers attached.
+pub async fn list_models_at_with_headers<'a>(
+    endpoint: Endpoint,
+    session: Option<Arc<dyn SessionAuth>>,
+    url: &str,
+    offer_field: Option<&str>,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<Vec<crate::responses::ModelEntry>> {
+    let authorizer = Authorizer::new(endpoint)?
+        .with_session(session)
+        .with_extra_headers(headers)?;
+    list_models(&authorizer, url, offer_field, |http| http.get(url)).await
 }
 
 /// A request for a JSON document a provider serves beside its wire API, at
@@ -631,11 +741,24 @@ pub async fn json_at(
     url: &str,
     body: Option<&serde_json::Value>,
 ) -> Result<(reqwest::StatusCode, String)> {
+    json_at_with_headers(endpoint, session, method, url, body, std::iter::empty()).await
+}
+
+/// [`json_at`] with fixed custom provider headers attached.
+pub async fn json_at_with_headers<'a>(
+    endpoint: Endpoint,
+    session: Option<Arc<dyn SessionAuth>>,
+    method: reqwest::Method,
+    url: &str,
+    body: Option<&serde_json::Value>,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(reqwest::StatusCode, String)> {
     let authorizer = Authorizer::new(Endpoint {
         base_url: url.to_owned(),
         ..endpoint
     })?
-    .with_session(session);
+    .with_session(session)
+    .with_extra_headers(headers)?;
     let timeout = crate::responses::RetryPolicy::default().idle_timeout;
     let sent = authorizer
         .fetch(url, |http| {
@@ -738,7 +861,9 @@ mod tests {
             credential: Credential::Token("k".into()),
         };
         let url = format!("http://{addr}/v1/models");
-        let err = list_models_at(endpoint, None, &url).await.unwrap_err();
+        let err = list_models_at(endpoint, None, &url, None)
+            .await
+            .unwrap_err();
         let message = format!("{err:#}");
         assert!(
             message.contains(&addr.to_string())
@@ -749,6 +874,61 @@ mod tests {
         assert!(
             !message.contains('<') && !message.to_ascii_lowercase().contains("doctype"),
             "raw HTML leaked into list_models error: {message:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn list_models_parses_prefers_search_tool_only_for_boolean_true() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = serde_json::json!({
+                "object": "list",
+                "data": [
+                    {"id": "m-true", "owned_by": "openai", "prefers_search_tool": true},
+                    {"id": "m-false", "owned_by": "openai", "prefers_search_tool": false},
+                    {"id": "m-absent", "owned_by": "openai"},
+                    {"id": "m-string", "owned_by": "openai", "prefers_search_tool": "yes"},
+                    {"id": "m-number", "owned_by": "openai", "prefers_search_tool": 1},
+                    {"id": "m-null", "owned_by": "openai", "prefers_search_tool": null}
+                ]
+            })
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let endpoint = Endpoint {
+            base_url: format!("http://{addr}/v1"),
+            auth: AuthScheme::Bearer,
+            credential: Credential::Token("k".into()),
+        };
+        let url = format!("http://{addr}/v1/models");
+        let models = list_models_at(endpoint, None, &url, None).await.unwrap();
+        let flags: Vec<(&str, bool)> = models
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.prefers_search_tool))
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                ("m-true", true),
+                ("m-false", false),
+                ("m-absent", false),
+                ("m-string", false),
+                ("m-number", false),
+                ("m-null", false),
+            ]
         );
         server.abort();
     }

@@ -7,11 +7,11 @@ use uuid::Uuid;
 use super::{
     AclRecipient, AudienceKind, AuthDenyReason, EXTERNAL_DTO_VERSION, EXTERNAL_WIRE_MAX_BYTES,
     ExternalAccessMode, ExternalBrief, ExternalCallerIdentity, ExternalContextKind,
-    ExternalGrantsList, ExternalReadThreadQuery, ExternalReadThreadResponse,
-    ExternalTeamAuthContext, ExternalThreadRecords, ExternalThreadState, ExternalThreadSummary,
-    ExternalTranscriptPage, ExternalWarpThreads, LOCAL_ONLY_FLAG, RecipientKind, RemoteRoute,
-    ShareAccessRequest, SharePermission, ShareTargetKind, TeamSharingConfig, TeamSharingDb,
-    UpsertShareInput, evaluate_share_access, frame_external_context, project_external_item,
+    ExternalReadThreadQuery, ExternalReadThreadResponse, ExternalTeamAuthContext,
+    ExternalThreadRecords, ExternalThreadState, ExternalThreadSummary, ExternalTranscriptPage,
+    ExternalWarpThreads, LOCAL_ONLY_FLAG, RecipientKind, RemoteRoute, ShareAccessRequest,
+    SharePermission, ShareTargetKind, TeamSharingConfig, TeamSharingDb, UpsertShareInput,
+    evaluate_share_access, frame_external_context, project_external_item,
     set_test_external_read_mid_tx_hook,
 };
 use crate::{model::Workspace, records::ThreadView, store::Store};
@@ -102,8 +102,18 @@ fn evaluate_share_access_covers_every_deny_reason_ancestry_and_zero_oracle() -> 
         store.save_thread(&mem)?;
     }
 
-    let peer = ExternalCallerIdentity::peer("peer-alice");
-    let stranger = ExternalCallerIdentity::peer("peer-mallory");
+    let peer = ExternalCallerIdentity::hosted_staff(
+        "peer-alice",
+        "alice@acme.example",
+        "acme.example",
+        None,
+    );
+    let stranger = ExternalCallerIdentity::hosted_staff(
+        "peer-mallory",
+        "mallory@other.example",
+        "other.example",
+        None,
+    );
     let staff_ok = ExternalCallerIdentity::hosted_staff(
         "staff-bob",
         "Bob@Acme.Example",
@@ -128,12 +138,12 @@ fn evaluate_share_access_covers_every_deny_reason_ancestry_and_zero_oracle() -> 
         target_kind: ShareTargetKind::Thread,
         target_id: root.clone(),
         host_ids: vec![host_id.clone()],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Write,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-alice".into(),
+            kind: RecipientKind::Email,
+            id: "alice@acme.example".into(),
         }],
     })?;
     let del_share = db.upsert_share(UpsertShareInput {
@@ -141,14 +151,15 @@ fn evaluate_share_access_covers_every_deny_reason_ancestry_and_zero_oracle() -> 
         target_kind: ShareTargetKind::Thread,
         target_id: delegate_root.clone(),
         host_ids: vec![host_id.clone()],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Write,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-alice".into(),
+            kind: RecipientKind::Email,
+            id: "alice@acme.example".into(),
         }],
     })?;
+    db.set_applied_version(del_share.version)?;
 
     // Header checks
     let off_cfg = TeamSharingConfig {
@@ -677,18 +688,24 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
         target_kind: ShareTargetKind::Warp,
         target_id: warp_id.clone(),
         host_ids: vec![host_id.clone()],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Write,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-alice".into(),
+            kind: RecipientKind::Email,
+            id: "alice@acme.example".into(),
         }],
     })?;
+    db.set_applied_version(share.version)?;
     drop(db);
 
     let ctx = ExternalTeamAuthContext::default();
-    let peer = ExternalCallerIdentity::peer("peer-alice");
+    let peer = ExternalCallerIdentity::hosted_staff(
+        "peer-alice",
+        "alice@acme.example",
+        "acme.example",
+        None,
+    );
 
     // Hold `core.state.store` write lock while EVERY read executes via `core.state.reader`.
     {
@@ -787,12 +804,6 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
                 .expect("call succeeds as None")
                 .is_none()
         );
-
-        let grants = ctx
-            .list_grants_for_caller(&core, &peer)?
-            .expect("list_grants authorized");
-        assert_eq!(grants.grants.len(), 1);
-        assert_eq!(grants.grants[0].title, "Shared Warp");
     }
 
     // Post-snapshot race tests: hook fires AFTER `read_fn` succeeded inside the
@@ -813,7 +824,7 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
     let other_dir = tempfile::tempdir()?;
     let other_core = crate::projector_tests::core(other_dir.path())?;
     TeamSharingDb::open(other_dir.path(), &other_core.state.host)?;
-    let _ = ctx.list_grants_for_caller(&other_core, &peer)?;
+    let _ = ctx.list_warp_threads(&other_core, &peer, &share.id, None)?;
     assert!(
         hook.is_pending(),
         "unrelated core must not steal external-read mid-tx hook"
@@ -829,23 +840,23 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
     );
     assert!(hook.completed());
 
-    // 2. Mid-read ACL peer removal
+    // 2. Mid-read ACL recipient removal
     let share2 = TeamSharingDb::open(dir.path(), &host_id)?.upsert_share(UpsertShareInput {
         id: Some("share-thread-2".into()),
         target_kind: ShareTargetKind::Thread,
         target_id: t_main.clone(),
         host_ids: vec![host_id.clone()],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Read,
         writes_paused: false,
         acl: vec![
             AclRecipient {
-                kind: RecipientKind::Peer,
-                id: "peer-alice".into(),
+                kind: RecipientKind::Email,
+                id: "alice@acme.example".into(),
             },
             AclRecipient {
-                kind: RecipientKind::Peer,
-                id: "peer-carol".into(),
+                kind: RecipientKind::Email,
+                id: "carol@acme.example".into(),
             },
         ],
     })?;
@@ -864,12 +875,12 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
                     target_kind: ShareTargetKind::Thread,
                     target_id: t_main_c,
                     host_ids: vec![host_c],
-                    audience_kind: AudienceKind::Peers,
+                    audience_kind: AudienceKind::Emails,
                     permission: SharePermission::Read,
                     writes_paused: false,
                     acl: vec![AclRecipient {
-                        kind: RecipientKind::Peer,
-                        id: "peer-carol".into(),
+                        kind: RecipientKind::Email,
+                        id: "carol@acme.example".into(),
                     }],
                 })
                 .unwrap();
@@ -891,12 +902,12 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
         target_kind: ShareTargetKind::Thread,
         target_id: t_main.clone(),
         host_ids: vec![host_id],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Read,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-alice".into(),
+            kind: RecipientKind::Email,
+            id: "alice@acme.example".into(),
         }],
     })?;
     let core_c = core.clone();
@@ -941,27 +952,6 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
     );
     assert!(hook.completed());
 
-    // 5. Mid-read `list_grants_for_caller` revocation returns empty post-snapshot.
-    core.state
-        .store
-        .lock()
-        .set_flag(&t_main, LOCAL_ONLY_FLAG, false)?;
-    let root_path = dir.path().to_path_buf();
-    let s3_id = share3.id.clone();
-    let hook = set_test_external_read_mid_tx_hook(
-        &core.state.host,
-        Box::new(move || {
-            TeamSharingDb::open_if_exists(&root_path)
-                .unwrap()
-                .unwrap()
-                .revoke_share(&s3_id)
-                .unwrap();
-        }),
-    );
-    let raced_grants = ctx.list_grants_for_caller(&core, &peer)?.expect("ok");
-    assert!(hook.completed());
-    assert!(raced_grants.grants.is_empty());
-
     core.state.agent.shutdown();
     Ok(())
 }
@@ -978,14 +968,6 @@ fn external_wire_dtos_are_versioned_additive_bounded_and_framed() -> Result<()> 
         "futureFieldAddedInV2": {"nested": [1, 2, 3]}
     }))?;
     assert_eq!(future_summary.version, EXTERNAL_DTO_VERSION);
-
-    let future_grants: ExternalGrantsList = serde_json::from_value(json!({
-        "shareSetVersion": 7,
-        "grants": [],
-        "unknownNextGenMetadata": true
-    }))?;
-    assert_eq!(future_grants.version, EXTERNAL_DTO_VERSION);
-    assert_eq!(future_grants.share_set_version, 7);
 
     let future_warp: ExternalWarpThreads = serde_json::from_value(json!({
         "shareId": "s1",
@@ -1299,21 +1281,26 @@ fn stored_external_caller_preserves_verified_identity_across_admission_resume_an
         "removing Bob from Emails ACL must refuse resumed request"
     );
 
-    // 2. Switching a share from `Peers` -> `Org` MUST refuse/cancel a queued
-    //    non-org OSS peer (never inventing `verified_org = true`).
+    // 2. Switching a share from `Emails` -> `Org` MUST refuse/cancel a queued
+    //    external email caller (never inventing `verified_org = true`).
     let peer_tid = create_thread(&mut store, dir.path(), "Audience Narrowing Thread")?;
-    let oss_peer = ExternalCallerIdentity::peer("peer-oss-alice");
+    let oss_peer = ExternalCallerIdentity::hosted_staff(
+        "peer-oss-alice",
+        "alice@external.example",
+        "external.example",
+        None,
+    );
     let peer_share = db.upsert_share(UpsertShareInput {
         id: Some("share-peer-to-org".into()),
         target_kind: ShareTargetKind::Thread,
         target_id: peer_tid.clone(),
         host_ids: vec![host_id.clone()],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Write,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-oss-alice".into(),
+            kind: RecipientKind::Email,
+            id: "alice@external.example".into(),
         }],
     })?;
     let (peer_q, _) = store.enqueue_request(

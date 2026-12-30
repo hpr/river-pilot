@@ -1,9 +1,13 @@
 # OpenRouter: many vendors' models behind one OpenAI-compatible API.
 id = "openrouter"
 name = "OpenRouter"
-description = "Use one key for models from OpenAI, Anthropic, Google and more."
+description = "OpenRouter's models from OpenAI, Anthropic, Google and more, with one key."
 connect = "key"
 keyUrl = "https://openrouter.ai/keys"
+# How its keys start: "OpenRouter treats a bearer that starts with
+# `sk-or-v1-` as an API key":
+# https://openrouter.ai/docs/api_reference/authentication
+keyPrefixes = ["sk-or-v1-"]
 order = 15
 default = true
 recommendedModel = "openrouter/auto-code"

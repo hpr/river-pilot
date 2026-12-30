@@ -578,7 +578,7 @@ internal class ThreadAlerts(
                                 it.id == id && it.placement != Placement.Retired
                             } == true
                     ) {
-                        model.open(ThreadKey(pair.hostId, id))
+                        model.openFromNotification(ThreadKey(pair.hostId, id))
                     }
                 }
             return

@@ -91,7 +91,8 @@ const target = (
   subject: Thread,
   patch: Partial<ThreadMenuHost> = {},
   canDelete = false,
-): ThreadMenuTarget => ({ ...host(patch), thread: subject, canDelete });
+  canCodeMode = true,
+): ThreadMenuTarget => ({ ...host(patch), thread: subject, canDelete, canCodeMode });
 
 /** What shows for `subject`: the enabled ids and the disabled ids, each sorted. */
 function shown(subject: ThreadMenuTarget) {
@@ -135,6 +136,8 @@ const table: {
     enabled: [
       ...always,
       'side_by_side',
+      'code-mode',
+      'roll',
       'delegate',
       'sleep',
       'persist',
@@ -156,6 +159,8 @@ const table: {
     ),
     enabled: [
       ...always.filter((id) => id !== 'change_workspace'),
+      'code-mode',
+      'roll',
       'delegate',
       'persist',
       'kill',
@@ -176,6 +181,8 @@ const table: {
     enabled: [
       ...always.filter((id) => id !== 'change_workspace'),
       'side_by_side',
+      'code-mode',
+      'roll',
       'delegate',
       'persist',
       'kill',
@@ -193,6 +200,8 @@ const table: {
     enabled: [
       ...always,
       'side_by_side',
+      'code-mode',
+      'roll',
       'delegate',
       'sleep',
       'persist',
@@ -222,6 +231,8 @@ const table: {
     enabled: [
       ...always,
       'side_by_side',
+      'code-mode',
+      'roll',
       'wake',
       'persist',
       'subthread_history',
@@ -234,7 +245,16 @@ const table: {
   {
     name: 'a subthread whose result is ready',
     subject: target(thread('child', { parent: 'home', delegation: 'result_ready' })),
-    enabled: [...always, 'side_by_side', 'sleep', 'persist', 'make_independent', 'mark_finished'],
+    enabled: [
+      ...always,
+      'side_by_side',
+      'code-mode',
+      'roll',
+      'sleep',
+      'persist',
+      'make_independent',
+      'mark_finished',
+    ],
     disabled: ['delegate', 'kill'],
   },
   {
@@ -245,6 +265,8 @@ const table: {
     enabled: [
       ...always.filter((id) => id !== 'change_workspace'),
       'side_by_side',
+      'code-mode',
+      'roll',
       'persist',
       'make_independent',
       'kill',
@@ -254,7 +276,15 @@ const table: {
   {
     name: 'a finished subthread',
     subject: target(thread('child', { parent: 'home', delegation: 'finished' })),
-    enabled: [...always, 'side_by_side', 'sleep', 'persist', 'make_independent'],
+    enabled: [
+      ...always,
+      'side_by_side',
+      'code-mode',
+      'roll',
+      'sleep',
+      'persist',
+      'make_independent',
+    ],
     disabled: ['delegate', 'kill'],
   },
   {
@@ -287,6 +317,8 @@ const table: {
       ...always,
       'close_in_split',
       'fork_source',
+      'code-mode',
+      'roll',
       'delegate',
       'wake',
       'persist',
@@ -307,6 +339,8 @@ const table: {
     enabled: [
       ...always.filter((id) => !['fork', 'copy_context', 'change_workspace'].includes(id)),
       'discard',
+      'code-mode',
+      'roll',
       'delegate',
       'sleep',
       'persist',
@@ -322,6 +356,8 @@ const table: {
     subject: target(thread('other'), { selected: undefined, forking: true }),
     enabled: [
       ...always.filter((id) => id !== 'fork'),
+      'code-mode',
+      'roll',
       'delegate',
       'sleep',
       'persist',
@@ -337,6 +373,8 @@ const table: {
     enabled: [
       ...always.filter((id) => id !== 'fork'),
       'side_by_side',
+      'code-mode',
+      'roll',
       'delegate',
       'sleep',
       'persist',
@@ -361,6 +399,8 @@ const table: {
     enabled: [
       ...always.filter((id) => id !== 'fork'),
       'side_by_side',
+      'code-mode',
+      'roll',
       'delegate',
       'sleep',
       'persist',
@@ -392,6 +432,8 @@ it('labels a toggle by the state it would leave', () => {
   expect(label('unread', target(thread('home', { unread: true }), { viewedId: 'home' }))).toBe(
     'Mark as unread',
   );
+  expect(label('code-mode', target(thread('other')))).toBe('Enable Code Mode');
+  expect(label('code-mode', target(thread('other', { codeMode: true })))).toBe('Disable Code Mode');
   expect(label('persist', target(thread('other', { persistent: { tickSecs: 60 } })))).toBe(
     'Stop persisting',
   );
@@ -550,4 +592,12 @@ it('offers Move under only to a thread with a thread in its warp and section to 
   expect(
     ids(target(warped('child', { parent: 'captain' }), { threads: [warped('captain')] })),
   ).not.toContain('move_under');
+});
+
+it('hides the code-mode toggle when the owning daemon lacks code_mode', () => {
+  const sample = thread('cap-test');
+  const withoutCap = shown(target(sample, {}, false, false));
+  expect(withoutCap.enabled).not.toContain('code-mode');
+  const withCap = shown(target(sample, {}, false, true));
+  expect(withCap.enabled).toContain('code-mode');
 });

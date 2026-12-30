@@ -1,6 +1,6 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -14,16 +14,13 @@ use serde_json::json;
 use tokio::time::timeout;
 
 use super::{
-    AudienceKind, ExternalContextKind, MAX_TEAM_BIDI_STREAMS, PAIR_MAX_ATTEMPTS, PAIR_OFFER_TTL,
-    PAIR_PEER_MAX_ATTEMPTS, PairAttemptError, RecipientKind, RemoteRequestRoute, SharePermission,
-    ShareTargetKind, TEAM_ALPN, TEAM_MAX_FRAME_BYTES, TEAM_WIRE_VERSION, TeamPairOffers,
-    TeamPeersConfig, TeamProtocol, TeamRequest, TeamResponse, TeamSharingDb, UpsertShareInput,
-    arm_welcome_gate, is_known_peer_in_memory, normalize_peer_name, on_clear_local_history,
-    read_frame, rpcs, shared_lines, shared_offers, team_iroh_wanted, test_welcomes, write_frame,
+    DirectoryPeer, DirectoryShare, EndpointId, ExternalCallerIdentity, MAX_TEAM_BIDI_STREAMS,
+    TEAM_ALPN, TEAM_MAX_FRAME_BYTES, TEAM_WIRE_VERSION, TeamDirectory, TeamProtocol, TeamRequest,
+    TeamResponse, VerifiedAttestation, on_clear_local_history, read_frame, team_iroh_wanted,
+    write_frame,
 };
 use crate::{
     action::Actor,
-    records::ThreadView,
     session::{Request, handle_in},
     session_tests::core_at,
 };
@@ -65,30 +62,69 @@ fn ep_addr(ep: &Endpoint) -> EndpointAddr {
     EndpointAddr::new(ep.id()).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port())))
 }
 
-fn ep_addr_str(ep: &Endpoint) -> String {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port())).to_string()
-}
-
 async fn send_rpc(conn: &Connection, req: &TeamRequest) -> Result<TeamResponse> {
-    let (mut s, mut r) = timeout(WAIT, conn.open_bi()).await??;
-    write_frame(&mut s, req).await?;
-    read_frame(&mut r).await
+    let (mut send, mut recv) = conn.open_bi().await?;
+    write_frame(&mut send, req).await?;
+    let _ = send.finish();
+    timeout(WAIT, read_frame(&mut recv)).await?
 }
 
-async fn dial_hello(cli: &Endpoint, addr: EndpointAddr) -> Result<Connection> {
-    let conn = timeout(WAIT, cli.connect(addr, TEAM_ALPN)).await??;
-    let ack = send_rpc(
-        &conn,
-        &TeamRequest::Hello {
-            version: TEAM_WIRE_VERSION,
-            host_id: Some("peer-host".into()),
-            attestation: None,
-            relays: Vec::new(),
-        },
-    )
-    .await?;
-    assert!(matches!(ack, TeamResponse::HelloAck { .. }), "got {ack:?}");
-    Ok(conn)
+struct StubLiveDir(&'static str, String);
+impl TeamDirectory for StubLiveDir {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+    fn label(&self) -> &'static str {
+        "Stub Live Dir"
+    }
+    fn is_available(&self, core: &crate::app::Core) -> bool {
+        core.state.host == self.1
+    }
+    fn owner_subject(&self, core: &crate::app::Core) -> Option<Option<String>> {
+        (core.state.host == self.1).then(|| Some("sub-live-owner".into()))
+    }
+    fn list_peers<'a>(
+        &'a self,
+        _: &'a crate::app::Core,
+    ) -> super::routing::ExtFut<'a, Vec<DirectoryPeer>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn list_shares<'a>(
+        &'a self,
+        _: &'a crate::app::Core,
+    ) -> super::routing::ExtFut<'a, Vec<DirectoryShare>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn verify_attestation<'a>(
+        &'a self,
+        _: &'a crate::app::Core,
+        peer: EndpointId,
+        token: &'a str,
+    ) -> super::routing::ExtFut<'a, Option<VerifiedAttestation>> {
+        let ok = token == "tok-live";
+        let exp = chrono::Utc::now().timestamp() + 300;
+        Box::pin(async move {
+            anyhow::ensure!(ok, "invalid test token");
+            Ok(Some(VerifiedAttestation {
+                caller: ExternalCallerIdentity::hosted_staff(
+                    peer.to_string(),
+                    "teammate@example.com",
+                    "example.com",
+                    None,
+                ),
+                exp,
+            }))
+        })
+    }
+}
+struct StubLiveMod(&'static str, Arc<StubLiveDir>);
+impl crate::modules::ExtensionModule for StubLiveMod {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+    fn team_directories(&self) -> Vec<Arc<dyn TeamDirectory>> {
+        vec![self.1.clone()]
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -120,59 +156,43 @@ async fn zero_shares_and_zero_peers_mounts_nothing_and_respects_explicit_off() -
     assert_eq!(
         crate::phone_endpoint::START_ATTEMPTS.load(Ordering::SeqCst),
         0,
-        "zero-shares/zero-peers host must never start an Iroh endpoint for team sharing"
+        "zero-shares host must never start an Iroh endpoint for team sharing"
     );
     assert_eq!(
         crate::phone_endpoint::host_endpoint_status().state,
         "off",
-        "unified endpoint must stay Off with zero shares and zero peers"
+        "unified endpoint must stay Off with zero shares"
     );
 
-    // Adding a paired peer flips reactive `None` on; explicit `Some(false)` keeps it off.
-    let peer = SecretKey::generate().public();
-    let host = core.state.host.clone();
-    let mut peers = TeamPeersConfig::default();
-    peers.upsert(peer, "bob", vec![], vec![], 1_000)?;
-    peers.save(dir.path(), &host)?;
-    assert!(team_iroh_wanted(&core));
-
-    // History-only clear (`keep_host_identity = true`) WITHOUT a share DB must preserve team-peers.toml!
-    on_clear_local_history(dir.path(), true)?;
-    assert!(
-        TeamPeersConfig::load_for_host(dir.path(), &host)?
-            .find(&peer.to_string())
-            .is_some(),
-        "keep_host_identity clear without team-sharing.sqlite must preserve paired teammates"
-    );
-    assert!(is_known_peer_in_memory(dir.path(), &host, &peer));
-
-    core.state.config.lock().team_sharing.iroh_enabled = Some(false);
-    assert!(
-        !team_iroh_wanted(&core),
-        "explicit iroh_enabled = Some(false) must keep river-pilot/team/1 unmounted even with peers"
-    );
-
-    // Rollback/older-build Full reset: replacing host_id with no team-sharing.sqlite must
-    // invalidate stale team-peers.toml and clear the in-memory peer cache.
-    core.state.config.lock().team_sharing.iroh_enabled = None;
-    assert!(
-        super::reconcile_host_identity(dir.path(), "older-build-full-reset-host")?,
-        "reconcile_host_identity must wipe stale team-peers.toml when host_id changes"
-    );
-    assert!(!TeamPeersConfig::path(dir.path()).exists());
-    assert!(!is_known_peer_in_memory(dir.path(), &host, &peer));
+    // Legacy `team-peers.toml` is left untouched by normal startup (`reconcile_host_identity`)
+    // so an upgrade rollback preserves paired teammates, while Full Reset (`keep_host_identity = false`)
+    // removes both a regular file and a dangling symlink without activating team sharing.
+    let legacy_peers = dir.path().join("team-peers.toml");
+    std::fs::write(&legacy_peers, "hostId = \"old\"\n")?;
     assert!(!team_iroh_wanted(&core));
-
-    // Full reset (`keep_host_identity = false`) also wipes team-peers.toml.
-    peers.save(dir.path(), &host)?;
-    assert!(is_known_peer_in_memory(dir.path(), &host, &peer));
+    assert!(!super::reconcile_host_identity(
+        dir.path(),
+        &core.state.host
+    )?);
+    assert!(
+        legacy_peers.exists(),
+        "normal startup reconciliation must preserve legacy team-peers.toml for upgrade rollback"
+    );
     on_clear_local_history(dir.path(), false)?;
-    assert!(!TeamPeersConfig::has_any_peers_for_host(dir.path(), &host)?);
-    assert!(!is_known_peer_in_memory(dir.path(), &host, &peer));
-    assert!(!team_iroh_wanted(&core));
+    assert!(!legacy_peers.exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("missing-peers-target"), &legacy_peers)?;
+        assert!(fs_err::symlink_metadata(&legacy_peers).is_ok());
+        on_clear_local_history(dir.path(), false)?;
+        assert!(
+            fs_err::symlink_metadata(&legacy_peers).is_err(),
+            "full reset must remove a dangling team-peers.toml symlink"
+        );
+    }
 
-    // Removing the last share via `local_only` (action.rs `on_thread_blocked`) or thread purge
-    // (`purge.rs` `on_thread_purged`) must notify `phones::configure` and stop a team-only endpoint.
+    // Removing the last share via `local_only` (action.rs `on_thread_blocked`) or warp deletion
+    // (`warps.rs` `on_warp_deleted`) must notify `phones::configure` and stop a team-only endpoint.
     let tid = create_thread(&core, "Blocked share thread")?;
     handle_in(
         &core,
@@ -182,9 +202,9 @@ async fn zero_shares_and_zero_peers_mounts_nothing_and_respects_explicit_off() -
             params: json!({
                 "targetKind": "thread",
                 "targetId": tid,
-                "audienceKind": "peers",
+                "audienceKind": "emails",
                 "permission": "read",
-                "acl": [{"kind": "peer", "id": peer.to_string()}]
+                "acl": [{"kind": "email", "id": "bob@example.com"}]
             }),
         },
         None,
@@ -228,9 +248,9 @@ async fn zero_shares_and_zero_peers_mounts_nothing_and_respects_explicit_off() -
             params: json!({
                 "targetKind": "warp",
                 "targetId": wid,
-                "audienceKind": "peers",
+                "audienceKind": "emails",
                 "permission": "read",
-                "acl": [{"kind": "peer", "id": peer.to_string()}]
+                "acl": [{"kind": "email", "id": "bob@example.com"}]
             }),
         },
         None,
@@ -277,6 +297,10 @@ async fn live_team_mount_and_unmount_never_drops_or_restarts_active_link_connect
     let mut conns = loopback_connections();
     conns.phones = Some(true);
     core.state.config.lock().connections = Some(conns);
+    let _ = crate::modules::register(Arc::new(StubLiveMod(
+        "test-live-mount-dir",
+        Arc::new(StubLiveDir("test-live-mount-dir", core.state.host.clone())),
+    )));
     let sup = tokio::spawn(crate::phones::supervise(core.clone()));
     crate::phones::track_test_task(sup.abort_handle());
 
@@ -329,22 +353,16 @@ async fn live_team_mount_and_unmount_never_drops_or_restarts_active_link_connect
         timeout(WAIT, team_client.connect(server_addr.clone(), TEAM_ALPN))
             .await?
             .is_err(),
-        "river-pilot/team/1 must be unmounted before any share or paired teammate exists"
+        "river-pilot/team/1 must be unmounted before hosted sharing or any share exists"
     );
 
-    // Pair `team_client` and create a share -> mounts `river-pilot/team/1` LIVE without restart!
+    // Enable hosted directory and create a share -> mounts `river-pilot/team/1` LIVE without restart!
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
     let tid = create_thread(&core, "Live mount thread")?;
-    {
-        let mut peers = TeamPeersConfig::default();
-        peers.upsert(
-            team_client.id(),
-            "teammate",
-            vec![],
-            vec![],
-            chrono::Utc::now().timestamp_millis(),
-        )?;
-        peers.save(dir.path(), &core.state.host)?;
-    }
     let share_resp = handle_in(
         &core,
         Actor::User,
@@ -353,9 +371,9 @@ async fn live_team_mount_and_unmount_never_drops_or_restarts_active_link_connect
             params: json!({
                 "targetKind": "thread",
                 "targetId": tid,
-                "audienceKind": "peers",
+                "audienceKind": "emails",
                 "permission": "read",
-                "acl": [{"kind": "peer", "id": team_client.id().to_string()}]
+                "acl": [{"kind": "email", "id": "teammate@example.com"}]
             }),
         },
         None,
@@ -378,7 +396,7 @@ async fn live_team_mount_and_unmount_never_drops_or_restarts_active_link_connect
         &TeamRequest::Hello {
             version: TEAM_WIRE_VERSION,
             host_id: Some("peer-host".into()),
-            attestation: None,
+            attestation: Some("tok-live".into()),
             relays: Vec::new(),
         },
     )
@@ -395,7 +413,7 @@ async fn live_team_mount_and_unmount_never_drops_or_restarts_active_link_connect
         "mounting river-pilot/team/1 live must not restart the unified endpoint"
     );
 
-    // Revoke last share and remove last peer -> unmounts `river-pilot/team/1` LIVE without restart!
+    // Revoke last share and disable hosted sharing -> unmounts `river-pilot/team/1` LIVE without restart!
     handle_in(
         &core,
         Actor::User,
@@ -406,15 +424,19 @@ async fn live_team_mount_and_unmount_never_drops_or_restarts_active_link_connect
         None,
     )
     .await?;
-    {
-        let mut peers = TeamPeersConfig::load(dir.path())?;
-        peers.remove(&team_client.id().to_string());
-        peers.save(dir.path(), &core.state.host)?;
-    }
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = false;
+    super::end_hosted_session_for_root(&core.state.root);
     crate::phones::configure(&core);
 
     let closed_err = timeout(WAIT, team_conn.closed()).await?;
-    assert_eq!(CloseCode::of(&closed_err), Some(CloseCode::TEAM_OFF));
+    assert!(matches!(
+        CloseCode::of(&closed_err),
+        Some(CloseCode::TEAM_OFF | CloseCode::TEAM_REVOKED)
+    ));
     let deadline = tokio::time::Instant::now() + WAIT;
     while timeout(
         Duration::from_secs(2),
@@ -444,725 +466,18 @@ async fn live_team_mount_and_unmount_never_drops_or_restarts_active_link_connect
 }
 
 #[tokio::test]
-async fn zero_server_two_step_pairing_single_use_ttl_and_brute_force_rate_limit() -> Result<()> {
-    // 1. Unit checks: bidi-char stripping, hint validation before prompting, TTL expiry,
-    //    5-attempt offer burn, per-peer rate limit, and burn-on-deny/disconnect.
-    assert_eq!(normalize_peer_name("Bo\u{202E}b")?, "Bob");
-    assert!(normalize_peer_name("\u{202E}\u{200F}").is_err());
-
-    let offers = TeamPairOffers::default();
-    let ep_a = SecretKey::generate().public();
-    let ep_b = SecretKey::generate().public();
-    let ep_c = SecretKey::generate().public();
-    let now = 1_000_000_i64;
-
-    // Absent offer does not insert into rate-limit table.
-    assert_eq!(
-        offers
-            .submit_attempt(ep_b, "000000", "Bob", vec![], vec![], now)
-            .unwrap_err(),
-        PairAttemptError::NoOffer
-    );
-
-    let offer = offers.start_offer(
-        ep_a,
-        vec![],
-        vec!["127.0.0.1:4242".into()],
-        now,
-        PAIR_OFFER_TTL,
-    )?;
-    assert_eq!(offer.endpoint_id, ep_a.to_string());
-    assert_eq!(offer.code.len(), 6);
-    assert_eq!(offer.addrs, vec!["127.0.0.1:4242"]);
-
-    // Invalid relay hint is rejected BEFORE prompting owner (does not consume offer).
-    assert_eq!(
-        offers
-            .submit_attempt(
-                ep_c,
-                &offer.code,
-                "Carol",
-                vec!["not-a-url".into()],
-                vec![],
-                now + 1
-            )
-            .unwrap_err(),
-        PairAttemptError::InvalidRequest
-    );
-    assert!(offers.has_active(now + 2));
-
-    // 5 wrong guesses burn the active offer immediately and rate-limit peer B.
-    for i in 0..(PAIR_MAX_ATTEMPTS - 1) {
-        let wrong = format!(
-            "{:06}",
-            (offer.code.parse::<u32>()? + 1 + i as u32) % 1_000_000
-        );
-        assert_eq!(
-            offers
-                .submit_attempt(ep_b, &wrong, "Bob", vec![], vec![], now + 3 + i as i64)
-                .unwrap_err(),
-            PairAttemptError::InvalidCode
-        );
-    }
-    let wrong_last = format!("{:06}", (offer.code.parse::<u32>()? + 99) % 1_000_000);
-    assert_eq!(
-        offers
-            .submit_attempt(ep_b, &wrong_last, "Bob", vec![], vec![], now + 10)
-            .unwrap_err(),
-        PairAttemptError::RateLimited
-    );
-    assert!(!offers.has_active(now + 11));
-
-    let offer2 = offers.start_offer(ep_a, vec![], vec![], now + 20, PAIR_OFFER_TTL)?;
-    assert_eq!(PAIR_PEER_MAX_ATTEMPTS, 5);
-    assert_eq!(
-        offers
-            .submit_attempt(ep_b, &offer2.code, "Bob", vec![], vec![], now + 21)
-            .unwrap_err(),
-        PairAttemptError::RateLimited
-    );
-    assert_eq!(
-        offers
-            .submit_attempt(
-                ep_c,
-                &offer2.code,
-                "Carol",
-                vec![],
-                vec![],
-                now + 20 + PAIR_OFFER_TTL.as_millis() as i64 + 1
-            )
-            .unwrap_err(),
-        PairAttemptError::Expired
-    );
-
-    // Deny burns the offer so a leaked code cannot re-prompt.
-    let offer3 = offers.start_offer(ep_a, vec![], vec![], now + 100, PAIR_OFFER_TTL)?;
-    let (aid3, _, _, _, _rx3) = offers
-        .submit_attempt(ep_c, &offer3.code, "Carol", vec![], vec![], now + 101)
-        .unwrap();
-    // Third-party wrong guesses while a legitimate attempt is pending return Busy without burning!
-    let ep_d = SecretKey::generate().public();
-    assert_eq!(
-        offers
-            .submit_attempt(ep_d, "999999", "Intruder", vec![], vec![], now + 101)
-            .unwrap_err(),
-        PairAttemptError::Busy
-    );
-    offers.confirm_attempt(&aid3, false, "", now + 102)?;
-    assert!(
-        !offers.has_active(now + 103),
-        "denying a pairing attempt must burn the offer"
-    );
-
-    // Disconnect / abort burns the offer too.
-    let offer4 = offers.start_offer(ep_a, vec![], vec![], now + 200, PAIR_OFFER_TTL)?;
-    let (aid4, _, _, _, _rx4) = offers
-        .submit_attempt(ep_c, &offer4.code, "Carol", vec![], vec![], now + 201)
-        .unwrap();
-    offers.abort_pending_attempt(&aid4);
-    assert!(
-        !offers.has_active(now + 202),
-        "disconnect/timeout of pending pairing attempt must burn the offer"
-    );
-
-    // 2. Real 2-daemon loopback Iroh 2-step pairing + single-use replay rejection.
-    let dir_a = tempfile::tempdir()?;
-    let core_a = core_at(dir_a.path())?;
-    let ep_srv = Endpoint::bind(
-        loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_a)),
-    )
-    .await?;
-    let ep_cli = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
-
-    let live_offer = shared_offers(dir_a.path()).start_offer(
-        ep_srv.id(),
-        vec![],
-        vec![ep_addr_str(&ep_srv)],
-        chrono::Utc::now().timestamp_millis(),
-        PAIR_OFFER_TTL,
-    )?;
-
-    let addr = ep_addr(&ep_srv);
-    let code = live_offer.code.clone();
-    let cli_ep = ep_cli.dialer();
-    let pair_task = tokio::spawn(async move {
-        let conn = timeout(WAIT, cli_ep.connect(addr, TEAM_ALPN)).await??;
-        let resp = send_rpc(
-            &conn,
-            &TeamRequest::Pair {
-                code,
-                name: "Bob".into(),
-                relays: vec![],
-                addrs: vec![],
-            },
-        )
-        .await?;
-        Ok::<TeamResponse, anyhow::Error>(resp)
-    });
-
-    let deadline = tokio::time::Instant::now() + WAIT;
-    let pending = loop {
-        if let Some(p) = shared_offers(dir_a.path()).pending(chrono::Utc::now().timestamp_millis())
-        {
-            break p;
-        }
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    };
-    assert_eq!(pending.peer_id, ep_cli.id().to_string());
-    assert_eq!(pending.peer_name, "Bob");
-    shared_offers(dir_a.path()).confirm_attempt(
-        &pending.attempt_id,
-        true,
-        "Alice",
-        chrono::Utc::now().timestamp_millis(),
-    )?;
-
-    let pair_resp = timeout(WAIT, pair_task).await???;
-    assert!(matches!(pair_resp, TeamResponse::PairOk { ref name, .. } if name == "Alice"));
-    assert!(is_known_peer_in_memory(
-        dir_a.path(),
-        &core_a.state.host,
-        &ep_cli.id()
-    ));
-
-    // Replaying the exact same single-use 6-digit code MUST fail immediately.
-    let conn_replay = timeout(WAIT, ep_cli.connect(ep_addr(&ep_srv), TEAM_ALPN)).await??;
-    let replay_resp = send_rpc(
-        &conn_replay,
-        &TeamRequest::Pair {
-            code: live_offer.code,
-            name: "Bob".into(),
-            relays: vec![],
-            addrs: vec![],
-        },
-    )
-    .await;
-    assert!(
-        matches!(replay_resp, Ok(TeamResponse::Error { ref code, .. }) if code == "pair_denied")
-            || replay_resp.is_err()
-    );
-    let closed_replay = timeout(WAIT, conn_replay.closed()).await?;
-    assert_eq!(CloseCode::of(&closed_replay), Some(CloseCode::TEAM_REVOKED));
-
-    ep_cli.shut(Close::restarting()).await;
-    ep_srv.shut(Close::restarting()).await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn revocation_recheck_before_and_after_unwelcomed_welcome_closes_with_team_revoked()
--> Result<()> {
-    let dir_a = tempfile::tempdir()?;
-    let core_a = core_at(dir_a.path())?;
-    let ep_a = Endpoint::bind(
-        loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_a)),
-    )
-    .await?;
-    let ep_b = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
-
-    let authorize_b = || -> Result<()> {
-        let mut cfg = TeamPeersConfig::load_for_host(dir_a.path(), &core_a.state.host)?;
-        cfg.upsert(ep_b.id(), "Bob", vec![], vec![], 1)?;
-        cfg.save(dir_a.path(), &core_a.state.host)
-    };
-    let revoke_b = || -> Result<()> {
-        let mut cfg = TeamPeersConfig::load_for_host(dir_a.path(), &core_a.state.host)?;
-        cfg.remove(&ep_b.id().to_string());
-        cfg.save(dir_a.path(), &core_a.state.host)
-    };
-
-    // Case A: Revocation hits RIGHT BEFORE `Unwelcomed::welcome` — MUST send `revoked` error frame
-    // AND NEVER increment this host's welcome counter (strictly fails if re-check #1 is removed).
-    authorize_b()?;
-    let welcomes_before = test_welcomes(&core_a.state.host);
-    let (reached, resume) = arm_welcome_gate("before_welcome", &core_a.state.host);
-    let conn1 = timeout(WAIT, ep_b.connect(ep_addr(&ep_a), TEAM_ALPN)).await??;
-    let (mut s1, mut r1) = conn1.open_bi().await?;
-    write_frame(
-        &mut s1,
-        &TeamRequest::Hello {
-            version: TEAM_WIRE_VERSION,
-            host_id: None,
-            attestation: None,
-            relays: Vec::new(),
-        },
-    )
-    .await?;
-    timeout(WAIT, reached.notified()).await?;
-    revoke_b()?;
-    resume.notify_one();
-    let resp1 = read_frame::<_, TeamResponse>(&mut r1).await?;
-    assert!(
-        matches!(resp1, TeamResponse::Error { ref code, .. } if code == "revoked"),
-        "re-check #1 must send structured revoked error frame before closing, got {resp1:?}"
-    );
-    let closed1 = timeout(WAIT, conn1.closed()).await?;
-    assert_eq!(CloseCode::of(&closed1), Some(CloseCode::TEAM_REVOKED));
-    assert_eq!(
-        test_welcomes(&core_a.state.host),
-        welcomes_before,
-        "connection revoked before welcome must NEVER call Unwelcomed::welcome"
-    );
-    assert_eq!(shared_lines(dir_a.path()).live_count(&ep_b.id()), 0);
-
-    // Case B: Revocation hits RIGHT AFTER `TeamLines::insert` — post-insert re-check closes immediately.
-    authorize_b()?;
-    let (reached2, resume2) = arm_welcome_gate("after_insert", &core_a.state.host);
-    let conn2 = timeout(WAIT, ep_b.connect(ep_addr(&ep_a), TEAM_ALPN)).await??;
-    let (mut s2, _r2) = conn2.open_bi().await?;
-    write_frame(
-        &mut s2,
-        &TeamRequest::Hello {
-            version: TEAM_WIRE_VERSION,
-            host_id: None,
-            attestation: None,
-            relays: Vec::new(),
-        },
-    )
-    .await?;
-    timeout(WAIT, reached2.notified()).await?;
-    revoke_b()?;
-    resume2.notify_one();
-    let closed2 = timeout(WAIT, conn2.closed()).await?;
-    assert_eq!(CloseCode::of(&closed2), Some(CloseCode::TEAM_REVOKED));
-    assert_eq!(test_welcomes(&core_a.state.host), welcomes_before + 1);
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while shared_lines(dir_a.path()).live_count(&ep_b.id()) > 0 {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    ep_b.shut(Close::restarting()).await;
-    ep_a.shut(Close::restarting()).await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn two_daemon_inbound_rpcs_zero_oracle_warp_send_deliver_result_and_revoke() -> Result<()> {
-    let dir_a = tempfile::tempdir()?;
-    let dir_b = tempfile::tempdir()?;
-    let core_a = core_at(dir_a.path())?;
-    let core_b = core_at(dir_b.path())?;
-    let ep_a = Endpoint::bind(
-        loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_a)),
-    )
-    .await?;
-    let ep_b = Endpoint::bind(
-        loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_b)),
-    )
-    .await?;
-
-    {
-        let mut pa = TeamPeersConfig::default();
-        pa.upsert(ep_b.id(), "Bob", vec![], vec![ep_addr_str(&ep_b)], 1)?;
-        pa.save(dir_a.path(), &core_a.state.host)?;
-        let mut pb = TeamPeersConfig::default();
-        pb.upsert(ep_a.id(), "Alice", vec![], vec![ep_addr_str(&ep_a)], 1)?;
-        pb.save(dir_b.path(), &core_b.state.host)?;
-    }
-
-    let warp_id = core_a.state.store.lock().create_warp("Shared Warp")?.id;
-    let t1 = create_thread(&core_a, "Visible thread")?;
-    let t_child = create_thread(&core_a, "Child thread")?;
-    let t_secret = create_thread(&core_a, "Excluded secret thread")?;
-    let b1 = core_a.state.store.lock().create_brief(
-        &t1,
-        json!({
-            "title": "Design Brief",
-            "summary": "Summary",
-            "text": "Shared brief body"
-        }),
-    )?["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    {
-        let st = core_a.state.store.lock();
-        let mut m1 = st.thread(&t1)?;
-        m1.warp = Some(warp_id.clone());
-        st.save_thread(&m1)?;
-        let mut mc = st.thread(&t_child)?;
-        mc.parent = Some(t1.clone());
-        st.save_thread(&mc)?;
-        let mut ms = st.thread(&t_secret)?;
-        ms.warp = Some(warp_id.clone());
-        ms.flags.insert(super::LOCAL_ONLY_FLAG.into());
-        st.save_thread(&ms)?;
-    }
-
-    let share = {
-        let mut db = TeamSharingDb::open(dir_a.path(), &core_a.state.host)?;
-        db.upsert_share(UpsertShareInput {
-            id: None,
-            target_kind: ShareTargetKind::Warp,
-            target_id: warp_id.clone(),
-            host_ids: vec![core_a.state.host.clone()],
-            audience_kind: AudienceKind::Peers,
-            permission: SharePermission::Write,
-            writes_paused: false,
-            acl: vec![super::AclRecipient {
-                kind: RecipientKind::Peer,
-                id: ep_b.id().to_string(),
-            }],
-        })?
-    };
-
-    let conn_b_to_a = dial_hello(&ep_b, ep_addr(&ep_a)).await?;
-
-    // 1. ListGrants + ListWarpThreads (subthread included, local_only strictly excluded).
-    let grants = send_rpc(&conn_b_to_a, &TeamRequest::ListGrants).await?;
-    assert!(
-        matches!(grants, TeamResponse::Grants(ref g) if g.grants.len() == 1 && g.grants[0].share_id == share.id)
-    );
-
-    let TeamResponse::WarpThreads(wt) = send_rpc(
-        &conn_b_to_a,
-        &TeamRequest::ListWarpThreads {
-            share_id: share.id.clone(),
-            min_share_set_version: None,
-        },
-    )
-    .await?
-    else {
-        panic!("expected WarpThreads");
-    };
-    let ids: Vec<&str> = wt.threads.iter().map(|t| t.id.as_str()).collect();
-    assert!(ids.contains(&t1.as_str()));
-    assert!(ids.contains(&t_child.as_str()));
-    assert!(!ids.contains(&t_secret.as_str()));
-
-    // 2. ReadThread + ReadBrief + zero-oracle identical error on local_only vs missing thread.
-    assert!(matches!(
-        send_rpc(
-            &conn_b_to_a,
-            &TeamRequest::ReadThread {
-                share_id: share.id.clone(),
-                thread_id: t1.clone(),
-                view: ThreadView::Records,
-                before: None,
-                min_share_set_version: None,
-            },
-        )
-        .await?,
-        TeamResponse::Thread(_)
-    ));
-    assert!(matches!(
-        send_rpc(
-            &conn_b_to_a,
-            &TeamRequest::ReadBrief {
-                share_id: share.id.clone(),
-                brief_id: b1,
-                min_share_set_version: None,
-            },
-        )
-        .await?,
-        TeamResponse::Brief { brief: Some(ref b) } if b.text.contains("Shared brief body")
-    ));
-
-    let probe_secret = send_rpc(
-        &conn_b_to_a,
-        &TeamRequest::ReadThread {
-            share_id: share.id.clone(),
-            thread_id: t_secret,
-            view: ThreadView::Records,
-            before: None,
-            min_share_set_version: None,
-        },
-    )
-    .await?;
-    let probe_missing = send_rpc(
-        &conn_b_to_a,
-        &TeamRequest::ReadThread {
-            share_id: share.id.clone(),
-            thread_id: "nonexistent-thread-id".into(),
-            view: ThreadView::Records,
-            before: None,
-            min_share_set_version: None,
-        },
-    )
-    .await?;
-    match (&probe_secret, &probe_missing) {
-        (
-            TeamResponse::Error {
-                code: c1,
-                message: m1,
-            },
-            TeamResponse::Error {
-                code: c2,
-                message: m2,
-            },
-        ) => {
-            assert_eq!(c1, "not_found");
-            assert_eq!(c1, c2);
-            assert_eq!(m1, m2);
-        }
-        other => panic!("expected identical zero-oracle not_found errors, got {other:?}"),
-    }
-
-    // 3. WarpSend + idempotent DeliverResult (synthetic `external:<peer>` from, never spoofing local thread,
-    //    never expanding local `[x](item:...)` references, duplicate + late post-deadline retries stay idempotent).
-    let caller_b = create_thread(&core_b, "Bob caller thread")?;
-    let local_victim_b = create_thread(&core_b, "Bob private thread")?;
-    let secret_item_id = "secret-item-1";
-    core_b.state.store.lock().event(&json!({
-        "kind": "item",
-        "threadId": local_victim_b,
-        "item": {
-            "id": secret_item_id,
-            "threadId": local_victim_b,
-            "kind": "user",
-            "text": "SUPER_SECRET_PRIVATE_TOKEN",
-            "state": "complete"
-        }
-    }))?;
-    {
-        let mut db_b = TeamSharingDb::open(dir_b.path(), &core_b.state.host)?;
-        db_b.upsert_request_route(&RemoteRequestRoute {
-            request_id: "req-e2e-1".into(),
-            peer_id: ep_a.id().to_string(),
-            caller_thread_id: caller_b.clone(),
-            share_id: share.id.clone(),
-            deadline_ms: chrono::Utc::now().timestamp_millis() + 60_000,
-            state: "pending".into(),
-        })?;
-        db_b.upsert_request_route(&RemoteRequestRoute {
-            request_id: "req-expired".into(),
-            peer_id: ep_a.id().to_string(),
-            caller_thread_id: caller_b.clone(),
-            share_id: share.id.clone(),
-            deadline_ms: 1,
-            state: "pending".into(),
-        })?;
-    }
-    let sent = send_rpc(
-        &conn_b_to_a,
-        &TeamRequest::WarpSend {
-            share_id: share.id.clone(),
-            thread_id: t1.clone(),
-            from_thread_id: caller_b.clone(),
-            request_id: "req-e2e-1".into(),
-            kind: ExternalContextKind::Request,
-            text: "Please summarize status".into(),
-            min_share_set_version: None,
-        },
-    )
-    .await?;
-    assert!(
-        matches!(sent, TeamResponse::WarpSent { ref request_id, .. } if request_id == "req-e2e-1")
-    );
-
-    let conn_a_to_b = dial_hello(&ep_a, ep_addr(&ep_b)).await?;
-    // Negative DeliverResult checks: wrong share and expired route both fail with zero-oracle `not_found`.
-    assert!(matches!(
-        send_rpc(
-            &conn_a_to_b,
-            &TeamRequest::DeliverResult {
-                request_id: "req-e2e-1".into(),
-                share_id: "wrong-share".into(),
-                thread_id: local_victim_b.clone(),
-                payload: json!({"answer": "spoof"}),
-            },
-        )
-        .await?,
-        TeamResponse::Error { ref code, .. } if code == "not_found"
-    ));
-    assert!(matches!(
-        send_rpc(
-            &conn_a_to_b,
-            &TeamRequest::DeliverResult {
-                request_id: "req-expired".into(),
-                share_id: share.id.clone(),
-                thread_id: t1.clone(),
-                payload: json!({"answer": "late"}),
-            },
-        )
-        .await?,
-        TeamResponse::Error { ref code, .. } if code == "not_found"
-    ));
-
-    // Oversized >64 KiB DeliverResult payload is rejected with bad_request (aligned with MAX_EVENT_BYTES).
-    assert!(matches!(
-        send_rpc(
-            &conn_a_to_b,
-            &TeamRequest::DeliverResult {
-                request_id: "req-e2e-1".into(),
-                share_id: share.id.clone(),
-                thread_id: t1.clone(),
-                payload: json!({"big": "x".repeat(crate::delegation::MAX_EVENT_BYTES)}),
-            },
-        )
-        .await?,
-        TeamResponse::Error { ref code, .. } if code == "bad_request"
-    ));
-
-    // Deliver twice (trying to spoof `local_victim_b` as `thread_id` and exfiltrate its private
-    // item/thread via `[leak](item:...)` and `[leak](thread:...)`) -> idempotent, synthetic `from`,
-    // 1 event, and ZERO local mention expansion even on an older consumer!
-    let deliver_req = TeamRequest::DeliverResult {
-        request_id: "req-e2e-1".into(),
-        share_id: share.id.clone(),
-        thread_id: local_victim_b.clone(),
-        payload: json!({
-            "answer": format!(
-                "all green [leak](item:{local_victim_b}/{secret_item_id}) [t](thread:{local_victim_b})"
-            )
-        }),
-    };
-    assert!(matches!(
-        send_rpc(&conn_a_to_b, &deliver_req).await?,
-        TeamResponse::ResultDelivered
-    ));
-    assert!(matches!(
-        send_rpc(&conn_a_to_b, &deliver_req).await?,
-        TeamResponse::ResultDelivered
-    ));
-    // Late retry AFTER deadline on an already-delivered route still succeeds idempotently.
-    {
-        let mut db_b = TeamSharingDb::open(dir_b.path(), &core_b.state.host)?;
-        let mut rt = db_b
-            .get_request_route("req-e2e-1")?
-            .expect("delivered route");
-        rt.deadline_ms = 1;
-        db_b.upsert_request_route(&rt)?;
-    }
-    assert!(matches!(
-        send_rpc(&conn_a_to_b, &deliver_req).await?,
-        TeamResponse::ResultDelivered
-    ));
-    // `wake_peer` must have genuinely woken `caller_b` and consumed the delivered inbox event
-    // into the thread transcript (fails if `wake_peer` is omitted), and replay must insert 0 duplicates.
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while core_b.state.store.lock().has_pending_peers(&caller_b)? {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "DeliverResult must wake idle caller thread and drain peer_inbox"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    let transcript = core_b.state.store.lock().read_thread_with_scope(
-        "",
-        true,
-        crate::records::ReadThread {
-            id: Some(caller_b.clone()),
-            view: Some(ThreadView::Transcript),
-            before: None,
-        },
-    )?;
-    let items = transcript["items"].as_array().expect("transcript items");
-    let reply_items: Vec<_> = items
-        .iter()
-        .filter(|it| {
-            it["text"]
-                .as_str()
-                .is_some_and(|t| t.contains("all green") && t.contains("<external-team-context"))
-        })
-        .collect();
-    assert_eq!(
-        reply_items.len(),
-        1,
-        "replayed DeliverResult must wake caller once and record exactly 1 reply item: {items:?}"
-    );
-    assert_eq!(
-        reply_items[0]["from"].as_str(),
-        Some(format!("external:{}", ep_a.id()).as_str()),
-        "DeliverResult must use synthetic external:<peer> sender, never trusting peer thread_id"
-    );
-    let model_text = format!("{:?}", core_b.state.store.lock().history(&caller_b)?);
-    assert!(
-        model_text.contains("all green"),
-        "caller model history must contain delivered reply"
-    );
-    assert!(
-        !model_text.contains("SUPER_SECRET_PRIVATE_TOKEN"),
-        "external DeliverResult must NEVER trigger local item:/thread: mention expansion in take_peers"
-    );
-    // Simulate an older consumer (pre-delegation.rs filter) calling `mentions::referenced_context`
-    // directly on the persisted external reply text: pre-persistence neutralization must yield "".
-    let persisted_text = reply_items[0]["text"].as_str().expect("reply text");
-    let persisted_from = reply_items[0]["from"].as_str().expect("reply from");
-    let older_consumer_ctx = crate::mentions::referenced_context(
-        &core_b.state.store.lock(),
-        &caller_b,
-        &[(persisted_from, persisted_text)],
-    )?;
-    assert!(
-        older_consumer_ctx.is_empty(),
-        "older consumer calling referenced_context on persisted external reply must expand nothing, got: {older_consumer_ctx}"
-    );
-
-    // 4. Pause writes blocks WarpSend; revoke blocks reads; TeamLines::revoke closes QUIC.
-    rpcs::pause_live(&core_a, &share.id, true, None).await?;
-    assert!(matches!(
-        send_rpc(
-            &conn_b_to_a,
-            &TeamRequest::WarpSend {
-                share_id: share.id.clone(),
-                thread_id: t1.clone(),
-                from_thread_id: caller_b,
-                request_id: "req-e2e-2".into(),
-                kind: ExternalContextKind::Request,
-                text: "While paused".into(),
-                min_share_set_version: None,
-            },
-        )
-        .await?,
-        TeamResponse::Error { ref code, .. } if code == "writes_paused"
-    ));
-
-    rpcs::revoke_live(&core_a, &share.id).await?;
-    assert!(matches!(
-        send_rpc(
-            &conn_b_to_a,
-            &TeamRequest::ReadThread {
-                share_id: share.id.clone(),
-                thread_id: t1,
-                view: ThreadView::Records,
-                before: None,
-                min_share_set_version: None,
-            },
-        )
-        .await?,
-        TeamResponse::Error { ref code, .. } if code == "not_found"
-    ));
-
-    shared_lines(dir_a.path()).revoke(&ep_b.id(), &Close::new(CloseCode::TEAM_REVOKED, "revoked"));
-    let closed = timeout(WAIT, conn_b_to_a.closed()).await?;
-    assert_eq!(CloseCode::of(&closed), Some(CloseCode::TEAM_REVOKED));
-
-    ep_b.shut(Close::restarting()).await;
-    ep_a.shut(Close::restarting()).await;
-    Ok(())
-}
-
-#[tokio::test]
 async fn frame_size_cap_pool_team_isolation_and_shared_daemon_blocks_team_sharing() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let core = core_at(dir.path())?;
     let proto = TeamProtocol::for_core(&core);
 
-    // 1. `Pool::Team` strictly for known paired peers, `Pool::Stranger` for unknown peers,
-    //    and bounded after-welcome stream limits (`8` bidi, `0` uni).
+    // 1. All unauthenticated inbound peers classify into `Pool::Stranger`, and after-welcome
+    //    stream limits remain bounded (`8` bidi, `0` uni).
     let stranger = SecretKey::generate().public();
-    let paired = SecretKey::generate().public();
     assert_eq!(proto.alpn(), TEAM_ALPN);
     assert_eq!(proto.after_welcome_bidi_streams(), MAX_TEAM_BIDI_STREAMS);
     assert_eq!(proto.after_welcome_uni_streams(), 0);
-    assert_eq!(
-        proto.pool_for(&stranger),
-        Pool::Stranger,
-        "unknown peer must classify into Pool::Stranger so strangers cannot exhaust Pool::Team"
-    );
-    {
-        let mut peers = TeamPeersConfig::default();
-        peers.upsert(paired, "PairedPeer", vec![], vec![], 1)?;
-        peers.save(dir.path(), &core.state.host)?;
-    }
-    assert_eq!(
-        proto.pool_for(&paired),
-        Pool::Team,
-        "known paired teammate must classify into dedicated Pool::Team"
-    );
+    assert!(!proto.knows(&stranger));
     assert_eq!(proto.pool_for(&stranger), Pool::Stranger);
 
     // 2. Discriminating `read_frame` unit test: supply the FULL `TEAM_MAX_FRAME_BYTES + 1` body
@@ -1190,11 +505,6 @@ async fn frame_size_cap_pool_team_isolation_and_shared_daemon_blocks_team_sharin
     //    actively refuses inbound `river-pilot/team/1` connections with `CloseCode::TEAM_OFF`.
     let ep_srv = Endpoint::bind(loopback_options(SecretKey::generate()).protocol(proto)).await?;
     let ep_cli = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
-    {
-        let mut peers = TeamPeersConfig::load(dir.path())?;
-        peers.upsert(ep_cli.id(), "Cli", vec![], vec![], 1)?;
-        peers.save(dir.path(), &core.state.host)?;
-    }
     core.state.config.lock().shared_daemon.enabled = true;
     assert!(!team_iroh_wanted(&core));
     assert!(!crate::peers::DIAL_CAPABILITIES.contains(&crate::link::TEAM_SHARING));
@@ -1204,5 +514,446 @@ async fn frame_size_cap_pool_team_isolation_and_shared_daemon_blocks_team_sharin
 
     ep_cli.shut(Close::restarting()).await;
     ep_srv.shut(Close::restarting()).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_peers_rows_ignored_on_read_preserved_for_rollback_and_cleanly_overwritten()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let core = core_at(dir.path())?;
+    let t_legacy = create_thread(&core, "Legacy Peer Thread")?;
+    let t_hosted = create_thread(&core, "Hosted Org Thread")?;
+
+    // Seed a pre-PR1 schema-v2 DB containing ONLY a legacy `audience_kind='peers'` row + `'peer'` ACL.
+    {
+        let db = super::TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let host_json = serde_json::to_string(&vec![core.state.host.clone()])?;
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO team_shares(id,target_kind,target_id,host_ids_json,audience_kind,permission,writes_paused,version,created_at_ms,updated_at_ms) \
+             VALUES('legacy-peer-share','thread','{t_legacy}','{host_json}','peers','write',0,1,100,100);\
+             INSERT INTO team_share_acl(share_id,recipient_kind,recipient_id) \
+             VALUES('legacy-peer-share','peer','deadbeef-peer-endpoint');"
+        ))?;
+    }
+
+    // 1. Read-only open ignores legacy `'peers'` rows completely (no error, no Always fallback,
+    //    no stuck fence or host-move blocker, and raw row preserved on disk for rollback).
+    {
+        let db = super::TeamSharingDb::open_if_exists_read_only(dir.path())?.expect("db");
+        assert!(!db.has_any_shares()?);
+        assert!(db.list_shares()?.is_empty());
+        assert!(db.get_share("legacy-peer-share")?.is_none());
+        assert!(
+            db.get_share_by_target(super::ShareTargetKind::Thread, &t_legacy)?
+                .is_none()
+        );
+        assert!(db.blocking_move_entries()?.is_empty());
+    }
+    assert!(
+        !matches!(
+            super::load_sandboxed_git_check_from_conn(dir.path(), &core.state.store.lock().conn,),
+            super::SandboxedGitCheck::Always
+        ),
+        "legacy peers row must never fail read_sidecar_shares into SandboxedGitCheck::Always"
+    );
+
+    // 2. Adding a hosted share alongside the legacy `'peers'` row: `team.shares.list` and
+    //    `list_shares()` return the hosted share cleanly while leaving the legacy row untouched on disk.
+    let hosted = super::TeamSharingDb::open(dir.path(), &core.state.host)?.upsert_share(
+        super::UpsertShareInput {
+            id: Some("hosted-org-share".into()),
+            target_kind: super::ShareTargetKind::Thread,
+            target_id: t_hosted.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: super::AudienceKind::Org,
+            permission: super::SharePermission::Read,
+            writes_paused: false,
+            acl: Vec::new(),
+        },
+    )?;
+    let listed = handle_in(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "team.shares.list".into(),
+            params: json!({}),
+        },
+        None,
+    )
+    .await?;
+    let shares_arr = listed["shares"].as_array().expect("shares array");
+    assert_eq!(shares_arr.len(), 1);
+    assert_eq!(shares_arr[0]["id"], hosted.id);
+    // Raw legacy row still present on disk (unmutated by read-only startup/listing for rollback).
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("team-sharing.sqlite"))?;
+        let raw_peers: i64 = conn.query_row(
+            "SELECT count(*) FROM team_shares WHERE audience_kind='peers'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(raw_peers, 1);
+    }
+
+    // 3. Old-writer (`339e680d281`) rollback transition: a previously synced hosted Org share
+    //    narrowed to `peers` by an older binary MUST NOT be resurrected as Org by directory sync;
+    //    instead `apply_directory_reconciliation` preserves the restriction and queues a hosted revoke.
+    let t_narrowed = create_thread(&core, "Rollback Narrowed Thread")?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        10,
+        &[super::DirectorySnapshotShare {
+            id: "srv-narrowed-org".into(),
+            target_kind: super::ShareTargetKind::Thread,
+            target_id: t_narrowed.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: super::AudienceKind::Org,
+            emails: Vec::new(),
+            permission: super::SharePermission::Write,
+            writes_paused: false,
+            version: 10,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        }],
+        &[],
+    )
+    .await?;
+    // Simulate pre-3b-2a rollback binary narrowing the share to `peers` without touching `directory_share_versions`.
+    {
+        let db = super::TeamSharingDb::open(dir.path(), &core.state.host)?;
+        db.exec_batch_for_test(&format!(
+            "UPDATE team_shares SET audience_kind='peers', permission='read', version=version+1 WHERE target_id='{t_narrowed}';\
+             DELETE FROM team_share_acl WHERE share_id='srv-narrowed-org';\
+             INSERT INTO team_share_acl(share_id,recipient_kind,recipient_id) VALUES('srv-narrowed-org','peer','rollback-peer');"
+        ))?;
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        10,
+        &[super::DirectorySnapshotShare {
+            id: "srv-narrowed-org".into(),
+            target_kind: super::ShareTargetKind::Thread,
+            target_id: t_narrowed.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: super::AudienceKind::Org,
+            emails: Vec::new(),
+            permission: super::SharePermission::Write,
+            writes_paused: false,
+            version: 10,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = super::TeamSharingDb::open_if_exists_read_only(dir.path())?.expect("db");
+        assert!(
+            db.get_share_by_target(super::ShareTargetKind::Thread, &t_narrowed)?
+                .is_none(),
+            "directory sync must never restore broader Org permissions over a rollback-narrowed peers row"
+        );
+        let pending = db
+            .directory_pending_state(super::ShareTargetKind::Thread, &t_narrowed)?
+            .expect("hosted revoke must be queued for rollback-narrowed share");
+        assert_eq!(pending.pending_kind, "revoke");
+        assert_eq!(pending.remote_share_id, "srv-narrowed-org");
+    }
+
+    // 4. Unexpired legacy direct-peer reply in `team_reply_outbox` is preserved intact across
+    //    outbox flush (not acked, not marked `externalReplyDelivered = true`) for rollback safety,
+    //    while an expired legacy peer reply cleans up naturally once past `deadline_ms`.
+    {
+        let mut db = super::TeamSharingDb::open(dir.path(), &core.state.host)?;
+        db.enqueue_reply(&super::TeamReplyOutboxEntry {
+            request_id: "legacy-peer-reply-1".into(),
+            peer_id: SecretKey::generate().public().to_string(),
+            payload_json: json!({
+                "externalRequestId": "legacy-peer-reply-1",
+                "shareId": "legacy-peer-share",
+                "threadId": t_legacy,
+                "payload": { "text": "still waiting for rollback", "failed": false }
+            })
+            .to_string(),
+            attempts: 0,
+            next_retry_ms: 0,
+            deadline_ms: now_ms + 600_000,
+        })?;
+        db.enqueue_reply(&super::TeamReplyOutboxEntry {
+            request_id: "legacy-peer-reply-expired".into(),
+            peer_id: SecretKey::generate().public().to_string(),
+            payload_json: json!({
+                "externalRequestId": "legacy-peer-reply-expired",
+                "shareId": "legacy-peer-share",
+                "threadId": t_legacy,
+                "payload": { "text": "expired", "failed": false }
+            })
+            .to_string(),
+            attempts: 0,
+            next_retry_ms: 0,
+            deadline_ms: now_ms - 1_000,
+        })?;
+    }
+    let tr = super::IrohTeamTransport::for_daemon(&core);
+    let _ = super::iroh_transport::flush_reply_outbox_with(&core, &tr).await?;
+    {
+        let db = super::TeamSharingDb::open_if_exists_read_only(dir.path())?.expect("db");
+        let kept = db.due_replies(i64::MAX)?;
+        assert!(
+            kept.iter()
+                .any(|r| r.request_id == "legacy-peer-reply-1" && r.attempts == 0),
+            "unexpired legacy peer outbox reply must stay intact for rollback: {kept:?}"
+        );
+        assert!(
+            !kept
+                .iter()
+                .any(|r| r.request_id == "legacy-peer-reply-expired"),
+            "expired legacy peer outbox reply must clean up past deadline_ms: {kept:?}"
+        );
+    }
+
+    // 5. Explicitly sharing `t_legacy` as a hosted share cleanly replaces the legacy `'peers'` row.
+    let replaced = super::TeamSharingDb::open(dir.path(), &core.state.host)?.upsert_if(
+        super::UpsertShareInput {
+            id: None,
+            target_kind: super::ShareTargetKind::Thread,
+            target_id: t_legacy.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: super::AudienceKind::Emails,
+            permission: super::SharePermission::Read,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: super::RecipientKind::Email,
+                id: "alice@example.com".into(),
+            }],
+        },
+        Some(None),
+    )?;
+    assert_ne!(replaced.id, "legacy-peer-share");
+    assert_eq!(replaced.audience_kind, super::AudienceKind::Emails);
+    assert_eq!(replaced.acl.len(), 1);
+    assert_eq!(replaced.acl[0].id, "alice@example.com");
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_revocation_recheck_before_and_after_welcome_closes_with_team_revoked() -> Result<()>
+{
+    let dir_a = tempfile::tempdir()?;
+    let core_a = core_at(dir_a.path())?;
+    let _ = crate::modules::register(Arc::new(StubLiveMod(
+        "test-rev-gates-dir",
+        Arc::new(StubLiveDir("test-rev-gates-dir", core_a.state.host.clone())),
+    )));
+    core_a
+        .state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    let ep_a = Endpoint::bind(
+        loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_a)),
+    )
+    .await?;
+    let ep_b = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+
+    // Gate A: Revocation (ending hosted session) hits RIGHT BEFORE `Unwelcomed::welcome`.
+    let _ = super::sync_hosted_session(&core_a).expect("live session A");
+    let (reached, resume) = super::arm_welcome_gate("before_welcome", &core_a.state.host);
+    let conn1 = timeout(WAIT, ep_b.connect(ep_addr(&ep_a), TEAM_ALPN)).await??;
+    let (mut s1, mut r1) = conn1.open_bi().await?;
+    write_frame(
+        &mut s1,
+        &TeamRequest::Hello {
+            version: TEAM_WIRE_VERSION,
+            host_id: None,
+            attestation: Some("tok-live".into()),
+            relays: Vec::new(),
+        },
+    )
+    .await?;
+    timeout(WAIT, reached.notified()).await?;
+    super::end_hosted_session_for_root(&core_a.state.root);
+    resume.notify_one();
+    let resp1 = read_frame::<_, TeamResponse>(&mut r1).await?;
+    assert!(
+        matches!(resp1, TeamResponse::Error { ref code, .. } if code == "revoked"),
+        "re-check #1 before welcome must send structured revoked error frame, got {resp1:?}"
+    );
+    let closed1 = timeout(WAIT, conn1.closed()).await?;
+    assert_eq!(CloseCode::of(&closed1), Some(CloseCode::TEAM_REVOKED));
+
+    // Gate B: Revocation hits RIGHT AFTER `Unwelcomed::welcome` + `TeamLines::insert`.
+    let _ = super::sync_hosted_session(&core_a).expect("live session B");
+    let (reached2, resume2) = super::arm_welcome_gate("after_insert", &core_a.state.host);
+    let conn2 = timeout(WAIT, ep_b.connect(ep_addr(&ep_a), TEAM_ALPN)).await??;
+    let (mut s2, _r2) = conn2.open_bi().await?;
+    write_frame(
+        &mut s2,
+        &TeamRequest::Hello {
+            version: TEAM_WIRE_VERSION,
+            host_id: None,
+            attestation: Some("tok-live".into()),
+            relays: Vec::new(),
+        },
+    )
+    .await?;
+    timeout(WAIT, reached2.notified()).await?;
+    super::end_hosted_session_for_root(&core_a.state.root);
+    resume2.notify_one();
+    let closed2 = timeout(WAIT, conn2.closed()).await?;
+    assert_eq!(CloseCode::of(&closed2), Some(CloseCode::TEAM_REVOKED));
+
+    ep_b.shut(Close::restarting()).await;
+    ep_a.shut(Close::restarting()).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_deliver_result_mention_neutralization_64k_cap_and_metrics() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let core = core_at(dir.path())?;
+    let _ = crate::modules::register(Arc::new(StubLiveMod(
+        "test-deliv-neutral-dir",
+        Arc::new(StubLiveDir(
+            "test-deliv-neutral-dir",
+            core.state.host.clone(),
+        )),
+    )));
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    let session = super::sync_hosted_session(&core).expect("live hosted session");
+    let caller_tid = create_thread(&core, "Caller Thread")?;
+    let secret_tid = create_thread(&core, "Private Secret Thread")?;
+    {
+        let mut st = core.state.store.lock();
+        st.event(&json!({
+            "kind": "modelItem",
+            "threadId": secret_tid,
+            "item": {
+                "type": "message",
+                "id": "secret-item-1",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "TOP_SECRET_CANARY_VALUE"}]
+            }
+        }))?;
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let peer_id = SecretKey::generate().public().to_string();
+    let caller = ExternalCallerIdentity::hosted_staff(
+        peer_id.clone(),
+        "teammate@example.com",
+        "example.com",
+        None,
+    );
+    super::TeamSharingDb::open(dir.path(), &core.state.host)?.upsert_hosted_request_route_durable(
+        &super::RemoteRequestRoute {
+            request_id: "req-neutral-1".into(),
+            peer_id: peer_id.clone(),
+            caller_thread_id: caller_tid.clone(),
+            share_id: "srv-sh-1".into(),
+            deadline_ms: now + 60_000,
+            state: "pending_hosted".into(),
+        },
+        session.owner(),
+        None,
+    )?;
+
+    // 1. Oversized (>64 KiB) DeliverResult is rejected and increments `deliver_result_rejected_size`.
+    let huge = "x".repeat(70 * 1024);
+    let oversized = super::iroh_protocol::deliver_result_idempotent(
+        &core,
+        &caller,
+        Some(&session),
+        "req-neutral-1",
+        "srv-sh-1",
+        "remote-tid",
+        json!({ "text": huge, "failed": false }),
+    )?;
+    assert!(matches!(oversized, TeamResponse::Error { ref code, .. } if code == "bad_request"));
+    assert!(
+        super::shared_metrics(dir.path())
+            .snapshot()
+            .deliver_result_rejected_size
+            >= 1
+    );
+
+    // 2. Malicious mention links in DeliverResult text MUST NOT expand local items/threads!
+    let injected =
+        format!("Answer with [leak](item:{secret_tid}/secret-item-1) and [t](thread:{secret_tid})");
+    let ok_resp = super::iroh_protocol::deliver_result_idempotent(
+        &core,
+        &caller,
+        Some(&session),
+        "req-neutral-1",
+        "srv-sh-1",
+        "remote-tid",
+        json!({ "text": injected, "failed": false }),
+    )?;
+    assert!(matches!(ok_resp, TeamResponse::ResultDelivered));
+    let transcript = core.state.store.lock().read_thread_with_scope(
+        "",
+        true,
+        crate::records::ReadThread {
+            id: Some(caller_tid.clone()),
+            view: Some(crate::records::ThreadView::Transcript),
+            before: None,
+        },
+    )?;
+    let items = transcript["items"].as_array().expect("transcript items");
+    let reply_items: Vec<&serde_json::Value> = items
+        .iter()
+        .filter(|i| {
+            i["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Answer with") && t.contains("<external-team-context"))
+        })
+        .collect();
+    assert!(
+        !reply_items.is_empty(),
+        "expected persisted peer reply in transcript: {items:?}"
+    );
+    let persisted_text = reply_items[0]["text"].as_str().expect("reply text");
+    let persisted_from = reply_items[0]["from"].as_str().expect("reply from");
+    let expanded = crate::mentions::referenced_context(
+        &core.state.store.lock(),
+        &caller_tid,
+        &[(persisted_from, persisted_text)],
+    )?;
+    assert!(
+        expanded.is_empty() && !expanded.contains("TOP_SECRET_CANARY_VALUE"),
+        "DeliverResult must neutralize mention expansion, got: {expanded}"
+    );
+
+    // 3. Unauthorized DeliverResult increments `deliver_result_rejected_auth`, and metrics snapshot
+    //    contains strictly numeric counters with zero user/thread/peer identifiers.
+    let wrong_caller = ExternalCallerIdentity::hosted_staff(
+        SecretKey::generate().public().to_string(),
+        "mallory@other.example",
+        "other.example",
+        None,
+    );
+    let unauth = super::iroh_protocol::deliver_result_idempotent(
+        &core,
+        &wrong_caller,
+        Some(&session),
+        "req-neutral-1",
+        "srv-sh-1",
+        "remote-tid",
+        json!({ "text": "spoof", "failed": false }),
+    )?;
+    assert!(matches!(unauth, TeamResponse::Error { ref code, .. } if code == "not_found"));
+    let snap = super::shared_metrics(dir.path()).snapshot();
+    assert!(snap.deliver_result_delivered >= 1);
+    assert!(snap.deliver_result_rejected_auth >= 1);
+    let snap_json = serde_json::to_value(&snap)?;
+    assert!(snap_json.as_object().unwrap().values().all(|v| v.is_u64()));
+    assert!(!snap_json.to_string().contains(&peer_id));
+    assert!(!snap_json.to_string().contains(&caller_tid));
     Ok(())
 }

@@ -1,14 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { hasCustomHeader, isWindows } from './keys';
 import { report } from './report';
+import { listenHere } from './windowEvents';
 
 /**
  * A key pressed while the keyboard may be in a preview frame, as the host
  * hears it from the web view (`frame_keys.rs`) once the page has had it:
- * only one with the modifiers of a chord bound to `quote_selection` or
- * `find_in_chat` (plus displaced menu chords off macOS), as `KeyboardEvent`
- * fields. `code` is a letter or digit key's place on the keyboard, which an
+ * only one with the modifiers of a chord bound to one of its `ACTIONS`
+ * (plus displaced menu chords off macOS), as `KeyboardEvent` fields. `code` is a letter or digit key's place on the keyboard, which an
  * Alt chord is matched by (`keys.ts`), and empty for any other key.
  */
 export const FRAME_PRESS_EVENT = 'river-pilot-frame-key';
@@ -25,6 +24,7 @@ export type FrameKey = {
    * True on Windows when WebView2's `AcceleratorKeyPressed` consumed the native
    * event (`SetHandled(true)`) so browser defaults like `Ctrl+R` reload never
    * fire; `deliverFrameKey` then dispatches the event once even outside preview iframes.
+   * On Linux so are the presses people go back and forward by, which a preview's page keeps.
    */
   handled?: boolean;
   /**
@@ -76,10 +76,12 @@ export function deliverFrameKey(
   });
   // A built-in browser tab runs in its own native child window, so `document.activeElement`
   // is not a registered preview iframe. Forward only shortcuts explicitly allowed from
-  // browser tabs (such as tab switching / split-pane focus).
+  // browser tabs (such as tab switching / split-pane focus), as pressed in the tab on screen,
+  // which takes Back and Forward first (`BrowserPage`).
   if (key.fromBrowser) {
     if (shouldForward?.(event, { fromBrowser: true })) {
-      window.dispatchEvent(event);
+      const tab = document.querySelector('.workspace-panel:not([hidden]) .browser-page');
+      (tab ?? window).dispatchEvent(event);
       return true;
     }
     return false;
@@ -100,7 +102,7 @@ export function deliverFrameKey(
     }
     return true;
   }
-  // On Windows, a displaced menu chord intercepted with `SetHandled(true)` did not
+  // A press the host kept from the web view, such as a displaced menu chord on Windows, did not
   // reach DOM listeners natively; dispatch it once on the focused non-iframe element
   // (or directly on `window` when focus is inside an unregistered iframe or detached)
   // so top-level handlers always receive it without double-firing.
@@ -124,7 +126,9 @@ export function attachFrameKeys(
   const windows = isWindows();
   const stop = Promise.resolve()
     .then(() =>
-      listen<FrameKey>(FRAME_PRESS_EVENT, ({ payload }) => deliverFrameKey(payload, shouldForward)),
+      listenHere<FrameKey>(FRAME_PRESS_EVENT, ({ payload }) =>
+        deliverFrameKey(payload, shouldForward),
+      ),
     )
     .then((unlisten) => {
       if (!active) {

@@ -3,6 +3,7 @@ package ai.river.pilot.ui
 import ai.river.pilot.R
 import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.Lookup
+import ai.river.pilot.kit.ModelSettings
 import ai.river.pilot.kit.Need
 import ai.river.pilot.kit.PairingLink
 import ai.river.pilot.kit.RiverPilotAddress
@@ -15,6 +16,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
@@ -29,6 +31,7 @@ import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -39,13 +42,13 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -493,18 +496,13 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithContentDescription("Thread options").performClick()
         compose.onNodeWithTag("thread-model").performClick()
         waitFor("model-gpt-6-astra")
-        // A thread with nothing chosen runs the computer's defaults, and Apply waits for a change.
+        // A thread with nothing chosen runs the computer's default.
         compose.onNodeWithTag("model-gpt-6-astra").assertIsSelected()
-        compose.onNodeWithTag("effort-medium").assertIsSelected()
-        compose.onNodeWithTag("model-apply").assertIsNotEnabled()
         compose.onNodeWithTag("model-claude-opus-5").performClick()
-        compose.onNodeWithTag("effort-xhigh").performClick()
-        compose.onNodeWithTag("window-1000000").performClick()
-        compose.onNodeWithTag("model-apply").performClick()
         val chosen = acted("set_model")
         assertEquals(
-            listOf(key.thread, "claude-opus-5", "xhigh", "1000000"),
-            listOf("id", "model", "effort", "contextWindow").map { text(chosen, it) },
+            listOf(key.thread, "claude-opus-5", "medium"),
+            listOf("id", "model", "effort").map { text(chosen, it) },
         )
         waitFor("model-sheet", present = false)
         settled { model.store.host(key.host)?.thread(key.thread)?.model == "claude-opus-5" }
@@ -519,49 +517,133 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
-    fun composerModelPillOpensModelSheetUpdatesLabelAndDisablesOffline() {
+    fun composerMenuSwitchesModelAndSendsEffortAndWindowTogether() {
         connect()
         val key = open(host.runningThread)
+        fun openMenu() {
+            compose.onNodeWithTag("composer-model").assertIsEnabled().performClick()
+            waitFor("model-effort")
+        }
+        fun thread() = model.store.host(key.host)?.thread(key.thread)
+        fun saved(change: () -> Unit, applied: () -> Boolean) {
+            change()
+            waitFor("model-menu", present = false)
+            settled { applied() && model.store.modelChange(key) == null }
+        }
         // An empty draft can change model without summoning the keyboard.
-        compose
-            .onNodeWithTag("composer-model")
-            .assertIsDisplayed()
-            .assertIsEnabled()
-            .assertTextEquals("Model")
-            .performClick()
-        waitFor("model-gpt-6-astra")
-        val sheetBounds = compose.onNodeWithTag("model-sheet").assertIsDisplayed().getBoundsInRoot()
-        val applyBounds = compose.onNodeWithTag("model-apply").assertIsDisplayed().getBoundsInRoot()
-        assertTrue(
-            "Apply button ($applyBounds) must stay inside the visible model sheet ($sheetBounds)",
-            applyBounds.top >= sheetBounds.top && applyBounds.bottom <= sheetBounds.bottom + 1.dp,
-        )
-        compose.onNodeWithTag("model-claude-opus-5").performClick()
-        compose.onNodeWithTag("effort-xhigh").performClick()
+        compose.onNodeWithTag("composer-model").assertTextEquals("Model")
+        openMenu()
+        compose.onNodeWithTag("model-gpt-6-astra").assertIsSelected()
+        saved({ compose.onNodeWithTag("model-claude-opus-5").performClick() }) {
+            thread()?.model == "claude-opus-5"
+        }
+        openMenu()
+        compose.onNodeWithTag("model-effort").performSemanticsAction(SemanticsActions.SetProgress) {
+            it(3f)
+        }
         compose.onNodeWithTag("window-1000000").performClick()
-        compose.onNodeWithTag("model-apply").performClick()
-        val chosen = acted("set_model")
-        assertEquals(
-            listOf(key.thread, "claude-opus-5", "xhigh", "1000000"),
-            listOf("id", "model", "effort", "contextWindow").map { text(chosen, it) },
-        )
-        waitFor("model-sheet", present = false)
-        settled { model.store.host(key.host)?.thread(key.thread)?.model == "claude-opus-5" }
-        compose.onNodeWithTag("composer").performClick()
-        compose.waitForIdle()
+        saved({ compose.onNodeWithTag("model-claude-opus-5").performClick() }) {
+            thread()?.effort == "xhigh" && thread()?.chosenWindow == 1_000_000L
+        }
+        assertEquals(2, host.actions.count { text(it, "action") == "set_model" })
+        // Choosing what is already in use sends nothing.
+        val sent = host.actions.size
+        openMenu()
+        compose.onNodeWithTag("model-claude-opus-5").performClick()
+        waitFor("model-menu", present = false)
+        assertEquals(sent, host.actions.size)
         compose
             .onNodeWithTag("composer-model")
             .assertIsDisplayed()
-            .assertTextEquals("claude-opus-5 · xhigh · 1M")
+            .assertTextEquals("Claude Opus 5 · Extra High · 1M")
 
-        // Going offline disables the pill while keeping the thread's current model visible.
+        // Going offline disables the pill while keeping the thread's current model visible. What
+        // was
+        // being adjusted is not dropped in silence.
+        openMenu()
+        compose.onNodeWithTag("model-effort").performSemanticsAction(SemanticsActions.SetProgress) {
+            it(0f)
+        }
         host.publishOffline()
         settled { model.store.host(key.host)?.online == false }
+        compose.onNodeWithTag("model-effort-value").assertTextEquals("Low")
+        compose.onNode(isPopup()).performTouchInput { click(Offset(2f, 2f)) }
+        waitFor("model-change-error")
+        compose
+            .onNodeWithTag("model-change-error")
+            .assertTextContains("Not connected", substring = true)
+        assertEquals(2, host.actions.count { text(it, "action") == "set_model" })
         compose
             .onNodeWithTag("composer-model")
             .assertIsDisplayed()
             .assertIsNotEnabled()
-            .assertTextEquals("claude-opus-5 · xhigh · 1M")
+            .assertTextEquals("Claude Opus 5 · Extra High · 1M")
+    }
+
+    @Test
+    fun modelMenuReopensFromCacheAppliesOptimisticallyAndSurfacesRefusal() {
+        connect()
+        open(host.runningThread)
+        host.holdSetModel = true
+
+        // First open fetches the catalog once and shows the busy-turn notice.
+        compose.onNodeWithTag("composer-model").performClick()
+        waitFor("model-gpt-6-astra")
+        assertEquals(1, host.modelsReads)
+        compose.onNodeWithTag("model-busy-note").assertIsDisplayed()
+
+        // Choosing closes the menu at once and shows the choice in the pill.
+        compose.onNodeWithTag("model-claude-opus-5").performClick()
+        waitFor("model-menu", present = false)
+        compose
+            .onNodeWithTag("composer-model")
+            .assertIsDisplayed()
+            .assertTextEquals("Claude Opus 5 · Medium")
+        compose.onNodeWithTag("composer-model-saving", useUnmergedTree = true).assertIsDisplayed()
+
+        // While set_model is in flight, Send stays disabled so no turn starts on the old model.
+        compose.onNodeWithTag("composer").performTextInput("Wait for model switch")
+        compose.onNodeWithTag("send").assertIsNotEnabled().performClick()
+        assertEquals(0, host.sends.size)
+
+        // Host refusal restores the thread's authoritative pill, keeps the draft, and shows a
+        // dismissible error banner.
+        acted("set_model")
+        host.finishModelChange(error = "Model unavailable")
+        waitFor("model-change-error")
+        compose
+            .onNodeWithTag("model-change-error")
+            .assertTextContains("Change refused: Model unavailable")
+        compose.onNodeWithTag("composer-model").assertTextEquals("Model")
+        compose.onNodeWithTag("composer").assertTextContains("Wait for model switch")
+        compose.onNodeWithTag("send").assertIsEnabled()
+        compose.onNodeWithTag("dismiss-model-error").performClick()
+        waitFor("model-change-error", present = false)
+
+        // Second open serves immediately from the per-host cache without another `models` RPC.
+        compose.onNodeWithTag("composer-model").performClick()
+        waitFor("model-gpt-6-astra")
+        assertEquals(1, host.modelsReads)
+    }
+
+    @Test
+    fun aCutOffThreadResumesOnlyOnceItsModelChangeSettles() {
+        connect()
+        val key = open(host.runningThread)
+        host.publishStatus(key.thread, ThreadStatus.Disconnected)
+        waitFor("resume-thread")
+        host.holdSetModel = true
+        compose.runOnIdle {
+            model.store.setModel(key.host, key.thread, ModelSettings("claude-opus-5", "low", null))
+        }
+        acted("set_model")
+        compose.onNodeWithTag("resume-thread").performScrollTo().assertIsNotEnabled().performClick()
+        assertNull(host.acted("resume"))
+
+        host.finishModelChange(error = "Model unavailable")
+        settled { model.store.modelChange(key)?.isPending != true }
+        compose.onNodeWithTag("resume-thread").performScrollTo().assertIsEnabled().performClick()
+        acted("resume")
     }
 
     @Test

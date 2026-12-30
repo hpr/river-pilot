@@ -9,11 +9,14 @@ import { MIGRATION_NOTICE, MOVING, PhoneSettings } from '../src/PhoneSettings';
 import {
   DEFAULT_CONNECTIONS,
   type ConnectionsConfig,
+  type HostedRelays,
   type PairedPhone,
   type PhoneAttempt,
   type PhoneEndpoint,
   type PhoneOfferState,
+  type PhonePairing,
   type PhoneStatus,
+  type ShownConnections,
 } from '../src/types';
 
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }));
@@ -200,7 +203,7 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
-async function render(connections: ConnectionsConfig = on, into = root, moved = false) {
+async function render(connections: ShownConnections = on, into = root, moved = false) {
   await act(async () =>
     into.render(
       <PhoneSettings
@@ -463,6 +466,322 @@ it('offers public relays, your own relay, or none, and checks your own as https'
   expect(setConnection).toHaveBeenLastCalledWith('relays', 'public', expect.any(Function));
 });
 
+const hosted: HostedRelays = {
+  relays: ['https://one.example/', 'https://two.example/'],
+  chosen: true,
+  without: null,
+};
+const mixed = ['https://one.example/', 'https://relay.example.com/'];
+const relayOptions = () =>
+  [...container.querySelectorAll('.phone-relays label.phone-choice')].map(
+    (label) => label.textContent,
+  );
+const relayUrl = () => container.querySelector<HTMLInputElement>('input[aria-label="Relay URL"]');
+const relayText = () =>
+  [...container.querySelectorAll('.phone-relays p')].map((line) => line.textContent);
+const REGISTERS =
+  'To use River Pilot’s relays, this computer registers its connection id and those of its phones and linked computers. A relay sees both devices’ addresses and the timing of their traffic, never its content.';
+
+it('offers River Pilot’s relays only in a build that has them, and saves nothing but the choice', async () => {
+  const others = [
+    'Public relays (n0.computer)',
+    'Your own relay…',
+    'None: same network or VPN only',
+  ];
+  // An older daemon says nothing of them, and most builds have none.
+  await render();
+  expect(relayOptions()).toEqual(others);
+  await act(async () => emitPhones!({ ...status, hosted: null }));
+  expect(relayOptions()).toEqual(others);
+  expect(container.textContent).not.toContain('River Pilot’s relays');
+
+  await act(async () => emitPhones!({ ...status, hosted }));
+  expect(relayOptions()).toEqual(['River Pilot’s relays', ...others]);
+  expect(radio('Public relays (n0.computer)').checked).toBe(true);
+  await act(async () => radio('River Pilot’s relays').click());
+  expect(setConnection.mock.calls).toEqual([['relays', 'hosted', expect.any(Function)]]);
+
+  await render({ ...on, relays: 'hosted' });
+  expect(radio('River Pilot’s relays').checked).toBe(true);
+  expect(relayUrl()).toBeNull();
+  expect(relayText()).toEqual([REGISTERS]);
+});
+
+const OWN =
+  'Your own iroh-relay, at an https URL; more than one, separated by commas. It sees addresses and timing, never content. Phones learn it from this computer.';
+const REGISTERS_TOO =
+  ' To use River Pilot’s relays in this list, this computer registers its connection id and those of its phones and linked computers.';
+
+it('says that a list with River Pilot’s relays too registers this computer, once it is saved', async () => {
+  status = { ...status, hosted };
+  await render({ ...on, relays: mixed });
+  expect(relayText()).toEqual([OWN + REGISTERS_TOO]);
+  await render({ ...on, relays: ['https://relay.example.com/'] });
+  expect(relayText()).toEqual([OWN]);
+  // Only just picked: River Pilot's are still the saved ones, and the field empty.
+  await render({ ...on, relays: 'hosted' });
+  await act(async () => radio('Your own relay…').click());
+  expect(relayUrl()!.value).toBe('');
+  expect(relayText()).toEqual([OWN]);
+});
+
+it('shows a list with other relays too as the user’s own, whole', async () => {
+  status = { ...status, hosted };
+  await render({ ...on, relays: mixed });
+  expect(radio('River Pilot’s relays').checked).toBe(false);
+  expect(radio('Your own relay…').checked).toBe(true);
+  expect(relayUrl()!.value).toBe(mixed.join(', '));
+  // An empty list is none of theirs.
+  await render({ ...on, relays: [] });
+  expect(radio('River Pilot’s relays').checked).toBe(false);
+});
+
+it('starts the user’s own relay empty after River Pilot’s, and goes back without saving', async () => {
+  status = { ...status, hosted };
+  await render({ ...on, relays: 'hosted' });
+  await act(async () => radio('Your own relay…').click());
+  expect(radio('Your own relay…').checked).toBe(true);
+  expect(relayUrl()!.value).toBe('');
+  await act(async () => radio('River Pilot’s relays').click());
+  expect(radio('River Pilot’s relays').checked).toBe(true);
+  expect(setConnection).not.toHaveBeenCalled();
+
+  await act(async () => radio('Your own relay…').click());
+  await blurWith(relayUrl()!, 'https://relay.example.com');
+  expect(setConnection.mock.calls).toEqual([
+    ['relays', ['https://relay.example.com'], expect.any(Function)],
+  ]);
+});
+
+it('shows River Pilot’s relays as chosen once the user’s own are taken out of the list', async () => {
+  status = { ...status, hosted };
+  let connections: ShownConnections = { ...on };
+  const saveOwn = async (text: string) => {
+    await blurWith(relayUrl()!, text);
+    connections = { ...connections, relays: setConnection.mock.lastCall![1] };
+    await render(connections);
+  };
+  await render(connections);
+  await act(async () => radio('Your own relay…').click());
+  await saveOwn(mixed.join(', '));
+  expect(relayUrl()!.value).toBe(mixed.join(', '));
+  await saveOwn(mixed[0]);
+  expect(connections.relays).toBe('hosted');
+  expect(radio('River Pilot’s relays').checked).toBe(true);
+  expect(relayUrl()).toBeNull();
+});
+
+it('moves focus to River Pilot’s relays when Enter takes the field away, and leaves it elsewhere', async () => {
+  status = { ...status, hosted };
+  const leaveOnlyTheirs = async (leave: (field: HTMLInputElement) => void) => {
+    await render({ ...on, relays: mixed });
+    relayUrl()!.focus();
+    relayUrl()!.value = mixed[0];
+    await act(async () => leave(relayUrl()!));
+    await render({ ...on, relays: 'hosted' });
+    expect(relayUrl()).toBeNull();
+  };
+  await leaveOnlyTheirs((field) =>
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })),
+  );
+  expect(document.activeElement).toBe(radio('River Pilot’s relays'));
+  expect(setConnection.mock.calls).toEqual([['relays', 'hosted', expect.any(Function)]]);
+  await leaveOnlyTheirs(() => radio('None: same network or VPN only').focus());
+  expect(document.activeElement).toBe(radio('None: same network or VPN only'));
+});
+
+it('keeps a lookup the user set, whichever relays are chosen and left again', async () => {
+  status = { ...status, hosted };
+  const lookup = () => container.querySelector<HTMLSelectElement>('select[aria-label="Lookup"]')!;
+  let connections: ShownConnections = { ...on, lookup: 'public' };
+  setConnection.mockImplementation((key: string, value: unknown) => {
+    connections = { ...connections, [key]: value };
+  });
+  await render(connections);
+  for (const choice of [
+    'River Pilot’s relays',
+    'None: same network or VPN only',
+    'River Pilot’s relays',
+    'Public relays (n0.computer)',
+  ]) {
+    await act(async () => radio(choice).click());
+    await render(connections);
+    expect(radio(choice).checked, choice).toBe(true);
+    expect(lookup().value, choice).toBe('public');
+  }
+  // Never written, not even as it was.
+  expect(setConnection.mock.calls.map(([key]) => key)).toEqual(Array(4).fill('relays'));
+  setConnection.mockReset();
+});
+
+it('takes Automatic lookup as on with River Pilot’s relays, and says so where they are offered', async () => {
+  const several = 'With more than one relay and no lookup';
+  await render({ ...on, relays: hosted.relays });
+  expect(container.textContent).toContain(several);
+  expect(container.textContent).toContain('DNS with public relays, and none otherwise.');
+  for (const relays of ['hosted' as const, mixed]) {
+    await act(async () => emitPhones!({ ...status, hosted }));
+    await render({ ...on, relays });
+    expect(container.textContent).not.toContain(several);
+  }
+  expect(container.textContent).toContain(
+    'Automatic uses n0.computer’s DNS with public relays or River Pilot’s relays, and none otherwise.',
+  );
+  // What the user set wins.
+  await render({ ...on, relays: 'hosted', lookup: 'none' });
+  expect(container.textContent).toContain(several);
+});
+
+it.each([
+  ['devices', 'it has more phones and linked computers than River Pilot’s relays allow (20).'],
+  ['team', 'team sharing is on, and teammates can’t connect through River Pilot’s relays yet.'],
+  [
+    'down',
+    'River Pilot’s relays stopped answering. It tries them again after the next River Pilot update or a restart of this computer.',
+  ],
+  [
+    'unregistered',
+    'it hasn’t been able to register with River Pilot’s relays yet. It keeps trying.',
+  ],
+] as const)('says why this computer is without River Pilot’s relays: %s', async (without, why) => {
+  status = { ...status, hosted: { ...hosted, without } };
+  await render({ ...on, relays: 'hosted' });
+  expect(relayText()).toEqual([
+    REGISTERS,
+    `This computer uses the public relays for now, because ${why}`,
+  ]);
+  // The user's own relays in the list are what it uses instead.
+  await render({ ...on, relays: mixed });
+  expect(relayText().at(-1)).toBe(`This computer uses relay.example.com for now, because ${why}`);
+  await render({ ...on, relays: [...mixed, 'https://relay2.example.com/'] });
+  expect(relayText().at(-1)).toBe(
+    `This computer uses relay.example.com and relay2.example.com for now, because ${why}`,
+  );
+  // Other relays chosen, and the daemon has still to say so.
+  await render({ ...on, relays: 'public' });
+  expect(relayText()).toHaveLength(1);
+});
+
+it('says no reason while another option is picked and not yet saved', async () => {
+  status = { ...status, hosted: { ...hosted, without: 'devices' } };
+  await render({ ...on, relays: 'hosted' });
+  expect(relayText()).toHaveLength(2);
+  await act(async () => radio('Your own relay…').click());
+  expect(relayText()).toEqual([OWN]);
+});
+
+it('says nothing of a reason a newer daemon has and this window does not know', async () => {
+  status = { ...status, hosted: { ...hosted, without: 'later' as never } };
+  await render({ ...on, relays: 'hosted' });
+  expect(relayText()).toEqual([REGISTERS]);
+});
+
+const DIRECT_ONLY =
+  'This code works only if your phone is on the same network or VPN as this computer. To pair from elsewhere, try a new code.';
+const LEFT = 'This code may no longer work from other networks. Make a new code.';
+const actions = () =>
+  [...sheet()!.querySelectorAll('.phone-pairing-actions button')].map((each) => each.textContent);
+/** Codes made from now on say `more` too. */
+function codesSay(more: Partial<PhonePairing>) {
+  const made = vi.mocked(backend).getMockImplementation()!;
+  answering('phone_pair', async (args) => ({
+    ...((await made('phone_pair', args as never)) as PhonePairing),
+    ...more,
+  }));
+}
+
+it('says that a code works only nearby, while it is open', async () => {
+  fakeTimers();
+  codesSay({ relay: null, directOnly: true });
+  offer = { ...open(600), relay: 'https://one.example/' } as PhoneOfferState;
+  await render();
+  await act(async () => button('Pair a phone')!.click());
+  await poll();
+  expect(sheetText()).toBe(DIRECT_ONLY);
+  expect(actions()).toEqual(['New code', 'Cancel']);
+  offer = attempt('a1', '418207');
+  await poll();
+  expect(sheet()!.textContent).not.toContain(DIRECT_ONLY);
+});
+
+it('says that a code may no longer work once this computer leaves its relay, and makes a new one', async () => {
+  fakeTimers();
+  codesSay({ relay: 'https://one.example/', directOnly: false });
+  const on = (relay?: string | null) => ({ ...open(600), relay }) as PhoneOfferState;
+  offer = on('https://one.example');
+  await render();
+  await act(async () => button('Pair a phone')!.click());
+  await poll();
+  expect(sheetText()).toBe('');
+  expect(actions()).toEqual(['Cancel']);
+  // Another relay, none now, or no longer registered with them.
+  for (const relay of ['https://two.example/', null, undefined]) {
+    offer = on(relay);
+    await poll();
+    expect(sheetText(), String(relay)).toBe(LEFT);
+    expect(actions(), String(relay)).toEqual(['New code', 'Cancel']);
+    offer = on('https://one.example/');
+    await poll();
+    expect(sheetText(), String(relay)).toBe('');
+  }
+  offer = open(600);
+  await poll();
+  expect(sheet()!.textContent).not.toContain(DIRECT_ONLY);
+  offer = on('https://one.example/');
+  await act(async () => button('New code', sheet()!)!.click());
+  expect(calls('phone_pair_cancel')).toEqual([['phone_pair_cancel', { offer: 'offer-1' }]]);
+  expect(calls('phone_pair')).toHaveLength(2);
+  expect(sheetText()).toBe('');
+});
+
+it('moves focus to the heading when New code goes away with it, and leaves it elsewhere', async () => {
+  fakeTimers();
+  codesSay({ relay: 'https://one.example/' });
+  const on = (relay: string) => ({ ...open(600), relay }) as PhoneOfferState;
+  offer = on('https://two.example/');
+  await render();
+  await act(async () => button('Pair a phone')!.click());
+  await poll();
+  button('New code', sheet()!)!.focus();
+  offer = on('https://one.example/');
+  await poll();
+  expect(document.activeElement).toBe(sheet()!.querySelector('h2'));
+  button('Copy link', sheet()!)!.focus();
+  offer = on('https://two.example/');
+  await poll();
+  expect(document.activeElement).toBe(button('Copy link', sheet()!));
+});
+
+it('fills a status line that was there before, so a screen reader reads it out once', async () => {
+  fakeTimers();
+  codesSay({ directOnly: true });
+  const first = deferred<PhoneOfferState>();
+  answering('phone_pair_state', () => first.promise);
+  await render();
+  await act(async () => button('Pair a phone')!.click());
+  const line = sheet()!.querySelector('[role="status"]')!;
+  expect(button('New code', sheet()!), 'nothing explains it yet').toBeFalsy();
+  expect(line.textContent).toBe('');
+  await act(async () => first.resolve(open(600)));
+  expect(line.textContent).toBe(DIRECT_ONLY);
+  // The next answers leave it as it is.
+  const text = line.firstChild;
+  await poll();
+  expect(sheet()!.querySelector('[role="status"]')!.firstChild).toBe(text);
+});
+
+it('says neither of a code from a daemon that does not say which relay it names', async () => {
+  fakeTimers();
+  await render();
+  await act(async () => button('Pair a phone')!.click());
+  for (const relay of [undefined, null, 'https://one.example/']) {
+    offer = { ...open(600), relay } as PhoneOfferState;
+    await poll();
+    expect(sheet()!.querySelector('img')).not.toBeNull();
+    expect(sheetText(), String(relay)).toBe('');
+  }
+});
+
 it('says when phones can reach this computer from anywhere, directly only, or why not', async () => {
   await render();
   expect(statusText()).toBe('Ready: phones can reach this computer from anywhere.');
@@ -571,6 +890,12 @@ it('says once that a migrated computer now uses public relays, and how to turn t
   root = createRoot(container);
   await render({ ...on, relays: 'none' });
   expect(container.querySelector('.phone-notice')).toBeNull();
+  // River Pilot's are others too, except in a build without them, which uses the public ones.
+  await act(async () => emitPhones!({ ...status, hosted }));
+  await render({ ...on, relays: 'hosted' });
+  expect(container.querySelector('.phone-notice')).toBeNull();
+  await act(async () => emitPhones!({ ...status, hosted: null }));
+  expect(container.querySelector('.phone-notice')).toBeTruthy();
 
   // Once the daemon's marker is gone, it never shows again.
   act(() => root.unmount());
@@ -1176,8 +1501,14 @@ it('renames a phone in place, and says why one did not save', async () => {
   await act(async () => button('Save', row())!.click());
   expect(row().querySelector('input')).toBeNull();
 
-  // Escape leaves it as it was.
+  // Escape leaves it as it was, but for the one that drops a half-typed word in an input method.
   await act(async () => button('Rename', row())!.click());
+  await act(async () =>
+    row()
+      .querySelector('input')!
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 229, bubbles: true })),
+  );
+  expect(row().querySelector('input')).not.toBeNull();
   await act(async () =>
     row()
       .querySelector('input')!

@@ -1,15 +1,16 @@
+import type { SheetOpening } from './AddProvider';
+import { useProviderChoices, type Added } from './ProviderChoices';
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useSignIn } from './ChatgptControls';
 import { SharingSwitch } from './ProviderSharing';
 import { refreshSharing, useSharingOffers } from './sharingOffers';
 import { SetupAppearance, SetupFrame } from './FirstRun';
-import { ImportRecent, Or } from './ImportRecent';
-import { useLaunchOffers } from './launchOffer';
-import { darkInLight, OfferBrand, OfferTiles, offerColours } from './HowItWorks';
-import { ProviderIcon } from './ProviderIcon';
-import { accountOf, fromPreset, singleAccountProvider } from './ProviderSettings';
-import type { Config, Offer, ProviderPreset } from './types';
+import { ImportRecent } from './ImportRecent';
+import { providerGroups } from './providerGroups';
+import { markPreset } from './ProviderIcon';
+import { accountOf, fromPreset, singleAccountProvider, useAddable } from './ProviderSettings';
+import type { Config, ProviderPreset } from './types';
 import { report } from './report';
 import { track } from './usage';
 
@@ -76,11 +77,12 @@ type Connection = { key: string; state: 'ready' | 'failed' };
 type Choice = { kind: 'sign-in'; preset: ProviderPreset };
 
 /**
- * First-run setup: a choice between each preset offered at first run
- * (`firstRun`) and the person's own providers, neither chosen for them, then
- * a check that a configured provider answers. One's own are added in "Add
- * provider", opened over the wizard. Either choice only adds providers:
- * Settings adds the rest, side by side, whichever came first.
+ * First-run setup: each preset offered at first run (`firstRun`) beside the
+ * person's own providers, neither chosen for them, then a check that a
+ * configured provider answers. One's own are added in "Add provider", opened
+ * over the wizard on the provider chosen here, and any number can be added
+ * before going on: the step lists them and waits for Continue. Either way only
+ * adds providers: Settings adds the rest, side by side, whichever came first.
  */
 export function Welcome({
   config,
@@ -96,8 +98,8 @@ export function Welcome({
   config: Config;
   /** Every preset; those marked `firstRun` are offered. Absent while they load. */
   presets: ProviderPreset[] | undefined;
-  /** Opens "Add provider" over the wizard, with no Settings under it. */
-  addProvider(): void;
+  /** Opens "Add provider" over the wizard, with no Settings under it, on what was chosen here. */
+  addProvider(opening: SheetOpening): void;
   /** Opens the provider settings, to see to a provider there already is. */
   providers(): void;
   /** Applies a configuration patch. */
@@ -107,31 +109,38 @@ export function Welcome({
   dismiss(): Promise<void>;
 }) {
   const [choice, setChoice] = useState<Choice>();
-  // The providers there were when "Add provider" was opened from here. Opening it chooses
-  // nothing: the step goes on only once it has added one, and looking and closing it again
-  // leaves the choice as it was.
-  const [seen, setSeen] = useState<string[]>();
+  // Going on with one's own providers is asked for, never assumed: adding one leaves the
+  // step where it is, with the rest still to add.
+  const [going, setGoing] = useState(false);
+  // Choosing: back from a later step, or adding providers here. A provider that answers
+  // meanwhile does not carry the step off by itself.
   const [choosing, setChoosing] = useState(false);
   const chooseAgain = () => {
     setChoice(undefined);
-    setSeen(undefined);
+    setGoing(false);
     setChoosing(true);
   };
-  const own = !!seen && config.providers.some((provider) => !seen.includes(provider.id));
+  // The account signed in here: back on the choice, it shows signed in, and what its service
+  // asks is asked first.
+  const [joined, setJoined] = useState<string>();
+  const tracked = useRef(false);
   const choose = useChoose({
     presets: (presets ?? []).filter((preset) => preset.firstRun && preset.signIn),
-    // The first few providers one brings a key for, whose logos stand for the rest.
-    keyed: (presets ?? [])
-      .filter((preset) => preset.connect === 'key' && preset.icon)
-      .sort((a, b) => a.order - b.order)
-      .slice(0, 3),
+    all: presets,
     config,
+    joined,
     setUp,
     chose: setChoice,
-    addOwn: () => {
-      track({ event: 'setup_connect_chosen', choice: 'own_provider' });
-      setSeen(config.providers.map((provider) => provider.id));
-      addProvider();
+    addOwn: (opening) => {
+      // Once for the step, however many are added from it.
+      if (!tracked.current) track({ event: 'setup_connect_chosen', choice: 'own_provider' });
+      tracked.current = true;
+      setChoosing(true);
+      addProvider(opening);
+    },
+    proceed: () => {
+      setChoosing(false);
+      setGoing(true);
     },
   });
   if (choice?.kind === 'sign-in')
@@ -142,6 +151,11 @@ export function Welcome({
         config={config}
         providers={providers}
         back={chooseAgain}
+        // Signed in, the step is the choice again: the account there, and more to add beside it.
+        done={() => {
+          setJoined(choice.preset.signIn);
+          chooseAgain();
+        }}
         prepare={prepare}
         startFirstThread={startFirstThread}
         dismiss={dismiss}
@@ -150,12 +164,12 @@ export function Welcome({
   return (
     <Online
       config={config}
-      online={own}
-      // Back from the check of a provider just added is back to the choice.
+      online={going}
+      // Back from the check of the providers added is back to the choice.
       back={chooseAgain}
       prepare={prepare}
-      choosing={choosing && !own}
-      resume={() => setChoosing(false)}
+      choosing={choosing && !going}
+      joined={joined}
       dismiss={dismiss}
       startFirstThread={startFirstThread}
       providers={providers}
@@ -166,24 +180,31 @@ export function Welcome({
 }
 
 /**
- * The first step: each first-run sign-in, the step's main button, beside the
- * person's own providers.
+ * The first step: each first-run sign-in, the step's main button, above the
+ * person's own providers, and Continue once there is a provider to go on with.
  */
 function useChoose({
   presets,
-  keyed,
+  all,
   config,
+  joined,
   setUp,
   chose,
   addOwn,
+  proceed,
 }: {
   presets: ProviderPreset[];
-  keyed: ProviderPreset[];
+  /** Every preset, for one's own providers. Absent while they load. */
+  all: ProviderPreset[] | undefined;
   config: Config;
+  /** The account signed in on this run of setup, whether or not the configuration says so yet. */
+  joined: string | undefined;
   setUp(patch: Record<string, unknown>): Promise<void>;
   chose(choice: Choice): void;
-  /** Opens "Add provider", to add one's own or only to see what there is. */
-  addOwn(): void;
+  /** Opens "Add provider" on what was chosen, or on its whole list. */
+  addOwn(opening: SheetOpening): void;
+  /** Goes on to the connection check with the providers there are. */
+  proceed(): void;
 }): Step {
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -200,69 +221,82 @@ function useChoose({
       setBusy('');
     }
   };
-  // A sign-in whose service offers something for signing up is promoted in a card of its own,
-  // its button in it, while the service says the offer is on (`launchOffer.ts`); while it is
-  // off, or not known yet, the card the offer gives for then, without the offer; the rest stay
-  // in the row.
-  const { card: cardOffer } = useLaunchOffers(presets);
-  const promoted = presets.flatMap((preset) => {
-    const offer = cardOffer(preset);
-    return offer ? [{ preset, offer }] : [];
+  const { addable } = useAddable(all);
+  const added = ownProviders(config, all);
+  // A sign-in set up already says whether its account is signed in: then its button has
+  // nothing left to do, and one's own providers are more to connect, not another way.
+  // Its account is the one a provider of its own uses here already, as signing in would find.
+  const known = presets
+    .map((preset) => {
+      const existing = singleAccountProvider(preset, config.providers);
+      return { preset, account: existing ? accountOf(existing) : preset.signIn };
+    })
+    .find(({ account }) => account && (account === joined || config.signIns?.[account]));
+  const { status } = useSignIn(known?.account ?? '', !!known);
+  const signedIn = !!known && !!status?.signedIn && status.ready;
+  const signInButton = (preset: ProviderPreset, label = `Sign in to ${preset.name}`) =>
+    signedIn && preset.id === known.preset.id ? (
+      // Where its button was, and in a button's frame still: done, with nothing to press.
+      <span key={preset.id} className="setup-signed-in" role="status">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M3.5 8.5l3 3 6-7" />
+        </svg>
+        {status?.email ? `Signed in as ${status.email}` : 'Signed in'}
+      </span>
+    ) : (
+      <button
+        key={preset.id}
+        className="primary"
+        disabled={!!busy}
+        onClick={() => void signIn(preset)}
+      >
+        {label}
+      </button>
+    );
+  const choices = useProviderChoices({
+    signIns: presets,
+    presets: addable,
+    providers: config.providers,
+    added,
+    busy: !!busy,
+    signInButton,
+    add: addOwn,
   });
-  const signInButton = (preset: ProviderPreset, label = `Sign in to ${preset.name}`) => (
-    <button
-      key={preset.id}
-      className="primary"
-      disabled={!!busy}
-      onClick={() => void signIn(preset)}
-    >
-      {label}
-    </button>
-  );
   return {
     title: error ? 'Let’s try again.' : 'Connect a provider',
-    // What the two ways are: the accounts offered here, by their own names, or one's own.
-    subtitle: busy
-      ? 'Setting up…'
-      : presets.length
-        ? `Use ${presets.map((preset) => preset.name).join(' or ')} to connect to ${
-            (presets.length === 1 && cardOffer(presets[0])?.serves) || 'models'
-          }, or use your own providers.`
-        : 'Connect to models with your own providers.',
-    // The offers, then an "or" before the other ways.
-    lead: promoted.length ? (
-      <>
-        {promoted.map(({ preset, offer }) => (
-          <OfferCard key={preset.id} preset={preset} offer={offer}>
-            {signInButton(preset, offer.cta || undefined)}
-          </OfferCard>
-        ))}
-        <Or />
-      </>
-    ) : undefined,
+    subtitle: busy ? 'Setting up…' : choices.subtitle,
+    lead: choices.lead,
     detail: error,
     busy: !!busy,
-    buttons: (
-      <>
-        {presets.filter((preset) => !cardOffer(preset)).map((preset) => signInButton(preset))}
-        <button className="setup-own" disabled={!!busy} onClick={addOwn}>
-          <Facepile presets={keyed} />
-          Use your own providers
-        </button>
-      </>
-    ),
+    buttons: null,
+    // With a provider to go on with, the step waits to be told: more can be added first.
+    proceed: config.providers.length ? proceed : undefined,
+    // A signed-in account is one to go on with too, whether or not it answers yet.
+    own: added.length > 0 || signedIn,
   };
 }
 
 /**
- * Signing in to a first-run preset's account: the browser step, then the
- * same connection check as for your own providers.
+ * The providers of one's own there are, a sign-in's as one: each with the preset it is known
+ * by, its own or the one whose address it points at. Never a first-run sign-in's, which the
+ * step offers above and which may be there without its account signed in.
+ */
+function ownProviders(config: Config, presets: ProviderPreset[] | undefined): Added[] {
+  return providerGroups(config.providers)
+    .map(([lead]) => ({ lead, preset: markPreset(lead, presets) }))
+    .filter(({ preset }) => !preset?.firstRun);
+}
+
+/**
+ * Signing in to a first-run preset's account: the browser step, then back to the choice,
+ * with the account signed in and more to add beside it.
  */
 function SignInWelcome({
   preset,
   config,
   providers,
   back,
+  done,
   prepare,
   startFirstThread,
   dismiss,
@@ -272,6 +306,8 @@ function SignInWelcome({
   providers(): void;
   /** Back to the choice of how to use models. */
   back(): void;
+  /** The account is signed in: on to the choice again, where more can be added beside it. */
+  done(): void;
   prepare?: string;
   startFirstThread(): Promise<boolean>;
   dismiss(): Promise<void>;
@@ -288,6 +324,13 @@ function SignInWelcome({
     asked.current = true;
     if (!ready && !status.pending) void act('begin');
   }, [status, ready, act]);
+  // Signed in is not the end of the step: it goes back to the choice, once.
+  const returned = useRef(false);
+  useEffect(() => {
+    if (!ready || returned.current) return;
+    returned.current = true;
+    done();
+  }, [ready, done]);
   const pending =
     !ready && (status ? status.pending || phase === 'begin' : !account.error || phase === 'begin');
   const failure = account.error || status?.error || '';
@@ -337,6 +380,13 @@ interface Step {
   /** Work under way on this step (setting up, signing in). */
   busy?: boolean;
   buttons: ReactNode;
+  /** Goes on from the step with what is set up, where it waits to be told. */
+  proceed?(): void;
+  /**
+   * Whether there is something chosen to go on with, a provider of one's own or an account
+   * signed in; else a provider that answers must be there.
+   */
+  own?: boolean;
 }
 
 /**
@@ -351,8 +401,8 @@ function Online({
   back,
   prepare,
   choosing,
-  resume,
   account,
+  joined,
   providers,
   later = false,
   startFirstThread,
@@ -363,9 +413,11 @@ function Online({
   choose: Step;
   back(): void;
   prepare?: string;
+  /** The person is choosing: a provider that answers does not go on by itself. */
   choosing?: boolean;
-  resume?(): void;
   account?: string;
+  /** An account signed in on an earlier step: what its service asks is asked here too. */
+  joined?: string;
   providers(): void;
   /** The choice can be put off: setup ends with no provider, to add one later. */
   later?: boolean;
@@ -382,6 +434,7 @@ function Online({
     config.providers,
     config.signIns,
     account,
+    joined,
     online,
     attempt,
   ]);
@@ -390,7 +443,8 @@ function Online({
   const offers = useSharingOffers();
   const [read, setRead] = useState('');
   const signingIn = !!account && !online;
-  const needsRead = !!account || config.providers.some((p) => p.credential.startsWith('session:'));
+  const asked = account ?? joined;
+  const needsRead = !!asked || config.providers.some((p) => p.credential.startsWith('session:'));
   useEffect(() => {
     if (!needsRead || signingIn) return;
     let active = true;
@@ -416,8 +470,8 @@ function Online({
       offer.offered &&
       !offer.enabled &&
       offer.required !== false &&
-      (account
-        ? offer.account === account
+      (asked
+        ? offer.account === asked
         : config.providers.some((p) => p.credential === `session:${offer.account}`)),
   );
   const preferred = config.providers.find((p) => config.defaultModel.startsWith(`${p.id}/`));
@@ -574,16 +628,16 @@ function Online({
             !online && (
               <>
                 {step.buttons}
-                {connected && choosing ? (
-                  <button className="primary" onClick={resume}>
+                {step.proceed && (step.own || connected) && (
+                  <button className="primary" disabled={step.busy} onClick={step.proceed}>
                     Continue
                   </button>
-                ) : (
-                  later && (
-                    <button className="link" disabled={step.busy} onClick={continueAnyway}>
-                      Set up later
-                    </button>
-                  )
+                )}
+                {/* Putting it off is offered until a provider chosen here answers. */}
+                {later && !(connected && choosing) && (
+                  <button className="link" disabled={step.busy} onClick={continueAnyway}>
+                    Set up later
+                  </button>
                 )}
               </>
             )
@@ -592,51 +646,5 @@ function Online({
       )}
       {step.detail && <p className="setup-said">{step.detail}</p>}
     </SetupFrame>
-  );
-}
-
-/**
- * What a sign-in preset's service gives an account that signs up, promoted: its mark and its
- * label over the headline and its line, with the way to sign in (`children`).
- */
-export function OfferCard({
-  preset,
-  offer,
-  children,
-}: {
-  preset: ProviderPreset;
-  offer: Offer;
-  children?: ReactNode;
-}) {
-  const { badge, title, text } = offer;
-  return (
-    <section
-      className="setup-offer"
-      aria-label={title}
-      style={offerColours(offer)}
-      data-branded={!!offer.ground?.length || undefined}
-      data-dark-light={darkInLight(offer) || undefined}
-    >
-      <OfferTiles preset={preset} />
-      <div className="setup-offer-head">
-        <OfferBrand preset={preset} offer={offer} />
-        {badge && <span className="setup-offer-badge">{badge}</span>}
-      </div>
-      <strong className="setup-offer-title">{title}</strong>
-      <p className="setup-offer-text">{text}</p>
-      {children && <div className="setup-offer-action">{children}</div>}
-    </section>
-  );
-}
-
-/** Providers' logos, overlapping, standing for what a choice offers. */
-function Facepile({ presets }: { presets: ProviderPreset[] }) {
-  if (!presets.length) return null;
-  return (
-    <span className="setup-facepile" aria-hidden="true">
-      {presets.map((preset) => (
-        <ProviderIcon key={preset.id} preset={preset} name={preset.name} />
-      ))}
-    </span>
   );
 }

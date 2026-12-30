@@ -4,6 +4,9 @@ name = "xAI"
 description = "Grok through xAI's API, with your API key."
 connect = "key"
 keyUrl = "https://console.x.ai"
+# How its keys start, as xAI's API reference shows the key it makes
+# (`xai-...`): https://docs.x.ai/developers/rest-api-reference/management/auth
+keyPrefixes = ["xai-"]
 order = 90
 # Its logo in Settings: xAI's mark, as Lobe Icons draws it
 # (https://github.com/lobehub/lobe-icons: icons/xai.svg in

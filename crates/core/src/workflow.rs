@@ -1489,7 +1489,7 @@ async fn execute_inner(
                 .clone()
                 .context("This thread has no instructions file")?;
             let path = crate::instructions::resolve(&thread, &file)?;
-            let text = crate::instructions::read(&thread, &file);
+            let text = crate::instructions::read_capped(&thread, &file);
             json!({
                 "file": file,
                 "path": path,
@@ -2307,7 +2307,13 @@ async fn execute_inner(
             crate::queue::dismiss_question(core, id, required(&input, "id")?, epochs)?;
             Value::Null
         }
-        "commit" => crate::git::commit(core, id, &input).await?,
+        "commit" => {
+            let committed = crate::git::commit(core, id, &input).await?;
+            if let Ok(Some(thread)) = state.reader.lock().find_thread(id) {
+                state.workspace_cache.invalidate(&thread.cwd);
+            }
+            committed
+        }
         // Reached only if the gate let an undeclared name through
         // (`replay_tests`).
         #[cfg(test)]
@@ -3126,43 +3132,75 @@ async fn execute_inner(
             }
             let (thread, workspace) =
                 bind_existing_workspace(&state.store, &state.root, id, &path, true).await?;
+            state.workspace_cache.invalidate(&path);
+            state.workspace_cache.invalidate(&workspace.cwd);
             crate::git::observe_head(core, id).await;
             json!({ "thread": thread, "workspace": workspace })
         }
         "workspace" | "bind" => {
-            let thread = state.store.lock().thread(id)?;
-            if operation == "workspace" && thread.setup.is_some() {
-                let store = state.store.lock();
-                let current = crate::store::rows(
-                    &store.conn,
-                    "SELECT body FROM workspaces WHERE thread_id=?1 ORDER BY id DESC LIMIT 1",
-                    [id],
-                )?
-                .pop()
-                .unwrap_or(Value::Null);
-                return Ok(current);
-            }
             if operation == "bind" {
                 let thread = crate::worktree_cleanup::with_intent(id, || {
                     begin_binding(&mut state.store.lock(), &state.root, id, &input)
                 })?;
+                state.workspace_cache.invalidate(&thread.cwd);
+                if let Some(cwd) = input["cwd"].as_str() {
+                    state.workspace_cache.invalidate(cwd);
+                }
                 spawn_setup(core.clone(), id.to_owned())?;
                 json!(thread)
             } else {
+                let (thread, setup_workspace) = {
+                    let reader = state.reader.lock();
+                    let thread = reader.thread(id)?;
+                    let setup_workspace = if thread.setup.is_some() {
+                        Some(
+                            crate::store::rows(
+                                &reader.conn,
+                                "SELECT body FROM workspaces WHERE thread_id=?1 ORDER BY id DESC LIMIT 1",
+                                [id],
+                            )?
+                            .pop()
+                            .unwrap_or(Value::Null),
+                        )
+                    } else {
+                        None
+                    };
+                    (thread, setup_workspace)
+                };
+                if let Some(current) = setup_workspace {
+                    return Ok(current);
+                }
                 if let Some(remote) = &thread.remote {
                     bail!(
                         "Thread {id} ran on {remote} over ssh in an earlier River Pilot; its workspace is not refreshed from this machine until it is rebound"
                     );
                 }
-                let check =
-                    crate::team_sharing::load_sandboxed_git_check(&state.root, &state.store).await;
-                let mut workspace = inspect_workspace_in_mode(
-                    &Machine,
-                    &Operation::new(),
-                    &thread.cwd,
-                    Some((&check, Some(id))),
-                )
-                .await?;
+                let force = input["force"].as_bool().unwrap_or(false);
+                let mut workspace = inspect_workspace_cached(core, id, &thread.cwd, force).await?;
+
+                // Fast path under reader lock: skip taking the exclusive write
+                // lock and writing `UPDATE workspaces` when the observed
+                // `(cwd, repository, branch, head, dirty, remote)` is unchanged.
+                let unchanged_reply = {
+                    let reader = state.reader.lock();
+                    reader.writable(id)?;
+                    let current = reader.thread(id)?;
+                    if current.cwd != workspace.cwd {
+                        workspace.observed_at = reader.now()?;
+                        return Ok(json!(workspace));
+                    }
+                    let previous = crate::store::rows(
+                        &reader.conn,
+                        "SELECT body FROM workspaces WHERE thread_id=?1 ORDER BY id DESC LIMIT 1",
+                        [id],
+                    )?
+                    .pop();
+                    previous.filter(|old| workspace_state_matches(old, &workspace))
+                };
+                if let Some(unchanged) = unchanged_reply {
+                    return Ok(unchanged);
+                }
+
                 let store = state.store.lock();
                 store.writable(id)?;
                 workspace.observed_at = store.now()?;
@@ -3176,6 +3214,11 @@ async fn execute_inner(
                     [id],
                 )?
                 .pop();
+                if let Some(old) = previous.as_ref()
+                    && workspace_state_matches(old, &workspace)
+                {
+                    return Ok(old.clone());
+                }
                 if previous.as_ref().is_some_and(|old| {
                     !old["repository"].is_null()
                         && (old["head"] != json!(workspace.head)
@@ -3194,7 +3237,10 @@ async fn execute_inner(
                         ],
                     )?;
                 }
-                store.conn.execute("UPDATE workspaces SET body=?2 WHERE id=(SELECT MAX(id) FROM workspaces WHERE thread_id=?1)",rusqlite::params![id,serde_json::to_string(&workspace)?])?;
+                store.conn.execute(
+                    "UPDATE workspaces SET body=?2 WHERE id=(SELECT MAX(id) FROM workspaces WHERE thread_id=?1)",
+                    rusqlite::params![id, serde_json::to_string(&workspace)?],
+                )?;
                 json!(workspace)
             }
         }
@@ -3554,9 +3600,12 @@ async fn execute_workspace_setup(
             if agent {
                 let thread =
                     create_agent_worktree(core, id, &project.root, &branch, &destination).await?;
+                state.workspace_cache.invalidate(&thread.cwd);
+                state.workspace_cache.invalidate(&destination);
                 json!({"cwd": thread.cwd, "branch": branch, "instruction": "Your shell commands now run in this worktree."})
             } else {
                 begin_worktree(core, id, &project.root, &branch, &destination)?;
+                state.workspace_cache.invalidate(&destination);
                 json!(state.store.lock().thread(id)?)
             }
         }
@@ -3876,6 +3925,9 @@ pub(crate) async fn create_thread(
         None if human => JournalActor::Human,
         None => JournalActor::Unknown,
     };
+    let default_code_mode = input["codeMode"]
+        .as_bool()
+        .unwrap_or_else(|| state.config.lock().code_mode);
     let (mut thread, moved) = {
         let guard = warp.map(|_| crate::team_sharing::rpcs::lock_share_mutations());
         state.store.lock().with_journal_actor(actor, |store| {
@@ -3892,6 +3944,9 @@ pub(crate) async fn create_thread(
                 }
                 if input["untitled"] == true {
                     settings["untitled"] = json!(true);
+                }
+                if default_code_mode {
+                    settings["codeMode"] = json!(true);
                 }
                 store.patch(settings)?;
                 if let Some((p, req, att, _)) = &first_message {
@@ -5471,9 +5526,261 @@ pub(crate) async fn refresh_created_workspace(core: &Core, id: &str, cwd: &str) 
             rusqlite::params![id, serde_json::to_string(&workspace)?],
         )?;
     }
+    core.state.workspace_cache.invalidate(cwd);
     core.emit("river-pilot-changed", id)?;
     crate::git::observe_head(core, id).await;
     Ok(())
+}
+
+const WORKSPACE_CACHE_CAPACITY: usize = 64;
+const WORKSPACE_CACHE_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkspaceStamp {
+    barrier_generation: u64,
+    paths: Vec<(PathBuf, crate::session::PathStamp)>,
+    head_content: Option<Vec<u8>>,
+    ref_contents: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+fn read_small_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn resolve_git_dirs(repo_root: &Path, dot_git: &Path) -> Option<(PathBuf, PathBuf)> {
+    if std::fs::metadata(dot_git).is_ok_and(|meta| meta.is_dir()) {
+        return Some((dot_git.to_path_buf(), dot_git.to_path_buf()));
+    }
+    let raw = read_small_file(dot_git, 4096)?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    let target = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target_path = Path::new(target);
+    let git_dir = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        repo_root.join(target_path)
+    };
+    let common_dir = read_small_file(&git_dir.join("commondir"), 4096)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|rel| {
+            let rel_path = Path::new(&rel);
+            if rel_path.is_absolute() {
+                rel_path.to_path_buf()
+            } else {
+                git_dir.join(rel_path)
+            }
+        })
+        .unwrap_or_else(|| git_dir.clone());
+    Some((git_dir, common_dir))
+}
+
+impl WorkspaceStamp {
+    fn capture(root: &Path, cwd: &Path) -> Self {
+        let barrier_generation = crate::team_sharing::barrier_generation_for_root(root);
+        let mut path_set = std::collections::BTreeSet::new();
+        path_set.insert(cwd.to_path_buf());
+        let start = std::fs::canonicalize(cwd)
+            .map(river_pilot_installer::ipc::strip_windows_verbatim)
+            .unwrap_or_else(|_| cwd.to_path_buf());
+        let mut found_git = None;
+        for dir in start.ancestors() {
+            if dir.parent().is_none() {
+                break;
+            }
+            let dot_git = dir.join(".git");
+            path_set.insert(dot_git.clone());
+            if std::fs::symlink_metadata(&dot_git).is_ok() {
+                found_git = Some((dir.to_path_buf(), dot_git));
+                break;
+            }
+        }
+
+        let mut head_content = None;
+        let mut ref_contents = Vec::new();
+        if let Some((repo_root, dot_git)) = found_git
+            && let Some((git_dir, common_dir)) = resolve_git_dirs(&repo_root, &dot_git)
+        {
+            let head_path = git_dir.join("HEAD");
+            path_set.insert(head_path.clone());
+            path_set.insert(git_dir.join("index"));
+            path_set.insert(git_dir.join("commondir"));
+            path_set.insert(git_dir.join("MERGE_HEAD"));
+            path_set.insert(git_dir.join("REBASE_HEAD"));
+            path_set.insert(git_dir.join("CHERRY_PICK_HEAD"));
+            path_set.insert(common_dir.join("packed-refs"));
+
+            head_content = read_small_file(&head_path, 4096);
+            if let Some(ref bytes) = head_content
+                && let Ok(text) = std::str::from_utf8(bytes)
+                && let Some(ref_name) = text.trim().strip_prefix("ref:").map(str::trim)
+                && !ref_name.is_empty()
+                && !ref_name.contains("..")
+                && !Path::new(ref_name).is_absolute()
+            {
+                let mut ref_paths = vec![git_dir.join(ref_name)];
+                let common_ref = common_dir.join(ref_name);
+                if common_ref != ref_paths[0] {
+                    ref_paths.push(common_ref);
+                }
+                for ref_path in ref_paths {
+                    path_set.insert(ref_path.clone());
+                    let content = read_small_file(&ref_path, 4096);
+                    ref_contents.push((ref_path, content));
+                }
+            }
+        }
+
+        let paths = path_set
+            .into_iter()
+            .map(|path| {
+                let stamp = crate::session::stat_path(&path);
+                (path, stamp)
+            })
+            .collect();
+        Self {
+            barrier_generation,
+            paths,
+            head_content,
+            ref_contents,
+        }
+    }
+}
+
+struct CachedWorkspace {
+    workspace: Workspace,
+    stamp: WorkspaceStamp,
+    cached_at: std::time::Instant,
+}
+
+/// Per-`cwd` cache of `workflow("workspace")` `git status --porcelain=v2`
+/// probes, validated immediately against `.git/HEAD`, the current branch ref,
+/// `.git/index`, `packed-refs`, and `team_sharing` barrier generation, with a
+/// short TTL for unstaged working-tree edits.
+#[derive(Default)]
+pub(crate) struct WorkspaceCache {
+    entries: parking_lot::Mutex<std::collections::HashMap<String, CachedWorkspace>>,
+}
+
+impl WorkspaceCache {
+    pub(crate) fn invalidate(&self, cwd: &str) {
+        let mut entries = self.entries.lock();
+        entries.retain(|key, entry| key != cwd && entry.workspace.cwd != cwd);
+    }
+
+    pub(crate) async fn inspect_with<F, Fut>(
+        &self,
+        root: &Path,
+        cwd: &str,
+        force: bool,
+        ttl: Duration,
+        load: F,
+    ) -> Result<Workspace>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Workspace>>,
+    {
+        let root_owned = root.to_path_buf();
+        let cwd_owned = cwd.to_owned();
+        let candidate = if force {
+            None
+        } else {
+            let entries = self.entries.lock();
+            entries.get(cwd).and_then(|entry| {
+                (entry.cached_at.elapsed() < ttl)
+                    .then(|| (entry.stamp.clone(), entry.workspace.clone()))
+            })
+        };
+
+        let stamp_before = tokio::task::spawn_blocking(move || {
+            WorkspaceStamp::capture(&root_owned, Path::new(&cwd_owned))
+        })
+        .await
+        .context("Joining workspace cache stamp capture")?;
+
+        if let Some((cached_stamp, cached_workspace)) = candidate
+            && cached_stamp == stamp_before
+        {
+            return Ok(cached_workspace);
+        }
+
+        let workspace = load().await?;
+        let root_after = root.to_path_buf();
+        let cwd_after = cwd.to_owned();
+        let stamp_after = tokio::task::spawn_blocking(move || {
+            WorkspaceStamp::capture(&root_after, Path::new(&cwd_after))
+        })
+        .await
+        .context("Joining workspace cache post-probe stamp capture")?;
+
+        // Capture the post-probe stamp when refs and sharing policy stayed
+        // stable during `load()` so `.git/index` stat-cache refreshes written
+        // by `git status` itself do not trigger a false miss on the next call.
+        if stamp_after.barrier_generation == stamp_before.barrier_generation
+            && stamp_after.head_content == stamp_before.head_content
+            && stamp_after.ref_contents == stamp_before.ref_contents
+        {
+            let mut entries = self.entries.lock();
+            if !entries.contains_key(cwd)
+                && entries.len() >= WORKSPACE_CACHE_CAPACITY
+                && let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.cached_at)
+                    .map(|(k, _)| k.clone())
+            {
+                entries.remove(&oldest);
+            }
+            entries.insert(
+                cwd.to_owned(),
+                CachedWorkspace {
+                    workspace: workspace.clone(),
+                    stamp: stamp_after,
+                    cached_at: std::time::Instant::now(),
+                },
+            );
+        }
+        Ok(workspace)
+    }
+}
+
+fn workspace_state_matches(previous: &Value, workspace: &Workspace) -> bool {
+    previous["cwd"].as_str() == Some(workspace.cwd.as_str())
+        && previous["repository"] == json!(workspace.repository)
+        && previous["branch"] == json!(workspace.branch)
+        && previous["head"] == json!(workspace.head)
+        && previous["dirty"].as_bool() == Some(workspace.dirty)
+        && previous.get("remote").and_then(Value::as_str) == workspace.remote.as_deref()
+}
+
+async fn inspect_workspace_cached(
+    core: &Core,
+    thread_id: &str,
+    cwd: &str,
+    force: bool,
+) -> Result<Workspace> {
+    let state = &core.state;
+    state
+        .workspace_cache
+        .inspect_with(&state.root, cwd, force, WORKSPACE_CACHE_TTL, || async {
+            let check =
+                crate::team_sharing::load_sandboxed_git_check(&state.root, &state.store).await;
+            inspect_workspace_in_mode(
+                &Machine,
+                &Operation::new(),
+                cwd,
+                Some((&check, Some(thread_id))),
+            )
+            .await
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -5809,9 +6116,14 @@ pub struct CommandFailure {
     /// (`crate::credentials::stderr`): withheld where they could hold a
     /// credential. Empty for a timeout.
     pub stderr: String,
-    /// What the program itself said, which may hold what `stderr`
+    /// What the program itself said on stderr, which may hold what `stderr`
     /// withholds: only ever tested (`command_says`), never shown.
     said: String,
+    /// What the program itself wrote to stdout before failing (scrubbed of
+    /// environment secrets, bounded in size), such as `gh api -i`'s HTTP
+    /// status, headers, and JSON error body: only ever tested
+    /// (`command_output`), never shown.
+    stdout: String,
     /// The command ran past its limit; whether it did its work is unknown.
     pub timed_out: bool,
 }
@@ -5820,9 +6132,17 @@ impl CommandFailure {
     /// A program that failed saying `said`, of which `stderr` may leave
     /// this process.
     pub fn failed(stderr: String, said: String) -> Self {
+        Self::failed_with_stdout(stderr, said, String::new())
+    }
+
+    /// A program that failed saying `said` on stderr and printing `stdout`
+    /// (such as an HTTP error body), of which only `stderr` may leave this
+    /// process.
+    pub fn failed_with_stdout(stderr: String, said: String, stdout: String) -> Self {
         Self {
             stderr,
             said,
+            stdout,
             timed_out: false,
         }
     }
@@ -5832,13 +6152,14 @@ impl CommandFailure {
         Self {
             stderr: String::new(),
             said: String::new(),
+            stdout: String::new(),
             timed_out: true,
         }
     }
 }
 
 impl std::fmt::Debug for CommandFailure {
-    // Without `said`, which may not leave this process.
+    // Without `said` or `stdout`, which may not leave this process.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CommandFailure")
             .field("stderr", &self.stderr)
@@ -5858,6 +6179,25 @@ pub(crate) fn command_says(error: &anyhow::Error, test: impl Fn(&str) -> bool) -
     {
         Some(failure) => test(&failure.said),
         None => test(&format!("{error:#}")),
+    }
+}
+
+/// Tests a failed command's scrubbed stdout (when non-empty) alongside its
+/// raw stderr (`said`), or the formatted error text when the error did not
+/// come from `CommandFailure`. Neither stream leaves this process.
+pub(crate) fn command_output(
+    error: &anyhow::Error,
+    test: impl FnOnce(Option<&str>, &str) -> bool,
+) -> bool {
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<CommandFailure>())
+    {
+        Some(failure) => {
+            let stdout = (!failure.stdout.is_empty()).then_some(failure.stdout.as_str());
+            test(stdout, &failure.said)
+        }
+        None => test(None, &format!("{error:#}")),
     }
 }
 
@@ -5944,6 +6284,12 @@ pub(crate) fn merge_step(snapshot: &crate::pr::Snapshot) -> Result<MergeStep> {
     if snapshot.draft {
         bail!(
             "PR #{} is a draft; mark it ready for review before merging",
+            snapshot.number
+        );
+    }
+    if let Some(reason) = &snapshot.required_checks_error {
+        bail!(
+            "PR #{} cannot be merged here because River Pilot could not determine which checks are required ({reason}); review its status and merge it on GitHub instead",
             snapshot.number
         );
     }
@@ -6144,14 +6490,15 @@ where
 
 /// The text of a failed `gh` call: what `gh` printed, without the command
 /// line it ran, which for a GraphQL call holds the whole query.
-fn command_text(error: &anyhow::Error) -> String {
+pub(crate) fn command_text(error: &anyhow::Error) -> String {
     match error
         .chain()
         .find_map(|cause| cause.downcast_ref::<CommandFailure>())
     {
         Some(failure) if failure.timed_out => "gh timed out".to_owned(),
         Some(failure) if !failure.stderr.trim().is_empty() => failure.stderr.trim().to_owned(),
-        _ => format!("{error:#}"),
+        Some(_) => "gh failed with no error output".to_owned(),
+        None => format!("{error:#}"),
     }
 }
 
@@ -6774,11 +7121,16 @@ async fn run_raw_with_stdin(
     // (`credentials::Before::scrub`); stdout is data, read as printed.
     before.scrub(&mut output.stderr);
     if !output.status.success() {
+        const MAX_FAILED_STDOUT_BYTES: usize = 64 * 1024;
+        // Scrub before truncating so a secret straddling the cap cannot survive
+        // partially unredacted; `stdout` stays private on `CommandFailure`.
+        before.scrub(&mut output.stdout);
         // A failure's words can be stored or sent on, and git's can quote a
         // remote's credentials: whether they go is decided here, where the
-        // message is made (`crate::credentials`). Stdout is data, read as
-        // printed.
+        // message is made (`crate::credentials`).
         let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stdout_cap = output.stdout.len().min(MAX_FAILED_STDOUT_BYTES);
+        let stdout = String::from_utf8_lossy(&output.stdout[..stdout_cap]).into_owned();
         let mut stderr = before.stderr(program, cwd, &said, envs).await;
         // Where gh's words are withheld, a rate limit is still named, in
         // River Pilot's words: every caller that stores the message or reads it
@@ -6787,10 +7139,12 @@ async fn run_raw_with_stdin(
             stderr = format!("GitHub's rate limit refused it. {stderr}");
         }
         let line = crate::credentials::scrub(&args.join(" "));
-        return Err(
-            anyhow::Error::new(CommandFailure::failed(stderr.clone(), said))
-                .context(format!("{program} {line} failed in {cwd}: {stderr}")),
-        );
+        return Err(anyhow::Error::new(CommandFailure::failed_with_stdout(
+            stderr.clone(),
+            said,
+            stdout,
+        ))
+        .context(format!("{program} {line} failed in {cwd}: {stderr}")));
     }
     String::from_utf8(output.stdout).context("command returned invalid UTF-8")
 }

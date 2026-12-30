@@ -46,7 +46,7 @@ extension MarkdownBlock {
         case .picture(_, let path, let label): label.localizedStandardContains(query) || path.localizedStandardContains(query)
         case .code(_, _, let text): text.localizedStandardContains(query)
         case .quote(_, let blocks): blocks.contains { $0.holds(query) }
-        case .list(_, _, let items): items.contains { $0.contains { $0.holds(query) } }
+        case .list(_, _, let items): items.contains { $0.blocks.contains { $0.holds(query) } }
         case .table(_, let header, let rows):
             header.contains { $0.localizedStandardContains(query) } || rows.contains { $0.contains { $0.localizedStandardContains(query) } }
         case .rule: false

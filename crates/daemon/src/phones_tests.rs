@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::phones::{REPORTED, describe, endpoint_settled};
 
@@ -201,4 +201,23 @@ fn endpoint_settled_requires_matching_revisions_and_allows_legacy_daemons_withou
     assert!(!endpoint_settled(&json!({
         "wantedRevision": 2
     })));
+}
+
+#[test]
+fn says_which_relays_are_used_if_the_hosted_ones_are_chosen() {
+    let says = |chosen: bool, without: Value| {
+        describe(&json!({
+            "connections": {"phones": true, "relays": "public"},
+            "endpoint": {"state": "ready", "id": "ab", "port": 4000},
+            "hosted": {"relays": ["https://relay.example.com/"], "chosen": chosen, "without": without},
+            "phones": [],
+        }))
+    };
+    assert!(says(false, Value::Null).contains("Relays: n0.computer's public relays. "));
+    assert!(says(true, Value::Null).contains("Relays: River Pilot's relays. "));
+    let for_now = says(true, json!("devices"));
+    assert!(
+        for_now.contains("Relays: n0.computer's public relays, for now. "),
+        "{for_now}"
+    );
 }

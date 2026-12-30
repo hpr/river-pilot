@@ -1687,7 +1687,11 @@ pub(crate) fn needs_protected_dirs_for_policy(
             }
             _ => false,
         },
-        Operation::Shell { .. } | Operation::SkillUse { .. } | Operation::Compact => false,
+        Operation::Exec { .. }
+        | Operation::CancelTool { .. }
+        | Operation::Shell { .. }
+        | Operation::SkillUse { .. }
+        | Operation::Compact => false,
     }
 }
 
@@ -2244,7 +2248,11 @@ pub fn effective_class_with(
         Operation::Host { name, arguments } => {
             effective_host_class(cwd, thread_tmpdir, name, arguments, base_class, protected)
         }
-        Operation::Shell { .. } | Operation::SkillUse { .. } | Operation::Compact => base_class,
+        Operation::Exec { .. }
+        | Operation::CancelTool { .. }
+        | Operation::Shell { .. }
+        | Operation::SkillUse { .. }
+        | Operation::Compact => base_class,
     }
 }
 

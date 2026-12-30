@@ -189,3 +189,64 @@ pub use windows::{
 };
 #[cfg(all(windows, feature = "test-hooks"))]
 pub use windows::{LiveHold, Paused, hold_live_groups, hold_starts};
+
+/// Win32 `ERROR_BAD_LENGTH` (24): returned transiently by
+/// `CreateToolhelp32Snapshot` while the system process or thread list changes.
+pub const WIN32_ERROR_BAD_LENGTH: u32 = 24;
+
+/// Retries a Toolhelp32 snapshot attempt up to 16 times when it fails with
+/// [`WIN32_ERROR_BAD_LENGTH`], returning the first success or other error.
+pub fn retry_on_bad_length<T>(mut attempt: impl FnMut() -> Result<T, u32>) -> Result<T, u32> {
+    let mut last_err = 0;
+    for i in 0..16 {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(code) => {
+                last_err = code;
+                if code != WIN32_ERROR_BAD_LENGTH {
+                    break;
+                }
+                if i + 1 < 16 {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn retry_on_bad_length_retries_only_bad_length() {
+        let mut calls = 0;
+        let ok = retry_on_bad_length(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(WIN32_ERROR_BAD_LENGTH)
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(ok, Ok(42));
+        assert_eq!(calls, 3);
+
+        let mut calls = 0;
+        let other = retry_on_bad_length::<u32>(|| {
+            calls += 1;
+            Err(5)
+        });
+        assert_eq!(other, Err(5));
+        assert_eq!(calls, 1);
+
+        let mut calls = 0;
+        let exhausted = retry_on_bad_length::<u32>(|| {
+            calls += 1;
+            Err(WIN32_ERROR_BAD_LENGTH)
+        });
+        assert_eq!(exhausted, Err(WIN32_ERROR_BAD_LENGTH));
+        assert_eq!(calls, 16);
+    }
+}

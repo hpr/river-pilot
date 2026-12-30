@@ -1,6 +1,7 @@
-import { useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import { useCallback, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { placeAbove } from './placement';
+import { raise } from './topLayer';
 
 const listeners = new Set<() => void>();
 let message: { text: string; anchor: HTMLElement } | undefined;
@@ -12,6 +13,12 @@ let last: { text: string; anchor: HTMLElement } | undefined;
 export function Toast() {
   const current = useSyncExternalStore(subscribe, () => message);
   const element = useRef<HTMLDivElement>(null);
+  const mounted = useCallback((toast: HTMLDivElement | null) => {
+    element.current = toast;
+    raise(toast);
+  }, []);
+  // A modal dialog covers the body, so a toast for something in one shows inside it.
+  const layer = current && (current.anchor.closest('dialog[open]') ?? document.body);
   useLayoutEffect(() => {
     if (!current || !element.current) return;
     const toast = element.current;
@@ -26,19 +33,19 @@ export function Toast() {
       window.removeEventListener('resize', position);
       window.removeEventListener('scroll', position, true);
     };
-  }, [current]);
-  return current
+    // Once its dialog closes, the toast is drawn anew in the body.
+  }, [current, layer]);
+  return current && layer
     ? createPortal(
         <div
           className="toast"
           role="status"
-          ref={element}
+          ref={mounted}
           onMouseDown={(event) => event.preventDefault()}
         >
           {current.text}
         </div>,
-        // A modal dialog covers the body, so a toast for something in one shows inside it.
-        current.anchor.closest('dialog[open]') ?? document.body,
+        layer,
       )
     : null;
 }

@@ -473,3 +473,218 @@ async fn an_invalid_call_never_leaves_and_analytics_counts_what_does() -> Result
     assert!(sent.load(Ordering::Relaxed));
     Ok(())
 }
+
+async fn stream_body(client: &RoutedClient, stand: &Stand, request: &Request) -> Result<Value> {
+    let (events, mut seen) = tokio::sync::mpsc::channel(32);
+    let (answer, ()) = tokio::join!(client.stream(request, events), async {
+        while seen.recv().await.is_some() {}
+    });
+    answer?;
+    let service = stand.service.lock();
+    let raw = service.inference_requests.last().unwrap();
+    Ok(serde_json::from_str(&raw[raw.find('{').unwrap()..])?)
+}
+
+fn assert_uses_hosted_openai_search(body: &Value) {
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1, "{body}");
+    assert_eq!(tools[0]["type"], "web_search", "{body}");
+    assert!(
+        body["include"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "web_search_call.action.sources"),
+        "{body}"
+    );
+}
+
+fn assert_uses_search_function_tool(body: &Value) {
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1, "{body}");
+    assert_eq!(tools[0]["type"], "function", "{body}");
+    assert_eq!(tools[0]["name"], "web_search", "{body}");
+    assert!(
+        !body["include"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "web_search_call.action.sources"),
+        "{body}"
+    );
+}
+
+/// Without `"prefers_search_tool": true` in `GET /models`, OpenAI models on
+/// both the hosted account preset and a generic Responses provider keep hosted
+/// search unchanged while `searchToolOwners` continues to govern Anthropic.
+#[tokio::test]
+async fn absent_prefers_search_tool_preserves_existing_search_routing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let stand = stand().await;
+    stand.service.lock().listing = json!({
+        "object": "list",
+        "data": [
+            {"id": "gpt-fixture", "object": "model", "owned_by": "openai"},
+            {"id": "gpt-explicit-false", "object": "model", "owned_by": "openai", "prefers_search_tool": false},
+            {"id": "gpt-non-bool", "object": "model", "owned_by": "openai", "prefers_search_tool": "yes"},
+            {"id": "claude-fixture", "object": "model", "owned_by": "anthropic"}
+        ]
+    });
+    let core = core_with_preset(&stand, root.path(), true).await;
+    let responses = stand
+        .preset
+        .providers
+        .iter()
+        .find(|p| p.api == Api::Responses)
+        .unwrap();
+    let claude = stand
+        .preset
+        .providers
+        .iter()
+        .find(|p| p.api == Api::Messages)
+        .unwrap();
+
+    // Add a generic standalone Responses provider (no preset, no owner dialects)
+    // backed by the same listing to confirm absence invariance outside presets.
+    let mut generic = crate::provider::Provider::new(
+        "generic",
+        Api::Responses,
+        responses.base_url.clone(),
+        responses.credential.clone(),
+    );
+    generic.dialect.hosted_search = true;
+    generic.models.url = responses.models.url.clone();
+    core.state.config.lock().providers.push(generic);
+
+    let client = RoutedClient::new(core.clone());
+    for model_ref in [
+        format!("{}/gpt-fixture", responses.id),
+        format!("{}/gpt-explicit-false", responses.id),
+        format!("{}/gpt-non-bool", responses.id),
+        "generic/gpt-fixture".to_owned(),
+    ] {
+        let route = crate::providers::route(&core.state, &model_ref).await?;
+        assert!(!route.listing_prefers_search_tool, "{model_ref}");
+        assert!(!route.dialect.prefers_search_tool, "{model_ref}");
+        let body = stream_body(&client, &stand, &asking(model_ref)).await?;
+        assert_uses_hosted_openai_search(&body);
+    }
+
+    // Anthropic still follows the preset's `searchToolOwners`.
+    let claude_ref = format!("{}/claude-fixture", claude.id);
+    let claude_route = crate::providers::route(&core.state, &claude_ref).await?;
+    assert!(!claude_route.listing_prefers_search_tool);
+    assert!(claude_route.dialect.prefers_search_tool);
+    let claude_body = stream_body(&client, &stand, &asking(claude_ref)).await?;
+    let claude_tools = claude_body["tools"].as_array().unwrap();
+    assert_eq!(claude_tools.len(), 1, "{claude_body}");
+    assert_eq!(claude_tools[0]["name"], "web_search", "{claude_body}");
+    assert!(claude_tools[0]["input_schema"].is_object(), "{claude_body}");
+    Ok(())
+}
+
+/// `"prefers_search_tool": true` in `GET /models` switches only the flagged
+/// model to River Pilot's `web_search` function tool when the session offers
+/// it, falls back to hosted search when `request.tools` is empty, and leaves
+/// unflagged or non-boolean sibling models on hosted search.
+#[tokio::test]
+async fn listing_prefers_search_tool_switches_only_flagged_models() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let stand = stand().await;
+    stand.service.lock().listing = json!({
+        "object": "list",
+        "data": [
+            {"id": "gpt-fixture", "object": "model", "owned_by": "openai", "prefers_search_tool": true},
+            {"id": "gpt-direct", "object": "model", "owned_by": "openai"},
+            {"id": "gpt-bad-type", "object": "model", "owned_by": "openai", "prefers_search_tool": "yes"}
+        ]
+    });
+    let core = core_with_preset(&stand, root.path(), true).await;
+    let responses = stand
+        .preset
+        .providers
+        .iter()
+        .find(|p| p.api == Api::Responses)
+        .unwrap();
+
+    // A third-party listed hosted-search provider with no `model_offer_field`
+    // must NEVER honor `prefers_search_tool` even when its cached listing sets it.
+    let mut third_party = crate::provider::Provider::new(
+        "third-party",
+        Api::Responses,
+        responses.base_url.clone(),
+        responses.credential.clone(),
+    );
+    third_party.dialect.hosted_search = true;
+    third_party.models.url = responses.models.url.clone();
+    core.state.config.lock().providers.push(third_party.clone());
+    core.state.catalog.models(&third_party, false).await?;
+
+    let client = RoutedClient::new(core.clone());
+    let mut opted_in = asking(format!("{}/gpt-fixture", responses.id));
+    let body = stream_body(&client, &stand, &opted_in).await?;
+    assert_uses_search_function_tool(&body);
+
+    // When the session offers no `web_search` tool, fall back to hosted search.
+    opted_in.tools.clear();
+    let fallback = stream_body(&client, &stand, &opted_in).await?;
+    assert_uses_hosted_openai_search(&fallback);
+
+    // Sibling OpenAI models without boolean `true` keep hosted search.
+    for sibling in ["gpt-direct", "gpt-bad-type"] {
+        let body = stream_body(
+            &client,
+            &stand,
+            &asking(format!("{}/{sibling}", responses.id)),
+        )
+        .await?;
+        assert_uses_hosted_openai_search(&body);
+    }
+
+    // Third-party provider keeps hosted search even for the flagged model.
+    let tp_body = stream_body(&client, &stand, &asking("third-party/gpt-fixture".into())).await?;
+    assert_uses_hosted_openai_search(&tp_body);
+    Ok(())
+}
+
+/// A context-window tier that overrides `modelId` rebuilds `route.dialect` in
+/// `client_for`, and must preserve `listing_prefers_search_tool`.
+#[tokio::test]
+async fn listing_prefers_search_tool_survives_context_window_model_id_rebuild() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let stand = stand().await;
+    stand.service.lock().listing = json!({
+        "object": "list",
+        "data": [
+            {"id": "gpt-fixture", "object": "model", "owned_by": "openai", "prefers_search_tool": true}
+        ]
+    });
+    let core = core_with_preset(&stand, root.path(), true).await;
+    let responses = stand
+        .preset
+        .providers
+        .iter()
+        .find(|p| p.api == Api::Responses)
+        .unwrap();
+    let model_ref = format!("{}/gpt-fixture", responses.id);
+    core.state.config.lock().models.insert(
+        model_ref.clone(),
+        crate::config::ModelInfo {
+            context_windows: vec![200_000, 1_000_000],
+            windows: [(
+                "1000000".into(),
+                crate::config::WindowOverride {
+                    model_id: Some("gpt-fixture-long".into()),
+                    header: None,
+                },
+            )]
+            .into(),
+        },
+    );
+
+    let client = RoutedClient::new(core.clone()).with_window(1_000_000);
+    let body = stream_body(&client, &stand, &asking(model_ref)).await?;
+    assert_eq!(body["model"], "gpt-fixture-long", "{body}");
+    assert_uses_search_function_tool(&body);
+    Ok(())
+}

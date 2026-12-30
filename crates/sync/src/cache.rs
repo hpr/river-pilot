@@ -400,6 +400,7 @@ fn connect(path: &Path) -> Result<Connection> {
         Connection::open(path).with_context(|| format!("opening the cache {}", path.display()))?;
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "journal_size_limit", 16 << 20)?;
     Ok(conn)
 }

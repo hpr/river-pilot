@@ -1,8 +1,9 @@
 import { backend } from './api';
 import type { AttachState } from './HostChip';
 import { outboxSnapshot } from './outbox';
-import type { Changes } from './rows';
+import { rowsStore, type Changes, type TurnsFloorChange } from './rows';
 import { isControlItem } from './state';
+import { isUpdate, needsCopy } from './transcriptView';
 import type { Item, RuntimeEvent, Thread } from './types';
 
 /** Whether `thread` is a fork whose history is still being copied. */
@@ -107,6 +108,14 @@ export function overRows(rows: Item[], whole: Item[]): Item[] {
 }
 
 const finished = (item: Item) => item.state === 'complete' || item.state === 'resolved';
+
+const keepForRowsFloor = (item: Item, floor: number, keepIds?: ReadonlySet<string>) =>
+  item.seq === undefined ||
+  item.seq >= floor ||
+  item.state === 'running' ||
+  item.state === 'pending' ||
+  isActiveOffPage(item) ||
+  keepIds?.has(item.id) === true;
 
 const isActiveOffPage = (item: Item) =>
   !item.originThreadId &&
@@ -628,10 +637,16 @@ export function createTranscriptCache(
      * change log and the live lane bring, and the spans read with `span`.
      */
     rows?: boolean;
+    /** Oldest retained `turns` row seq for a `rows` entry; settled older items are dropped. */
+    rowsFloor?: number;
+    /** Question IDs below `rowsFloor` still referenced by kept turns or queued answers. */
+    rowsKeepIds?: ReadonlySet<string>;
+    /** Incremented on each `trimRows` call so in-flight reads detect trims that raced them. */
+    trimEpoch?: number;
     /** The span reads in flight, by first seq. */
     spanReads?: Map<number, { through: number; read: Promise<void> }>;
     /** The item reads in flight, by item id. */
-    itemReads?: Map<string, Promise<number | undefined>>;
+    itemReads?: Map<string, Promise<Item | undefined>>;
   };
   const entries = new Map<string, Entry>();
   const deleted = new Map<string, Set<string>>();
@@ -825,6 +840,9 @@ export function createTranscriptCache(
           target.stale = undefined;
           if (!target.again) target.resetReadThrough = false;
         }
+        if (target.rows && target.rowsFloor !== undefined) {
+          items = items.filter((item) => keepForRowsFloor(item, target.rowsFloor!));
+        }
         target.state = {
           items,
           spans: target.state.spans,
@@ -905,12 +923,13 @@ export function createTranscriptCache(
     });
   }
 
-  function seedRows(threadId: string, items: Item[]) {
+  function seedRows(threadId: string, items: Item[], rowsFloor?: number) {
     entries.set(threadId, {
       state: { items, rows: true, epoch: ++epochs, loaded: true, loading: false, before: null },
       updates: [],
       used: ++clock,
       rows: true,
+      ...(rowsFloor !== undefined && Number.isFinite(rowsFloor) ? { rowsFloor } : {}),
     });
   }
 
@@ -931,16 +950,24 @@ export function createTranscriptCache(
   }
 
   async function readItem(threadId: string, itemId: string, entry: Entry | undefined) {
+    const trimEpoch = entry?.trimEpoch ?? 0;
     const page = await fetchRange(threadId, { item: itemId });
     const found = page.items.find((item) => item.id === itemId);
-    if (found && entry?.rows && entries.get(threadId) === entry) {
+    if (
+      found &&
+      entry?.rows &&
+      entries.get(threadId) === entry &&
+      ((entry.trimEpoch ?? 0) === trimEpoch ||
+        entry.rowsFloor === undefined ||
+        keepForRowsFloor(found, entry.rowsFloor, entry.rowsKeepIds))
+    ) {
       const items = holdRead(threadId, entry, [found]);
       if (items !== entry.state.items) {
         entry.state = { ...entry.state, items };
         notify(threadId);
       }
     }
-    return found?.seq;
+    return found && !deleted.get(threadId)?.has(found.id) ? found : undefined;
   }
 
   function endHold(entry: Entry) {
@@ -1131,12 +1158,71 @@ export function createTranscriptCache(
       if (entry?.request) {
         entry.rows = true;
         entry.needsRefresh = false;
+        const floor = rowsStore.turnsFloor(threadId);
+        if (floor !== undefined && Number.isFinite(floor)) entry.rowsFloor = floor;
         entry.state = { ...entry.state, rows: true, epoch: ++epochs };
         notify(threadId);
         return;
       }
-      seedRows(threadId, entry?.state.loaded ? entry.state.items : []);
+      seedRows(
+        threadId,
+        entry?.state.loaded ? entry.state.items : [],
+        rowsStore.turnsFloor(threadId),
+      );
       notify(threadId);
+    },
+    /**
+     * Drops settled items and cached spans older than `floor` for a thread shown
+     * from its `turns` rows, keeping live/pending items, open controls, and `keepIds`.
+     */
+    trimRows(threadId: string, floor: number, keepIds?: ReadonlySet<string>) {
+      const entry = entries.get(threadId);
+      if (!entry?.rows || !Number.isFinite(floor)) return;
+      const nextFloor = Math.max(entry.rowsFloor ?? -Infinity, floor);
+      entry.rowsFloor = nextFloor;
+      entry.rowsKeepIds = keepIds?.size ? keepIds : undefined;
+      entry.trimEpoch = (entry.trimEpoch ?? 0) + 1;
+      const keptItems = entry.state.items.filter((item) =>
+        keepForRowsFloor(item, nextFloor, keepIds),
+      );
+      let keptSpans = entry.state.spans;
+      let spansChanged = false;
+      if (keptSpans?.size) {
+        const next = new Map<number, number>();
+        for (const [from, through] of keptSpans) {
+          if (from >= nextFloor) next.set(from, through);
+          else spansChanged = true;
+        }
+        if (spansChanged) keptSpans = next.size ? next : undefined;
+      }
+      if (keptItems.length === entry.state.items.length && !spansChanged) return;
+      entry.state = { ...entry.state, items: keptItems, spans: keptSpans };
+      notify(threadId);
+    },
+    /** Updates or clears the `rows` item floor when `turns` pages load older rows or release. */
+    applyTurnsFloor(change: TurnsFloorChange) {
+      if (change.kind === 'trim') {
+        this.trimRows(change.threadId, change.floor, change.keepIds);
+        return;
+      }
+      const entry = entries.get(change.threadId);
+      if (!entry?.rows) return;
+      if (change.kind === 'release') {
+        if (!listeners.has(change.threadId) && !entry.held) {
+          entries.delete(change.threadId);
+          entry.state = empty;
+          entry.updates = [];
+        } else {
+          entry.rowsFloor = undefined;
+          entry.rowsKeepIds = undefined;
+        }
+        return;
+      }
+      entry.rowsFloor =
+        change.floor === -Infinity
+          ? undefined
+          : Math.min(entry.rowsFloor ?? change.floor, change.floor);
+      if (entry.rowsFloor === undefined) entry.rowsKeepIds = undefined;
     },
     /**
      * Thread `threadId` is read by page again, as when its owner stops
@@ -1166,9 +1252,16 @@ export function createTranscriptCache(
       // further, as a refold that grew the span asks, reads again after it.
       if (running && running.through >= (through ?? Infinity)) return running.read;
       if (running) return running.read.then(() => this.span(threadId, from, through));
+      const trimEpoch = entry.trimEpoch ?? 0;
       const read = fetchRange(threadId, { from, through })
         .then((page) => {
-          if (entries.get(threadId) !== entry) return;
+          if (
+            entries.get(threadId) !== entry ||
+            (entry.rowsFloor !== undefined &&
+              ((through ?? Infinity) < entry.rowsFloor ||
+                ((entry.trimEpoch ?? 0) !== trimEpoch && from < entry.rowsFloor)))
+          )
+            return;
           const items = holdRead(threadId, entry, [...page.items, ...(page.related ?? [])]);
           const spans = new Map(entry.state.spans).set(from, through ?? Infinity);
           entry.state = { ...entry.state, items, spans };
@@ -1181,10 +1274,10 @@ export function createTranscriptCache(
     },
     /**
      * Reads item `itemId` of a thread shown from its rows whole from its host,
-     * holds it over the rows, and gives its seq: for a jump to it, or for an
-     * entry its row holds cut.
+     * holding it over the rows unless an intervening trim evicted its range,
+     * and returns the fetched item directly.
      */
-    item(threadId: string, itemId: string): Promise<number | undefined> {
+    findItem(threadId: string, itemId: string): Promise<Item | undefined> {
       const entry = entries.get(threadId);
       const reads = entry?.rows ? (entry.itemReads ??= new Map()) : undefined;
       const running = reads?.get(itemId);
@@ -1192,6 +1285,87 @@ export function createTranscriptCache(
       const read = readItem(threadId, itemId, entry).finally(() => reads?.delete(itemId));
       reads?.set(itemId, read);
       return read;
+    },
+    /**
+     * Reads item `itemId` of a thread shown from its rows whole from its host,
+     * holds it over the rows, and gives its seq: for a jump to it, or for an
+     * entry its row holds cut.
+     */
+    item(threadId: string, itemId: string): Promise<number | undefined> {
+      return this.findItem(threadId, itemId).then((found) => found?.seq);
+    },
+    /**
+     * Reads several items of a thread shown from its rows concurrently and
+     * commits every item that succeeded in one store update and notification,
+     * avoiding back-to-back full transcript re-renders when switching to a
+     * thread with multiple cut tail entries. With `again`, items already held
+     * are read too.
+     */
+    items(
+      threadId: string,
+      itemIds: readonly string[],
+      onError?: (id: string, error: unknown) => void,
+      again = false,
+    ): Promise<void> {
+      const entry = entries.get(threadId);
+      const reads = entry?.rows ? (entry.itemReads ??= new Map()) : undefined;
+      const held = entry ? new Set(entry.state.items.map((item) => item.id)) : undefined;
+      const unique: string[] = [];
+      const seen = new Set<string>();
+      for (const id of itemIds) {
+        if (!id || seen.has(id) || (!again && held?.has(id)) || reads?.has(id)) continue;
+        seen.add(id);
+        unique.push(id);
+      }
+      if (!unique.length) return Promise.resolve();
+      const byId = new Map<string, Item>();
+      const fetched: Item[] = [];
+      const trimEpoch = entry?.trimEpoch ?? 0;
+      const batch = Promise.allSettled(
+        unique.map((itemId) =>
+          fetchRange(threadId, { item: itemId }).then(
+            (page) => {
+              const found = page.items.find((item) => item.id === itemId);
+              if (found) {
+                byId.set(itemId, found);
+                fetched.push(found);
+              }
+            },
+            (error: unknown) => {
+              onError?.(itemId, error);
+            },
+          ),
+        ),
+      )
+        .then(() => {
+          if (fetched.length && entry?.rows && entries.get(threadId) === entry) {
+            const toHold =
+              (entry.trimEpoch ?? 0) !== trimEpoch && entry.rowsFloor !== undefined
+                ? fetched.filter((item) =>
+                    keepForRowsFloor(item, entry.rowsFloor!, entry.rowsKeepIds),
+                  )
+                : fetched;
+            if (!toHold.length) return;
+            const items = holdRead(threadId, entry, toHold);
+            if (items !== entry.state.items) {
+              entry.state = { ...entry.state, items };
+              notify(threadId);
+              if (!listeners.has(threadId)) scheduleEvict();
+            }
+          }
+        })
+        .finally(() => {
+          for (const itemId of unique) reads?.delete(itemId);
+        });
+      if (reads) {
+        for (const itemId of unique) {
+          reads.set(
+            itemId,
+            batch.then(() => (deleted.get(threadId)?.has(itemId) ? undefined : byId.get(itemId))),
+          );
+        }
+      }
+      return batch;
     },
     /**
      * Loads the latest page of threads the user is likely to open next,
@@ -1334,9 +1508,30 @@ export function createTranscriptCache(
         if (!entry) continue;
         // The rows are read again by their own reset; the items and spans held
         // over them may have missed changes, so they go, and open spans read again.
+        // A message on screen that shows only as this copy, as a reply being written,
+        // stays until it is read again; the log says if it ended or was deleted.
         if (entry.rows) {
-          seedRows(threadId, []);
+          const turns = listeners.has(threadId) && rowsStore.get().turns.get(threadId);
+          const copied = new Set(
+            turns
+              ? [...turns.values()].flatMap((row) => row.filter(needsCopy).map(({ id }) => id))
+              : [],
+          );
+          const kept = entry.state.items.filter(
+            (item) =>
+              (copied.has(item.id) || (turns && item.state === 'running' && isUpdate(item))) &&
+              !(replaceAll && item.originThreadId),
+          );
+          seedRows(threadId, kept, rowsStore.turnsFloor(threadId));
           notify(threadId);
+          const failed = (id: string, error: unknown) =>
+            console.debug('Could not read a transcript entry again', id, error);
+          void this.items(
+            threadId,
+            kept.map(({ id }) => id),
+            failed,
+            true,
+          );
           continue;
         }
         if (entry.held) {
@@ -1409,6 +1604,12 @@ export function createTranscriptCache(
         }
       }
       if (changes.everything) {
+        // The log entries before this snapshot never come, such as the end of a reply.
+        for (const [threadId, entry] of [...entries]) {
+          if (!entry.rows) continue;
+          seedRows(threadId, []);
+          notify(threadId);
+        }
         const localIds = new Set(changes.threads.map((thread) => thread.id));
         for (const threadId of [...copying]) {
           if (!localIds.has(threadId) && !isPeerThread(threadId)) copying.delete(threadId);
@@ -1429,15 +1630,19 @@ export function createTranscriptCache(
         markDeleted(threadId, id);
       }
       for (const [threadId, { items, gone }] of byThread) {
-        // Rows older than the loaded pages belong to a page not loaded yet;
-        // only those already shown take their new copy.
+        // Rows older than the loaded pages (or trimmed turns floor) belong to history
+        // not loaded yet; only items already shown, live, or open controls take their copy.
         update(threadId, (current, floor) => {
+          const entry = entries.get(threadId);
+          const rowsFloor = entry?.rows ? entry.rowsFloor : undefined;
           const kept = gone.size ? current.filter((item) => !gone.has(item.id)) : current;
           const shown = new Set(kept.map((item) => item.id));
-          const fresh = items.filter(
-            (item) =>
-              floor === null || shown.has(item.id) || (item.seq !== undefined && item.seq > floor),
-          );
+          const fresh = items.filter((item) => {
+            if (shown.has(item.id)) return true;
+            if (rowsFloor !== undefined)
+              return keepForRowsFloor(item, rowsFloor, entry?.rowsKeepIds);
+            return floor === null || (item.seq !== undefined && item.seq > floor);
+          });
           return fresh.length ? putItems(kept, fresh) : kept;
         });
       }
@@ -1498,3 +1703,28 @@ export function createTranscriptCache(
 }
 
 export type TranscriptCache = ReturnType<typeof createTranscriptCache>;
+
+const turnsTrimFollows = new WeakMap<TranscriptCache, { count: number; stop: () => void }>();
+
+/** Keeps `cache`'s `rows`-mode entries trimmed in lockstep with `rowsStore` turns trims. */
+export function followTurnsTrim(cache: TranscriptCache): () => void {
+  let entry = turnsTrimFollows.get(cache);
+  if (!entry) {
+    entry = {
+      count: 0,
+      stop: rowsStore.onTurnsFloor((change) => cache.applyTurnsFloor(change)),
+    };
+    turnsTrimFollows.set(cache, entry);
+  }
+  entry.count += 1;
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    entry.count -= 1;
+    if (entry.count === 0 && turnsTrimFollows.get(cache) === entry) {
+      turnsTrimFollows.delete(cache);
+      entry.stop();
+    }
+  };
+}

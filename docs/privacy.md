@@ -406,6 +406,10 @@ entry and closes its live `river-pilot/link/1` and `river-pilot/ssh/1`
 connections immediately, and
 **Full reset** removes `iroh-hosts.toml` and `iroh-links.toml`.
 
+Whenever a linked computer connects to this one while its Iroh endpoint runs,
+this one says its own endpoint id and relays (never its addresses), so that the
+other finds it again after they have changed. Nobody else is told.
+
 ## Update checks
 
 **Check for updates automatically**, on by default and changed in Settings →

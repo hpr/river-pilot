@@ -4,12 +4,13 @@
  */
 import type {
   ConnectionsConfig,
+  HostedRelays,
   LookupSetting,
   PairedPhone,
   PhoneAddress,
   PhonePlatform,
   PhoneStatus,
-  RelaysSetting,
+  ShownConnections,
 } from './types';
 
 export const PLATFORMS: Record<PhonePlatform, string> = {
@@ -98,9 +99,33 @@ export function relayHost(url: string) {
   }
 }
 
-/** Which of the three choices `relays` is. */
-export function relayChoice(relays: RelaysSetting): 'public' | 'custom' | 'none' {
-  return Array.isArray(relays) ? 'custom' : relays;
+/** River Pilot's relays, as the daemon says: none in most builds, or from an older daemon. */
+type Hosted = HostedRelays | null | undefined;
+type Relays = ShownConnections['relays'];
+
+export const isHosted = (url: string, hosted: Hosted) =>
+  !!hosted?.relays.some((relay) => sameUrl(relay, url));
+
+/** Whether `relays` are River Pilot's, or a list of the user's own with any of them in it. */
+export const anyHosted = (relays: Relays, hosted: Hosted) =>
+  relays === 'hosted' || (Array.isArray(relays) && relays.some((url) => isHosted(url, hosted)));
+
+const WITHOUT: Record<NonNullable<HostedRelays['without']>, string> = {
+  devices: 'it has more phones and linked computers than River Pilot’s relays allow (20).',
+  team: 'team sharing is on, and teammates can’t connect through River Pilot’s relays yet.',
+  down: 'River Pilot’s relays stopped answering. It tries them again after the next River Pilot update or a restart of this computer.',
+  unregistered: 'it hasn’t been able to register with River Pilot’s relays yet. It keeps trying.',
+};
+
+/** What this computer uses for now instead of River Pilot's relays, and why, if it does. */
+export function withoutHosted(relays: Relays, hosted: Hosted) {
+  // A newer daemon may have a reason this window does not know.
+  const why = hosted?.without && WITHOUT[hosted.without];
+  if (!why || !anyHosted(relays, hosted)) return undefined;
+  const listed = Array.isArray(relays) ? relays : [];
+  const own = listed.filter((url) => !isHosted(url, hosted)).map(relayHost);
+  const used = own.length ? new Intl.ListFormat('en').format(own) : 'the public relays';
+  return `This computer uses ${used} for now, because ${why}`;
 }
 
 /**
@@ -153,7 +178,7 @@ export function sameUrl(a: string, b: string) {
 export const DEFAULT_PORT_MAPPING: boolean = false;
 
 /** Effective `portMapping` preference, resolving absent to the default. */
-function portMappingWanted(connections: ConnectionsConfig) {
+function portMappingWanted(connections: ShownConnections) {
   return connections.portMapping ?? DEFAULT_PORT_MAPPING;
 }
 
@@ -161,13 +186,14 @@ function portMappingWanted(connections: ConnectionsConfig) {
  * Whether the endpoint asks the router to forward its port: only ever with
  * every network interface, and off by default until turned on.
  */
-export function portMapped(connections: ConnectionsConfig) {
+export function portMapped(connections: ShownConnections) {
   return connections.listen === 'all' && portMappingWanted(connections);
 }
 
 /** The lookup service in effect: the one set, or the default that goes with the relays. */
-export function lookupInEffect(connections: ConnectionsConfig): LookupSetting {
-  return connections.lookup ?? (connections.relays === 'public' ? 'public' : 'none');
+export function lookupInEffect(connections: ShownConnections, hosted?: Hosted): LookupSetting {
+  const { lookup, relays } = connections;
+  return lookup ?? (relays === 'public' || anyHosted(relays, hosted) ? 'public' : 'none');
 }
 
 /**
@@ -175,19 +201,23 @@ export function lookupInEffect(connections: ConnectionsConfig): LookupSetting {
  * not yet saved, against those the daemon reports it runs with. A port left
  * to the first start matches the one it picked.
  */
-export function applied(shown: ConnectionsConfig, running: ConnectionsConfig | null | undefined) {
+export function applied(
+  shown: ShownConnections,
+  running: ConnectionsConfig | null | undefined,
+  hosted?: Hosted,
+) {
   if (!running) return !shown.phones;
   const same = (a: string | string[], b: string | string[]) =>
     Array.isArray(a) && Array.isArray(b)
       ? a.length === b.length && a.every((url, index) => sameUrl(url, b[index]))
       : a === b;
-  const lookup = (connections: ConnectionsConfig) => {
-    const effect = lookupInEffect(connections);
+  const lookup = (connections: ShownConnections) => {
+    const effect = lookupInEffect(connections, hosted);
     return effect === 'public' || effect === 'none' ? effect : [effect];
   };
   return (
     shown.phones === running.phones &&
-    same(shown.relays, running.relays) &&
+    same(shown.relays, hosted?.chosen ? 'hosted' : running.relays) &&
     same(lookup(shown), lookup(running)) &&
     same(shown.listen, running.listen) &&
     portMappingWanted(shown) === portMappingWanted(running) &&
@@ -202,7 +232,7 @@ export function applied(shown: ConnectionsConfig, running: ConnectionsConfig | n
  * stops.
  */
 export function describe(
-  shown: ConnectionsConfig,
+  shown: ShownConnections,
   status: PhoneStatus | undefined,
   saved: boolean,
 ): string {

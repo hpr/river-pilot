@@ -313,25 +313,18 @@ impl Drop for ProcessHandle {
 fn resume_process_threads(pid: u32) -> io::Result<()> {
     // `CreateToolhelp32Snapshot` can transiently fail with `ERROR_BAD_LENGTH`
     // while the system thread list is changing; retry a few times.
-    let mut snapshot = INVALID_HANDLE_VALUE;
-    let mut last_err = None;
-    for _ in 0..16 {
+    const _: () = assert!(crate::WIN32_ERROR_BAD_LENGTH == ERROR_BAD_LENGTH);
+    let snapshot = crate::retry_on_bad_length(|| {
         // SAFETY: taking a system-wide thread snapshot.
         let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
-            snapshot = handle;
-            break;
+            Ok(handle)
+        } else {
+            // SAFETY: immediately follows a failed Win32 call.
+            Err(unsafe { GetLastError() })
         }
-        let code = unsafe { GetLastError() };
-        last_err = Some(io::Error::from_raw_os_error(code as i32));
-        if code != ERROR_BAD_LENGTH {
-            break;
-        }
-        std::thread::yield_now();
-    }
-    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-        return Err(last_err.unwrap_or_else(io::Error::last_os_error));
-    }
+    })
+    .map_err(|code| io::Error::from_raw_os_error(code as i32))?;
     struct SnapshotGuard(HANDLE);
     impl Drop for SnapshotGuard {
         fn drop(&mut self) {
@@ -1154,6 +1147,11 @@ impl Grouped {
             "PATH set again after the program was found along the one given (`with_path`)"
         );
         self.command.env(key, value);
+        self
+    }
+
+    pub fn env_clear(&mut self) -> &mut Self {
+        self.command.env_clear();
         self
     }
 

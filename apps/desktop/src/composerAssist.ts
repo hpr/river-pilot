@@ -84,12 +84,64 @@ const MIRROR_STYLES = [
   'direction',
 ] as const;
 
+interface MirrorPool {
+  host: HTMLDivElement;
+  mirror: HTMLTextAreaElement;
+  applied: string[];
+  appliedWidth: string;
+}
+
+const mirrorPools = new WeakMap<Document, MirrorPool>();
+
+function getMirrorPool(doc: Document): MirrorPool {
+  let pool = mirrorPools.get(doc);
+  if (!pool) {
+    const host = doc.createElement('div');
+    host.setAttribute('aria-hidden', 'true');
+    host.style.position = 'fixed';
+    host.style.top = '-9999px';
+    host.style.left = '-9999px';
+    host.style.width = '1px';
+    host.style.height = '1px';
+    host.style.overflow = 'hidden';
+    host.style.visibility = 'hidden';
+    host.style.pointerEvents = 'none';
+    host.style.contain = 'strict';
+    const mirror = doc.createElement('textarea');
+    mirror.setAttribute('aria-hidden', 'true');
+    mirror.tabIndex = -1;
+    mirror.readOnly = true;
+    mirror.style.position = 'absolute';
+    mirror.style.top = '0';
+    mirror.style.left = '0';
+    mirror.style.visibility = 'hidden';
+    mirror.style.pointerEvents = 'none';
+    mirror.style.overflow = 'hidden';
+    mirror.style.resize = 'none';
+    mirror.style.contain = 'layout style';
+    // Keep the reused mirror inside a closed shadow root on a `contain: strict` host
+    // so repeated measurements never mutate `document.body`, never invalidate layout
+    // outside the host, and stay invisible to `document.querySelectorAll('textarea')`.
+    const root =
+      typeof host.attachShadow === 'function' ? host.attachShadow({ mode: 'closed' }) : host;
+    root.append(mirror);
+    doc.body.append(host);
+    pool = { host, mirror, applied: new Array<string>(MIRROR_STYLES.length), appliedWidth: '' };
+    mirrorPools.set(doc, pool);
+  } else if (!pool.host.isConnected) {
+    doc.body.append(pool.host);
+  }
+  return pool;
+}
+
 /**
  * Fits `element`'s height to its text without letting its parent collapse
- * during measurement. When laid out in a browser, measures in an off-flow
- * mirror so the live box never collapses and fractional WebView zoom rounding
- * is absorbed; falls back to locking the parent's height and preserving
- * `element.scrollTop` when `clientWidth` is unavailable (e.g. jsdom).
+ * during measurement. When laid out in a browser, measures in a reused
+ * off-flow mirror inside a `contain: strict` host so the live box never
+ * collapses, `document.body` is never mutated per edit, and fractional
+ * WebView zoom rounding is absorbed; falls back to locking the parent's
+ * height and preserving `element.scrollTop` when `clientWidth` is unavailable
+ * (e.g. jsdom).
  */
 export function fitTextHeight(
   element: HTMLTextAreaElement,
@@ -110,22 +162,19 @@ export function fitTextHeight(
     return;
   }
   const style = getComputedStyle(element);
-  const mirror = doc.createElement('textarea');
-  mirror.setAttribute('aria-hidden', 'true');
-  mirror.tabIndex = -1;
-  mirror.readOnly = true;
-  mirror.rows = element.rows;
-  mirror.value = element.value;
-  mirror.placeholder = element.placeholder;
-  mirror.style.position = 'fixed';
-  mirror.style.top = '-9999px';
-  mirror.style.left = '-9999px';
-  mirror.style.visibility = 'hidden';
-  mirror.style.pointerEvents = 'none';
-  mirror.style.overflow = 'hidden';
-  mirror.style.resize = 'none';
-  mirror.style.contain = 'layout style';
-  for (const property of MIRROR_STYLES) mirror.style[property] = style[property];
+  const pool = getMirrorPool(doc);
+  const { mirror, applied } = pool;
+  if (mirror.rows !== element.rows) mirror.rows = element.rows;
+  if (mirror.value !== element.value) mirror.value = element.value;
+  if (mirror.placeholder !== element.placeholder) mirror.placeholder = element.placeholder;
+  for (let i = 0; i < MIRROR_STYLES.length; i++) {
+    const property = MIRROR_STYLES[i];
+    const value = style[property];
+    if (applied[i] !== value) {
+      applied[i] = value;
+      mirror.style[property] = value;
+    }
+  }
   const bordersX =
     (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.borderRightWidth) || 0);
   const bordersY =
@@ -151,52 +200,69 @@ export function fitTextHeight(
   );
   const innerWidth =
     rectWidth > 0 ? Math.max(0, rectWidth - bordersX - scrollbarGutter) : element.clientWidth;
-  mirror.style.width =
+  const mirrorWidth =
     style.boxSizing === 'border-box'
       ? `${innerWidth + bordersX}px`
       : `${Math.max(0, innerWidth - paddingsX)}px`;
+  if (pool.appliedWidth !== mirrorWidth) {
+    pool.appliedWidth = mirrorWidth;
+    mirror.style.width = mirrorWidth;
+  }
   mirror.style.height = measureHeight;
   mirror.style.minHeight = measureHeight === '0' ? '0' : style.minHeight;
   mirror.style.maxHeight = 'none';
-  doc.body.append(mirror);
-  let target: number;
-  try {
-    target = Math.max(0, mirror.scrollHeight + (extra || bordersY) - paddingsY);
-    // At fractional WebView zoom, CSS-pixel rounding of scrollHeight can leave a
-    // 1px overflow when applied back as height; absorb that on the off-flow mirror.
-    for (let step = 0; step < 3; step++) {
-      mirror.style.height = `${target}px`;
-      const rounding = mirror.scrollHeight - mirror.clientHeight;
-      if (rounding <= 0 || rounding > 2) break;
-      target += rounding;
-    }
-  } finally {
-    mirror.remove();
+  let target = Math.max(0, mirror.scrollHeight + (extra || bordersY) - paddingsY);
+  // At fractional WebView zoom, CSS-pixel rounding of scrollHeight can leave a
+  // 1px overflow when applied back as height; absorb that on the off-flow mirror.
+  for (let step = 0; step < 3; step++) {
+    mirror.style.height = `${target}px`;
+    const rounding = mirror.scrollHeight - mirror.clientHeight;
+    if (rounding <= 0 || rounding > 2) break;
+    target += rounding;
   }
   const next = `${target}px`;
   if (element.style.height !== next) element.style.height = next;
 }
 
-function observeTextWidth(element: HTMLTextAreaElement): () => void {
+function observeTextBox(
+  element: HTMLTextAreaElement,
+  refit: (element: HTMLTextAreaElement) => void,
+  isAtMax: () => boolean,
+): () => void {
   let width = element.clientWidth;
+  let windowHeight = window.innerHeight;
   let frame = 0;
+  const schedule = () => {
+    // Resizing the observed box inside its own callback triggers a ResizeObserver loop error.
+    window.cancelAnimationFrame(frame);
+    frame = window.requestAnimationFrame(() => refit(element));
+  };
   const observer = new ResizeObserver(() => {
     if (element.clientWidth === width) return;
     width = element.clientWidth;
-    // Resizing the observed box inside its own callback triggers a ResizeObserver loop error.
-    window.cancelAnimationFrame(frame);
-    frame = window.requestAnimationFrame(() => fitTextHeight(element));
+    schedule();
   });
+  const onWindowResize = () => {
+    if (window.innerHeight === windowHeight) return;
+    windowHeight = window.innerHeight;
+    // CSS `max-height` uses viewport units (e.g. `min(40vh, 320px)`), so a taller
+    // window can raise the cap above a frozen `atMax` height without changing width.
+    if (isAtMax()) schedule();
+  };
   observer.observe(element);
+  window.addEventListener('resize', onWindowResize);
   return () => {
     window.cancelAnimationFrame(frame);
     observer.disconnect();
+    window.removeEventListener('resize', onWindowResize);
   };
 }
 
 /**
  * Keeps `ref`'s textarea sized to `text` and `fontSize`, refitting on width
- * changes without recreating its `ResizeObserver` on every keystroke.
+ * changes (and vertical window resizes while capped at `max-height`) without
+ * recreating its `ResizeObserver` on every keystroke and skipping measurement
+ * when the box's height cannot have changed.
  */
 export function useGrowWithText(
   ref: RefObject<HTMLTextAreaElement | null>,
@@ -204,28 +270,61 @@ export function useGrowWithText(
   fontSize?: number,
 ): void {
   const previous = useRef<{ text: string; fontSize?: number } | undefined>(undefined);
+  const baseHeight = useRef(0);
+  const fitState = useRef({ atMin: false, atMax: false, maxHeight: Number.POSITIVE_INFINITY });
+  const recordFitState = (element: HTMLTextAreaElement, currentText: string) => {
+    if (element.clientHeight <= 0) {
+      fitState.current = { atMin: false, atMax: false, maxHeight: Number.POSITIVE_INFINITY };
+      return;
+    }
+    const fitted = parseFloat(element.style.height) || 0;
+    const style = getComputedStyle(element);
+    const maxH = parseFloat(style.maxHeight);
+    const minH = parseFloat(style.minHeight) || 0;
+    if (!currentText && fitted > 0) baseHeight.current = fitted;
+    fitState.current = {
+      atMin: fitted > 0 && fitted <= Math.max(minH, baseHeight.current),
+      atMax: Number.isFinite(maxH) && fitted >= maxH,
+      maxHeight: Number.isFinite(maxH) ? maxH : Number.POSITIVE_INFINITY,
+    };
+  };
   useLayoutEffect(() => {
-    if (ref.current) return observeTextWidth(ref.current);
+    if (!ref.current) return;
+    return observeTextBox(
+      ref.current,
+      (element) => {
+        baseHeight.current = 0;
+        fitState.current = { atMin: false, atMax: false, maxHeight: Number.POSITIVE_INFINITY };
+        fitTextHeight(element);
+        recordFitState(element, element.value);
+      },
+      () => fitState.current.atMax,
+    );
   }, [ref]);
   useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return;
     const prev = previous.current;
     previous.current = { text, fontSize };
-    // Ordinary typing at the end can never shrink the box: if the text still fits
-    // within the current fitted height, skip the auto-height collapse/reflow cycle.
-    if (
-      prev &&
-      prev.text.length > 0 &&
-      prev.fontSize === fontSize &&
-      text.length > prev.text.length &&
-      text.startsWith(prev.text) &&
-      element.style.height &&
-      element.clientHeight > 0 &&
-      element.scrollHeight <= element.clientHeight
-    )
-      return;
+    if (prev && prev.fontSize !== fontSize) {
+      baseHeight.current = 0;
+      fitState.current = { atMin: false, atMax: false, maxHeight: Number.POSITIVE_INFINITY };
+    }
+    // Skip measurement when the edit cannot change the box's height:
+    // appending on a line that still fits, editing while already at single-line
+    // min-height and still fitting, or editing while overflowing an unchanged max-height.
+    if (prev && prev.fontSize === fontSize && element.clientHeight > 0) {
+      const fits = element.scrollHeight <= element.clientHeight;
+      const appended =
+        prev.text.length > 0 && text.length >= prev.text.length && text.startsWith(prev.text);
+      if (fits && element.style.height && (appended || fitState.current.atMin)) return;
+      if (!fits && fitState.current.atMax) {
+        const currentMaxH = parseFloat(getComputedStyle(element).maxHeight);
+        if (Number.isFinite(currentMaxH) && currentMaxH === fitState.current.maxHeight) return;
+      }
+    }
     fitTextHeight(element);
+    recordFitState(element, text);
   }, [ref, text, fontSize]);
 }
 

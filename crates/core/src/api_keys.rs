@@ -776,7 +776,7 @@ fn accounts_to_clear(config_path: &Path, alias_config_path: Option<&Path>) -> BT
     }
 
     if let Some(text) = read_config_for_reset(config_path) {
-        match toml::from_str::<toml::Value>(&text) {
+        match crate::config::parse_toml(&text, config_path) {
             Ok(value) => {
                 let key_prefix = format!("{PREFIX}-");
                 if let Some(providers) = value.get("providers").and_then(toml::Value::as_array) {
@@ -800,7 +800,6 @@ fn accounts_to_clear(config_path: &Path, alias_config_path: Option<&Path>) -> BT
             }
             Err(error) => {
                 warn!(
-                    path = %config_path.display(),
                     error = %format!("{error:#}"),
                     "reading config.toml for provider API key cleanup during full reset failed"
                 );
@@ -1234,6 +1233,28 @@ mod tests {
             "sk-other",
             "other profile key untouched"
         );
+    }
+
+    /// The line that does not parse can hold a key.
+    #[test]
+    fn a_full_reset_never_logs_a_line_of_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let broken = "[[providers]]\nid = \"own\"\ncredential = \"token:sk-91827364\n";
+        fs_err::write(&config, broken).unwrap();
+        let secrets = MemorySecrets::default();
+        let account = account_for(&config, "openai");
+        secrets.save(&account, "sk-saved").unwrap();
+
+        let log = crate::phones_live_tests::OurLog::default();
+        let guard = tracing::subscriber::set_default(log.clone());
+        clear_for_config(&secrets, &config, None);
+        drop(guard);
+
+        assert!(secrets.read(&account).is_err(), "it still cleans up");
+        let logged = log.0.lock().clone();
+        assert!(logged.contains("config.toml:3:"), "{logged}");
+        assert!(!logged.contains("91827364"), "{logged}");
     }
 
     #[cfg(windows)]

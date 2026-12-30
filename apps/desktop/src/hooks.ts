@@ -1,4 +1,4 @@
-import { type RefObject, createContext, useEffect, useState } from 'react';
+import { type RefObject, createContext, useEffect, useEffectEvent, useState } from 'react';
 import * as api from './api';
 import {
   type AttachmentFilePreview,
@@ -6,6 +6,7 @@ import {
   readAttachmentPreview,
 } from './filePreviews';
 import { heldImage, readImage } from './imageReads';
+import { escapeKey } from './keys';
 import { launchCommitted } from './compose';
 import { submit, submitAnswer } from './outbox';
 import type { Location } from './navigation';
@@ -196,9 +197,9 @@ export const RunningCalls = createContext<
 // One Escape press closes one thing; later listeners see the press was spent.
 const claimed = new WeakSet<Event>();
 
-/** Takes an unspent Escape press for the caller; false for any other event. */
+/** Takes an unspent Escape press (`escapeKey`) for the caller; false for any other event. */
 export function claimEscape(e: KeyboardEvent): boolean {
-  if (e.key !== 'Escape' || claimed.has(e)) return false;
+  if (!escapeKey(e) || claimed.has(e)) return false;
   claimed.add(e);
   e.preventDefault();
   return true;
@@ -212,6 +213,8 @@ let escapePaneOverlays = 0;
 let escapePreviews = 0;
 // Sheets registered with `useEscapeBeneath`.
 let escapeSheets = 0;
+// Open menus (`useEscapeMenu`): each is the innermost thing open.
+let escapeMenus = 0;
 
 export function useEscape(active: boolean, close: () => void) {
   useEffect(() => {
@@ -226,6 +229,33 @@ export function useEscape(active: boolean, close: () => void) {
       window.removeEventListener('keydown', onKey);
     };
   }, [active, close]);
+}
+
+/**
+ * `useEscape` for a dialog that opens over another, for as long as it is mounted: it hears the
+ * press before the one beneath, which listens too. A menu open in it takes the press first.
+ *
+ * Not for a `memo` or `forwardRef` component: React does not refresh an effect event there.
+ */
+export function useEscapeAbove(close: () => void) {
+  const onEscape = useEffectEvent(close);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (escapeMenus === 0 && claimEscape(e)) onEscape();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
+}
+
+/** Marks an open menu, which takes Escape itself, for the dialog around it (`useEscapeAbove`). */
+export function useEscapeMenu() {
+  useEffect(() => {
+    escapeMenus += 1;
+    return () => {
+      escapeMenus -= 1;
+    };
+  }, []);
 }
 
 /**
@@ -324,10 +354,10 @@ export function useDismiss(
   }, [active, inside, close]);
 }
 
-/** A click on the backdrop itself (not the dialog inside it) closes a modal. */
+/** A click on the backdrop itself (not the dialog inside it) closes a modal; a side button doesn't. */
 export function onBackdropClick(close: () => void) {
   return (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.target === e.currentTarget) close();
+    if (e.button === 0 && e.target === e.currentTarget) close();
   };
 }
 

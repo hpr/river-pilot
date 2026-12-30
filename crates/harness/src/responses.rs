@@ -14,7 +14,10 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{Notify, mpsc},
+    time::Instant,
+};
 use tracing::{info, warn};
 
 pub use crate::{
@@ -27,6 +30,7 @@ use crate::{
     clock,
     dialect::{Dialect, LateToolOutputs},
     item::{FunctionCall, Item, ReasoningSource, Role},
+    request_body::RequestBody,
 };
 
 /// Counts what is written to it.
@@ -145,6 +149,55 @@ pub struct ModelEntry {
     /// The most bytes a request to this list's server may have
     /// (`MAX_REQUEST_BYTES_HEADER`).
     pub max_request_bytes: Option<u64>,
+    /// Whether this list's server takes request bodies compressed with zstd
+    /// (`REQUEST_ENCODING_HEADER`).
+    pub accepts_zstd: bool,
+    /// How the signed-in account gets the model, from a service that says;
+    /// `Some(None)` where it says so in a way this build cannot read.
+    pub offer: Option<Option<ModelOffer>>,
+    /// Whether the server's `GET /models` entry asks River Pilot to prefer its
+    /// own `web_search` function tool for this model when a session offers it,
+    /// rather than provider-hosted search.
+    pub prefers_search_tool: bool,
+}
+
+/// How an account gets one listed model, in its service's own terms: a
+/// promotion it is under and how its use is paid for. Display only.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all(serialize = "camelCase", deserialize = "snake_case"))]
+pub struct ModelOffer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_label: Option<String>,
+    #[serde(default)]
+    pub requires_trace_sharing: bool,
+    pub billing_mode: BillingMode,
+    /// Its use costs nothing and counts toward no limit.
+    #[serde(default)]
+    pub is_free: bool,
+    #[serde(default)]
+    pub is_promo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promo_ends_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BillingMode {
+    Included,
+    /// Included up to the plan's limit, then paid as used.
+    IncludedWithPayg,
+    Payg,
+}
+
+impl ModelOffer {
+    /// The offer in `field` of a listing's `model` (`ModelEntry::offer`). One
+    /// this build cannot read in full, as with a newer billing mode, is not
+    /// read at all: half of one could mislead. It never fails the listing.
+    pub(crate) fn from_listing(model: &Value, field: &str) -> Option<Option<Self>> {
+        Some(Self::deserialize(model.get(field)?).ok())
+    }
 }
 
 /// Optional hints from a Chat catalog. Missing metadata is not a refusal.
@@ -731,6 +784,12 @@ pub trait ResponsesClient: Send + Sync {
         request: &'a Request,
         sink: EventSink,
     ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>>;
+
+    /// Whether this client omits `Request::tools` when `Request::tools_read_only`
+    /// is set (for example Gemini's Interactions API).
+    fn omits_tools_on_read_only(&self, _model: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1396,11 +1455,17 @@ pub const RETRY_HEADER: &str = "x-river-pilot-retry";
 /// bytes. Without it nothing is held back, and a 413 says it.
 pub const MAX_REQUEST_BYTES_HEADER: &str = "x-river-pilot-max-request-bytes";
 
-/// The try being sent: its `RETRY_HEADER` value, and the probe it is when
-/// it asks for every thread whether a service that was down is back.
+/// The header a model list says the server takes compressed request bodies
+/// in: `zstd`. Without it, or with any other value, none is compressed.
+pub const REQUEST_ENCODING_HEADER: &str = "x-river-pilot-request-encoding";
+
+/// The try being sent: its `RETRY_HEADER` value, the probe it is when it
+/// asks for every thread whether a service that was down is back, and what
+/// it notifies when `2xx` headers arrive.
 struct Attempt {
     mark: Option<&'static str>,
     probe: Option<Arc<Probe>>,
+    headers_ok: Arc<Notify>,
 }
 
 tokio::task_local! {
@@ -1415,11 +1480,19 @@ pub(crate) fn retry_mark() -> Option<&'static str> {
 
 /// The service answered the request being sent with `status`: if it is a
 /// probe, anything but unavailable or busy means the service is back (a busy
-/// answer starts the shared wait of a rate limit instead).
+/// answer starts the shared wait of a rate limit instead). A `2xx` also
+/// tells `with_retries_with`, which records it before the answer streams.
 pub(crate) fn observe_answer(status: reqwest::StatusCode) {
-    if !matches!(status.as_u16(), 408 | 429 | 502..=504 | 529) {
-        let _ = ATTEMPT.try_with(|attempt| attempt.probe.as_deref().map(Probe::answered));
-    }
+    let _ = ATTEMPT.try_with(|attempt| {
+        if status.is_success() {
+            attempt.headers_ok.notify_one();
+        }
+        if !matches!(status.as_u16(), 408 | 429 | 502..=504 | 529)
+            && let Some(probe) = &attempt.probe
+        {
+            probe.answered();
+        }
+    });
 }
 
 /// Ends a probe of a model when its try is done with, or dropped by a Stop.
@@ -1655,14 +1728,40 @@ where
                 .is_some_and(|outage| since(outage.started) >= policy.unreachable_window);
         let mark = outage_retry.then_some(if last { "outage-last" } else { "outage" });
         let probing = Probing(backoff.zip(probe.clone()), model);
-        let error = match ATTEMPT
-            .scope(Attempt { mark, probe }, attempt(generation))
-            .await
-        {
+        let headers_ok = Arc::new(Notify::new());
+        let attempt_started = clock::now();
+        let sent = ATTEMPT.scope(
+            Attempt {
+                mark,
+                probe,
+                headers_ok: headers_ok.clone(),
+            },
+            attempt(generation),
+        );
+        let outcome = match backoff {
+            Some(backoff) => {
+                tokio::pin!(sent);
+                tokio::select! {
+                    biased;
+                    outcome = &mut sent => {
+                        if futures_util::FutureExt::now_or_never(headers_ok.notified()).is_some() {
+                            backoff.record_headers_ok(model, generation);
+                        }
+                        outcome
+                    }
+                    () = headers_ok.notified() => {
+                        backoff.record_headers_ok(model, generation);
+                        sent.await
+                    }
+                }
+            }
+            None => sent.await,
+        };
+        let error = match outcome {
             Ok(value) => {
                 if let Some(backoff) = backoff {
                     backoff.record_success(model, generation);
-                    backoff.record_answer(model, generation);
+                    backoff.record_headers_ok(model, generation);
                 }
                 break Ok(value);
             }
@@ -1719,6 +1818,7 @@ where
                     backoff.record_outage(
                         model,
                         generation,
+                        attempt_started,
                         after,
                         policy.base_delay,
                         message.clone(),
@@ -2580,6 +2680,14 @@ impl HttpClient {
         })
     }
 
+    pub fn with_extra_headers<'a>(
+        mut self,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self> {
+        self.authorizer = self.authorizer.with_extra_headers(headers)?;
+        Ok(self)
+    }
+
     pub fn with_header(mut self, header: Option<&str>) -> Result<Self> {
         if let Some(header) = header {
             let (name, value) = request_header(header)?;
@@ -2643,20 +2751,24 @@ impl HttpClient {
             .as_str()
             .map(|key| self.authorizer.conversation_headers(key))
             .unwrap_or_default();
+        let outgoing = RequestBody::new(body, 0, &self.dialect).await?;
         let build = |http: &reqwest::Client| {
-            let mut request = http.post(&url).headers(self.headers.clone());
+            let mut request = http
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .headers(self.headers.clone());
             for (name, value) in &conversation {
                 request = request.header(name, value);
             }
-            request.json(body)
+            outgoing.attach(request)
         };
-        let send = async {
+        let send = outgoing.deliver(|| async {
             if one_shot {
-                self.authorizer.send_once(path, build).await
+                self.authorizer.send_once(path, &build).await
             } else {
-                self.authorizer.send(path, build, resends).await
+                self.authorizer.send(path, &build, resends).await
             }
-        };
+        });
         let sent = tokio::time::timeout(self.retry.first_event_timeout, send)
             .await
             .map_err(|_| RequestError::Retryable {
@@ -2945,7 +3057,7 @@ impl HttpClient {
     /// The models `GET <base>/models` lists.
     pub async fn models(&self) -> Result<Vec<ModelEntry>> {
         let url = self.endpoint().url("models");
-        crate::auth::list_models(&self.authorizer, &url, |http| http.get(&url)).await
+        crate::auth::list_models(&self.authorizer, &url, None, |http| http.get(&url)).await
     }
 }
 

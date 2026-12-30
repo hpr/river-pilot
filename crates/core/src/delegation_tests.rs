@@ -3,7 +3,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    delegation::{Caller, PeerEvent, PeerKind, RequestState, WatchScope},
+    delegation::{Caller, PeerEvent, PeerKind, RequestState, WatchEvent, WatchScope},
     model::{Delegation, Placement, RuntimeEvent, Status, Workspace},
     store::Store,
 };
@@ -1927,6 +1927,7 @@ fn watch_fires_on_each_settled_transition_and_never_on_running() -> Result<()> {
             ),
             input_id: String::new(),
             priority: crate::notify::Priority::Normal,
+            alert_text: None,
         },
     )?;
     assert!(notified[0].1.text.contains("notified the user: PR ready"));
@@ -2192,6 +2193,136 @@ fn watch_scopes_cover_a_warp_or_everything_and_unsubscribe_stops_them() -> Resul
     assert!(store.unsubscribe(&everything, WatchScope::All, None)?);
     assert!(store.watchers(&member)?.is_empty());
     Ok(())
+}
+
+#[test]
+fn a_watch_with_events_receives_only_the_digests_it_names() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let filtered = thread(&mut store)?;
+    let unfiltered = thread(&mut store)?;
+    let worker = thread(&mut store)?;
+    let watch = store.subscribe_to(
+        &filtered,
+        WatchScope::Thread,
+        Some(&worker),
+        Some(vec![WatchEvent::Waiting, WatchEvent::Failed]),
+    )?;
+    assert_eq!(
+        store.watches(&filtered)?,
+        vec![watch],
+        "list shows the events a watch names"
+    );
+    store.subscribe(&unfiltered, WatchScope::Thread, Some(&worker))?;
+    assert_eq!(store.watches(&unfiltered)?[0].events, None);
+
+    turn_with_reply(&mut store, &worker, "Done")?;
+    let replied = settle(&mut store, &worker, "idle")?;
+    assert_eq!(recipients(&replied), [unfiltered.as_str()], "replied");
+    accept(&mut store, &worker, Caller::User)?;
+    let delegating = settle(&mut store, &worker, "delegating")?;
+    assert_eq!(recipients(&delegating), [unfiltered.as_str()], "delegating");
+    assert!(pending_watches(&store, &filtered)?.is_empty());
+
+    accept(&mut store, &worker, Caller::User)?;
+    let mut both = [filtered.as_str(), unfiltered.as_str()];
+    both.sort_unstable();
+    assert_eq!(recipients(&settle(&mut store, &worker, "failed")?), both);
+    accept(&mut store, &worker, Caller::User)?;
+    store.ask_question(
+        &worker,
+        json!({"questions":[{"question":"Which port?","options":[]}]}),
+    )?;
+    assert_eq!(recipients(&settle(&mut store, &worker, "waiting")?), both);
+    assert_eq!(
+        recipients(&store.watch_pr(&worker, &json!({"number": 7, "state": "MERGED"}))?),
+        [unfiltered.as_str()],
+        "pr"
+    );
+    Ok(())
+}
+
+#[test]
+fn subscribing_again_replaces_a_watchs_events_and_any_watch_that_names_one_receives_it()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let watcher = thread(&mut store)?;
+    let worker = thread(&mut store)?;
+    let warp = store.create_warp("Crew")?;
+    store.assign_warp(&worker, Some(&warp.id))?;
+    store.subscribe_to(
+        &watcher,
+        WatchScope::Thread,
+        Some(&worker),
+        Some(vec![WatchEvent::Failed]),
+    )?;
+    turn_with_reply(&mut store, &worker, "First")?;
+    assert!(settle(&mut store, &worker, "idle")?.is_empty());
+
+    store.subscribe_to(
+        &watcher,
+        WatchScope::Warp,
+        Some(&warp.id),
+        Some(vec![WatchEvent::Replied]),
+    )?;
+    turn_with_reply(&mut store, &worker, "Second")?;
+    assert_eq!(
+        settle(&mut store, &worker, "idle")?.len(),
+        1,
+        "the warp watch names replied, and one digest reaches a thread with two watches"
+    );
+
+    assert!(store.unsubscribe(&watcher, WatchScope::Warp, Some(&warp.id))?);
+    store.subscribe(&watcher, WatchScope::Thread, Some(&worker))?;
+    assert_eq!(store.watches(&watcher)?.len(), 1);
+    assert_eq!(store.watches(&watcher)?[0].events, None);
+    turn_with_reply(&mut store, &worker, "Third")?;
+    assert_eq!(settle(&mut store, &worker, "idle")?.len(), 1);
+
+    let empty = store
+        .subscribe_to(
+            &watcher,
+            WatchScope::Thread,
+            Some(&worker),
+            Some(Vec::new()),
+        )
+        .unwrap_err();
+    assert!(empty.to_string().contains("events"), "{empty:#}");
+    Ok(())
+}
+
+#[test]
+fn a_mirrored_watch_carries_its_events_to_the_watched_host() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let watcher = thread(&mut store)?;
+    let worker = thread(&mut store)?;
+    store.mirrored_watch(&json!({
+        "subscriber": watcher, "scope": "thread", "target": worker,
+        "subscribe": true, "events": ["failed"],
+    }))?;
+    assert_eq!(
+        store.watches(&watcher)?[0].events,
+        Some(vec![WatchEvent::Failed])
+    );
+    turn_with_reply(&mut store, &worker, "Done")?;
+    assert!(settle(&mut store, &worker, "idle")?.is_empty());
+    store.mirrored_watch(&json!({
+        "subscriber": watcher, "scope": "thread", "target": worker, "subscribe": true,
+    }))?;
+    assert_eq!(
+        store.watches(&watcher)?[0].events,
+        None,
+        "a watch from a build that sends no events receives every digest"
+    );
+    Ok(())
+}
+
+fn recipients(digests: &[(String, PeerEvent)]) -> Vec<&str> {
+    let mut recipients: Vec<&str> = digests.iter().map(|(to, _)| to.as_str()).collect();
+    recipients.sort_unstable();
+    recipients
 }
 
 #[test]

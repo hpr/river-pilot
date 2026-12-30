@@ -1,9 +1,12 @@
 # Cerebras's OpenAI-compatible Chat Completions API.
 id = "cerebras"
 name = "Cerebras"
-description = "Fast inference of open models on Cerebras, with your API key."
+description = "Cerebras's fast inference of open models, with your API key."
 connect = "key"
 keyUrl = "https://cloud.cerebras.ai"
+# How its keys start: "your Cerebras API Key (starts with `csk-`)":
+# https://inference-docs.cerebras.ai/integrations/dify
+keyPrefixes = ["csk-"]
 order = 120
 # Its logo in Settings: Cerebras's mark, as Lobe Icons draws it
 # (https://github.com/lobehub/lobe-icons: icons/cerebras.svg in

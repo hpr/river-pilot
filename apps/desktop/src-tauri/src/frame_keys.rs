@@ -42,7 +42,7 @@ use tracing::error;
 pub const EVENT: &str = "river-pilot-frame-key";
 
 /// Actions whose chords a key press must match to reach the window while a preview iframe has focus.
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 9] = [
     "quote_selection",
     "find_in_chat",
     "go_to_tab",
@@ -50,6 +50,8 @@ const ACTIONS: [&str; 7] = [
     "next_tab",
     "focus_left_pane",
     "focus_right_pane",
+    "navigate_back",
+    "navigate_forward",
 ];
 
 /// A key press as the window reads a `KeyboardEvent`'s fields: `key` is
@@ -376,6 +378,24 @@ fn should_intercept_menu_chord(
     listener_ready && matches_menu_chord(chords, held, key, code)
 }
 
+/// Whether people go back or forward by this press off a Mac: Alt with an
+/// arrow, or a keyboard's own Back or Forward key. The web view has its own use
+/// for it: WebView2 steps its history, which holds none of River Pilot's
+/// places, and in WebKitGTK a page in a preview never gives Alt with an arrow
+/// back. The window gets the press first instead, whatever it has bound to it.
+#[cfg(any(not(target_os = "macos"), test))]
+fn history_press(held: Modifiers, key: &str) -> bool {
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    match key {
+        "ArrowLeft" | "ArrowRight" => held == alt,
+        "BrowserBack" | "BrowserForward" => held == Modifiers::default(),
+        _ => false,
+    }
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn matches_menu_chord(chords: &[MenuChord], held: Modifiers, key: &str, code: &str) -> bool {
     chords.iter().any(|chord| chord.matches(held, key, code))
@@ -639,6 +659,8 @@ fn vk_named_key(vk: u32) -> Option<Option<String>> {
         0x27 => "ArrowRight",
         0x28 => "ArrowDown",
         0x2E => "Delete",
+        0xA6 => "BrowserBack",
+        0xA7 => "BrowserForward",
         0x70..=0x87 => return Some(Some(format!("F{}", vk - 0x70 + 1))),
         _ => return None,
     };
@@ -892,7 +914,8 @@ fn forward_webview(window: &tauri::WebviewWindow, from_browser: bool) -> anyhow:
                 };
                 let matches_menu_mods = !from_browser && held.in_any(&MENU_CHORDS.read(), false);
                 let matches_quote_mods = held.in_any(&CHORDS.read(), false);
-                if !matches_menu_mods && !matches_quote_mods {
+                let may_step = !from_browser && matches!(vk, 0x25 | 0x27 | 0xA6 | 0xA7);
+                if !matches_menu_mods && !matches_quote_mods && !may_step {
                     return Ok(());
                 }
                 let code = scancode_code(status.ScanCode, status.IsExtendedKey.as_bool());
@@ -910,17 +933,18 @@ fn forward_webview(window: &tauri::WebviewWindow, from_browser: bool) -> anyhow:
                     return Ok(());
                 };
                 let repeat = status.WasKeyDown.as_bool();
-                if matches_menu_mods
-                    && should_intercept_menu_chord(
-                        is_listener_ready(),
-                        &MENU_ACTION_CHORDS.read(),
-                        held,
-                        &key,
-                        code,
-                    )
+                if (may_step && is_listener_ready() && history_press(held, &key))
+                    || (matches_menu_mods
+                        && should_intercept_menu_chord(
+                            is_listener_ready(),
+                            &MENU_ACTION_CHORDS.read(),
+                            held,
+                            &key,
+                            code,
+                        ))
                 {
                     // Suppress WebView2's built-in browser accelerator (e.g. Ctrl+R
-                    // reload or Ctrl+P print) and deliver the chord once via `EVENT`.
+                    // reload, Ctrl+P print or Alt+Left back) and deliver the chord once via `EVENT`.
                     // SAFETY: `args` is the live COM event argument passed by WebView2.
                     unsafe {
                         args.SetHandled(true)?;
@@ -973,6 +997,9 @@ fn forward_webview(window: &tauri::WebviewWindow, from_browser: bool) -> anyhow:
     let app = window.app_handle().clone();
     window
         .with_webview(move |webview| {
+            if !from_browser {
+                take_history_presses(app.clone(), &webview.inner());
+            }
             webview
                 .inner()
                 .connect_local("key-press-event", true, move |values| {
@@ -982,15 +1009,7 @@ fn forward_webview(window: &tauri::WebviewWindow, from_browser: bool) -> anyhow:
                         && let Some(press) = event.downcast_ref::<gdk::EventKey>()
                         && !press.is_modifier()
                     {
-                        let state = press.state();
-                        let held = Modifiers {
-                            command: state.intersects(
-                                gdk::ModifierType::META_MASK | gdk::ModifierType::SUPER_MASK,
-                            ),
-                            control: state.contains(gdk::ModifierType::CONTROL_MASK),
-                            shift: state.contains(gdk::ModifierType::SHIFT_MASK),
-                            alt: state.contains(gdk::ModifierType::MOD1_MASK),
-                        };
+                        let held = gdk_held(press.state());
                         // GDK does not mark a held key's repeats.
                         if let Some(key) = wanted(held, false, || {
                             Some((gdk_key(press.keyval())?, xkb_code(press.hardware_keycode())))
@@ -1002,6 +1021,52 @@ fn forward_webview(window: &tauri::WebviewWindow, from_browser: bool) -> anyhow:
                 });
         })
         .context("Reaching the webview to hear keys pressed in a preview or browser tab")
+}
+
+/// Hands the window each [`history_press`] before the page can take it.
+#[cfg(target_os = "linux")]
+fn take_history_presses(app: tauri::AppHandle, webview: &webkit2gtk::WebView) {
+    use gtk::{glib::Propagation, prelude::*};
+
+    // GDK does not mark a held key's repeats: the key that is down says so, by
+    // its place on the keyboard, as its name can change with Shift or Num Lock.
+    // Its release goes elsewhere once the keyboard leaves the web view.
+    let down = std::rc::Rc::new(std::cell::Cell::new(None));
+    let released = down.clone();
+    webview.connect_key_release_event(move |_, release| {
+        if released.get() == Some(release.hardware_keycode()) {
+            released.set(None);
+        }
+        Propagation::Proceed
+    });
+    let left = down.clone();
+    webview.connect_focus_out_event(move |_, _| {
+        left.set(None);
+        Propagation::Proceed
+    });
+    webview.connect_key_press_event(move |_, press| {
+        let held = gdk_held(press.state());
+        let Some(key) = gdk_key(press.keyval()).filter(|key| history_press(held, key)) else {
+            return Propagation::Proceed;
+        };
+        let pressed = Some(press.hardware_keycode());
+        let repeat = down.replace(pressed) == pressed;
+        tell(&app, FrameKey::with_handled(key, "", held, repeat, true));
+        Propagation::Stop
+    });
+}
+
+/// The modifiers held in `state`.
+#[cfg(target_os = "linux")]
+fn gdk_held(state: gtk::gdk::ModifierType) -> Modifiers {
+    use gtk::gdk::ModifierType;
+
+    Modifiers {
+        command: state.intersects(ModifierType::META_MASK | ModifierType::SUPER_MASK),
+        control: state.contains(ModifierType::CONTROL_MASK),
+        shift: state.contains(ModifierType::SHIFT_MASK),
+        alt: state.contains(ModifierType::MOD1_MASK),
+    }
 }
 
 /// The `KeyboardEvent.key` WebKitGTK gives the key GDK names `keyval`: a
@@ -1024,6 +1089,8 @@ fn gdk_key(keyval: gtk::gdk::keys::Key) -> Option<String> {
         key::Right | key::KP_Right => "ArrowRight",
         key::Home | key::KP_Home => "Home",
         key::End | key::KP_End => "End",
+        key::Back => "BrowserBack",
+        key::Forward => "BrowserForward",
         key::Page_Up | key::KP_Page_Up => "PageUp",
         key::Page_Down | key::KP_Page_Down => "PageDown",
         _ if (*key::F1..=*key::F35).contains(&*keyval) => {
@@ -1628,6 +1695,24 @@ pub(crate) mod tests {
         custom.insert("settings".to_owned(), vec!["alt+,".to_owned()]);
         let updated = menu_chords(Some(&custom));
         assert!(held(false, false, false, true).in_any(&updated, false));
+    }
+
+    #[test]
+    fn the_presses_people_go_back_and_forward_by_are_the_windows() {
+        let alt = held(false, false, false, true);
+        let none = Modifiers::default();
+        for (vk, alone, with_alt) in [
+            (0x25, false, true),
+            (0x27, false, true),
+            (0xA6, true, false),
+            (0xA7, true, false),
+            (0x26, false, false),
+        ] {
+            let key = vk_named_key(vk).flatten().expect("a named key");
+            assert_eq!(history_press(none, &key), alone, "{key}");
+            assert_eq!(history_press(alt, &key), with_alt, "Alt+{key}");
+        }
+        assert!(!history_press(held(false, true, false, true), "ArrowLeft"));
     }
 
     #[test]

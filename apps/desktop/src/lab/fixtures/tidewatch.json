@@ -469,6 +469,7 @@
       },
       "updateChannel": null,
       "warpStyling": false,
+      "codeMode": false,
       "pageReplies": false,
       "webSearch": {
         "baseUrl": "https://google.serper.dev",
@@ -2850,7 +2851,7 @@
       {
         "id": "groq",
         "name": "Groq",
-        "description": "Fast inference of open models on Groq, with your Groq key.",
+        "description": "Groq's fast inference of open models, with your Groq key.",
         "connect": "key",
         "keyUrl": "https://console.groq.com/keys",
         "order": 70,
@@ -2907,7 +2908,7 @@
       {
         "id": "together",
         "name": "Together AI",
-        "description": "Open models on Together AI, with your API key.",
+        "description": "Together AI's open models, with your API key.",
         "connect": "key",
         "keyUrl": "https://api.together.ai/settings/api-keys",
         "order": 100,
@@ -2926,7 +2927,7 @@
       {
         "id": "fireworks",
         "name": "Fireworks AI",
-        "description": "Open models on Fireworks AI, with your API key.",
+        "description": "Fireworks AI's open models, with your API key.",
         "connect": "key",
         "keyUrl": "https://fireworks.ai/account/api-keys",
         "order": 110,
@@ -2945,7 +2946,7 @@
       {
         "id": "cerebras",
         "name": "Cerebras",
-        "description": "Fast inference of open models on Cerebras, with your API key.",
+        "description": "Cerebras's fast inference of open models, with your API key.",
         "connect": "key",
         "keyUrl": "https://cloud.cerebras.ai",
         "order": 120,
@@ -2964,7 +2965,7 @@
       {
         "id": "ollama",
         "name": "Ollama",
-        "description": "Models running locally in Ollama. No key needed.",
+        "description": "Ollama's locally running models. No key needed.",
         "connect": "local",
         "order": 200,
         "providers": [
@@ -2982,7 +2983,7 @@
       {
         "id": "lmstudio",
         "name": "LM Studio",
-        "description": "Models served locally by LM Studio. No key needed.",
+        "description": "LM Studio's locally served models. No key needed.",
         "connect": "local",
         "order": 210,
         "providers": [
@@ -3000,7 +3001,7 @@
       {
         "id": "custom",
         "name": "Custom",
-        "description": "Any OpenAI-compatible API: give its base URL and key.",
+        "description": "OpenAI-compatible APIs of your own, by base URL and key.",
         "connect": "custom",
         "order": 1000,
         "providers": [

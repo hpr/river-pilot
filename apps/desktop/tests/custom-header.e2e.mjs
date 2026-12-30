@@ -1,6 +1,41 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { browser, $ } from '@wdio/globals';
 import { describe, it } from 'mocha';
+
+async function createThread() {
+  const thread = randomUUID();
+  const refused = await browser.executeAsync(
+    (threadId, cwd, done) =>
+      window.__TAURI__.core
+        .invoke('workflow', {
+          threadId,
+          operation: 'create',
+          input: { title: 'Under a dialog', cwd },
+        })
+        .then(
+          () => done(null),
+          (error) => done(String(error)),
+        ),
+    thread,
+    process.env.RIVER_PILOT_TEST_WORKSPACE,
+  );
+  assert.equal(refused, null);
+  await $(`[data-thread="${thread}"] .thread-select`).waitForExist();
+  return thread;
+}
+
+/** Opens the menu of `thread`'s row, which has "Create warp…". */
+async function openMenu(thread) {
+  await browser.execute((selector) => {
+    const row = document.querySelector(selector);
+    const { left, top } = row.getBoundingClientRect();
+    row.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, clientX: left + 20, clientY: top + 10 }),
+    );
+  }, `[data-thread="${thread}"] .thread-select`);
+  await $('button=Create warp…').waitForExist();
+}
 
 describe('Frameless custom header bar (Linux & Windows)', () => {
   it('renders a single integrated header bar with menus and window controls', async function () {
@@ -103,6 +138,126 @@ describe('Frameless custom header bar (Linux & Windows)', () => {
     assert.deepEqual(modalControlsHit, ['Minimize', 'Maximize', 'Close']);
 
     assert.deepEqual(await browser.execute(() => window.__riverPilotErrors), []);
+  });
+
+  it("keeps the window's buttons in its corner while a dialog is open", async function () {
+    if (process.platform !== 'linux' && process.platform !== 'win32') {
+      this.skip();
+    }
+
+    const placed = (dialog) =>
+      browser.execute((dialog) => {
+        const controls = document.querySelector(`${dialog} .window-controls`);
+        const place = controls.getBoundingClientRect();
+        const name = (button) => button.ariaLabel || button.textContent.trim();
+        const under = (button) => {
+          const { left, top, right, bottom } = button.getBoundingClientRect();
+          return (
+            left < place.right && right > place.left && top < place.bottom && bottom > place.top
+          );
+        };
+        return {
+          glass: 'glass' in document.documentElement.dataset,
+          fromTop: Math.round(place.top),
+          fromRight: Math.round(window.innerWidth - place.right),
+          covered: [...document.querySelectorAll(`${dialog} button`)]
+            .filter((button) => !controls.contains(button) && button.checkVisibility())
+            .filter(under)
+            .map(name),
+          reached: [...controls.querySelectorAll('button')]
+            .filter((button) => {
+              const { left, top, width, height } = button.getBoundingClientRect();
+              return button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+            })
+            .map(name),
+        };
+      }, dialog);
+
+    const thread = await createThread();
+    const original = await browser.execute(() =>
+      window.localStorage.getItem('river-pilot-palette'),
+    );
+    // Each built-in theme on glass, which blurs what is behind a dialog.
+    for (const palette of ['mac', 'sakura']) {
+      await browser.execute((palette) => {
+        window.localStorage.setItem('river-pilot-palette', palette);
+      }, palette);
+      await browser.refresh();
+      await browser.waitUntil(() =>
+        browser.execute(
+          (palette, row) =>
+            document.documentElement.dataset.palette === palette &&
+            document.querySelector(row) !== null,
+          palette,
+          `[data-thread="${thread}"] .thread-select`,
+        ),
+      );
+      const corner = {
+        glass: true,
+        fromTop: 0,
+        fromRight: 0,
+        covered: [],
+        reached: ['Minimize', 'Maximize', 'Close'],
+      };
+
+      // A dialog straight over the window.
+      await openMenu(thread);
+      await $('button=Create warp…').click();
+      await $('.warp-dialog .window-controls').waitForExist();
+      assert.deepEqual(await placed('.warp-dialog'), corner, `Create warp in ${palette}`);
+      await browser.keys('Escape');
+      await $('.warp-dialog').waitForExist({ reverse: true });
+
+      // And one over Settings.
+      await browser.executeAsync((done) =>
+        window.__TAURI__.event.emit('river-pilot-open-settings', null).then(done),
+      );
+      const settings = $('.settings-window');
+      await settings.waitForDisplayed();
+      await settings.$('button=Providers').click();
+      await settings.$('button=Add provider').click();
+      await $('.add-provider .window-controls').waitForExist();
+      assert.deepEqual(await placed('.add-provider'), corner, `Add provider in ${palette}`);
+      await browser.keys('Escape');
+      await $('.add-provider').waitForExist({ reverse: true });
+      await browser.keys('Escape');
+      await settings.waitForExist({ reverse: true });
+    }
+    await browser.execute((original) => {
+      if (original === null) window.localStorage.removeItem('river-pilot-palette');
+      else window.localStorage.setItem('river-pilot-palette', original);
+    }, original);
+    await browser.refresh();
+    await $('.title-bar').waitForExist();
+  });
+
+  it('survives a dialog that closes as it opens', async function () {
+    if (process.platform !== 'linux' && process.platform !== 'win32') {
+      this.skip();
+    }
+
+    await openMenu(await createThread());
+    const opened = await browser.executeAsync((done) => {
+      // Escape pressed while the window is busy with the click, so that its event is the next one.
+      window.setTimeout(() => {
+        const opened = document.querySelector('.warp-dialog[open]') !== null;
+        document.activeElement.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+        );
+        window.requestAnimationFrame(() => window.requestAnimationFrame(() => done(opened)));
+      });
+      [...document.querySelectorAll('button')]
+        .find((button) => button.textContent.startsWith('Create warp…'))
+        .click();
+    });
+    assert.equal(opened, true);
+    const left = await browser.execute(() => ({
+      dialogs: document.querySelectorAll('dialog[open]').length,
+      buttons: [...document.querySelectorAll('.title-bar .window-control')].map(
+        (button) => button.ariaLabel,
+      ),
+    }));
+    assert.deepEqual(left, { dialogs: 0, buttons: ['Minimize', 'Maximize', 'Close'] });
   });
 
   it('keeps internal layout and header controls fitted without overflow across resizes', async function () {

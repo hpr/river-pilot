@@ -150,10 +150,10 @@ struct ReducerTests {
         func inline(_ block: MarkdownBlock?) -> String? {
             if case .paragraph(_, let inline) = block { inline } else { nil }
         }
-        #expect(inline(bullets[0].first) == "One **bold** thing")
-        guard case .list(_, _, let nested) = bullets[0].last else { Issue.record("no nested list"); return }
-        #expect(inline(nested[0].first) == "Under it")
-        #expect(inline(numbers[0].first) == "First")
+        #expect(inline(bullets[0].blocks.first) == "One **bold** thing")
+        guard case .list(_, _, let nested) = bullets[0].blocks.last else { Issue.record("no nested list"); return }
+        #expect(inline(nested[0].blocks.first) == "Under it")
+        #expect(inline(numbers[0].blocks.first) == "First")
         #expect(inline(quoted.first) == "Said `so`")
     }
 
@@ -184,8 +184,10 @@ struct ReducerTests {
         #expect(inline == "Some **bold** text with `code` on two lines.")
         guard case .code(_, "swift", "let x = 1") = blocks[2] else { Issue.record("code \(blocks[2])"); return }
         guard case .list(_, false, let items) = blocks[3], items.count == 2 else { Issue.record("list"); return }
-        guard case .paragraph(_, let checked) = items[1][0] else { Issue.record("checkbox"); return }
-        #expect(checked.hasPrefix("☑ "))
+        #expect(items[0].task == nil)
+        #expect(items[1].task == .done)
+        guard case .paragraph(_, let checked) = items[1].blocks.first else { Issue.record("checkbox"); return }
+        #expect(checked == "two")
         guard case .table(_, ["a", "b"], [["1", "2"]]) = blocks[4] else { Issue.record("table \(blocks[4])"); return }
     }
 

@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::{Mutex, MutexGuard};
-use river_pilot_net::{Close, CloseCode, EndpointId, SecretKey};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -53,13 +52,6 @@ pub const METHODS: &[&str] = &[
     "team.thread.set_local_only",
 ];
 pub const PEER_METHODS: &[&str] = &[
-    "team.peers.list",
-    "team.peers.remove",
-    "team.pair.start",
-    "team.pair.pending",
-    "team.pair.confirm",
-    "team.pair.cancel",
-    "team.pair.join",
     "team.metrics",
     "team.directory.status",
     "team.directory.sync",
@@ -76,26 +68,8 @@ type Up = UpsertShareInput;
 type Rev = Result<RevokedExternalTurns>;
 type MutOut<T> = Result<(T, i64, RevokedExternalTurns, bool)>;
 pub(crate) const SHARE_REQ_SQL: &str = "SELECT thread_id,id FROM requests WHERE json_extract(body,'$.caller.kind')='external_team' AND json_extract(body,'$.state')!='completed' AND json_extract(body,'$.caller.shareId')=?1 UNION SELECT thread_id,id FROM requests WHERE json_extract(body,'$.externalTeamCaller') IS NOT NULL AND COALESCE(json_extract(body,'$.outcome'),'') NOT IN ('replied','retired') AND json_extract(body,'$.externalTeamCaller.shareId')=?1";
-const PEER_REQ_SQL: &str = "SELECT thread_id,id FROM requests WHERE json_extract(body,'$.caller.kind')='external_team' AND json_extract(body,'$.state')!='completed' AND json_extract(body,'$.caller.peerId')=?1 UNION SELECT thread_id,id FROM requests WHERE json_extract(body,'$.externalTeamCaller') IS NOT NULL AND COALESCE(json_extract(body,'$.outcome'),'') NOT IN ('replied','retired') AND json_extract(body,'$.externalTeamCaller.peerId')=?1";
 const HOSTED_REQ_SQL: &str = "SELECT thread_id,id FROM requests WHERE json_extract(body,'$.caller.kind')='external_team' AND json_extract(body,'$.state')!='completed' AND (json_extract(body,'$.caller.email') IS NOT NULL OR json_extract(body,'$.caller.verifiedOrg')=1) UNION SELECT r.thread_id,r.id FROM requests r WHERE json_extract(r.body,'$.externalTeamCaller') IS NOT NULL AND (json_extract(r.body,'$.externalTeamCaller.email') IS NOT NULL OR json_extract(r.body,'$.externalTeamCaller.verifiedOrg')=1) AND (COALESCE(json_extract(r.body,'$.outcome'),'') NOT IN ('replied','retired','canceled') OR EXISTS(SELECT 1 FROM threads t WHERE t.id=r.thread_id AND json_extract(t.body,'$.requestId')=r.id AND json_extract(t.body,'$.status') IN ('running','waiting','delegating','disconnected','failed')))";
 const ENDED_UNDELIV_SQL: &str = "SELECT id FROM requests WHERE json_extract(body,'$.externalReplyDelivered')=0 AND json_extract(body,'$.externalTeamCaller') IS NOT NULL AND (json_extract(body,'$.externalTeamCaller.email') IS NOT NULL OR json_extract(body,'$.externalTeamCaller.verifiedOrg')=1) AND (?1 IS NULL OR json_extract(body,'$.hostedOwner')=?1)";
-
-struct JoinLeaseDrop {
-    lease: Option<super::peers_config::PairJoinGuard>,
-    core: Core,
-}
-impl Drop for JoinLeaseDrop {
-    fn drop(&mut self) {
-        self.lease.take();
-        crate::phones::configure(&self.core);
-    }
-}
-fn hold_join_lease(core: &Core) -> JoinLeaseDrop {
-    JoinLeaseDrop {
-        lease: Some(shared_offers(&core.state.root).begin_join()),
-        core: core.clone(),
-    }
-}
 
 pub(crate) fn ro<T>(c: &Core, f: impl FnOnce(&TeamSharingDb) -> Result<T>) -> Result<Option<T>> {
     let db = TeamSharingDb::open_if_exists_read_only(&c.state.root)?;
@@ -155,9 +129,6 @@ pub(crate) fn cancel_reqs_for_ids(st: &mut Store, ids: &[String], sh: Option<&Te
 pub(crate) fn open_mut(c: &Core) -> Result<Option<TeamSharingDb>> {
     let db = TeamSharingDb::open_if_exists(&c.state.root)?;
     Ok(db.map(|d| d.with_hosted_owner(hosted_owner_check(c))))
-}
-fn cancel_peer_reqs(st: &mut Store, pid: &str) -> Rev {
-    cancel_reqs_sql(st, PEER_REQ_SQL, Some(pid), None, None)
 }
 pub(crate) fn cancel_hosted_reqs_for_session(st: &mut Store, ended: &HostedSession) -> Rev {
     cancel_reqs_sql(st, HOSTED_REQ_SQL, None, None, Some(ended))
@@ -1057,7 +1028,7 @@ pub(super) async fn sync_target_pending(
         }
         let share_opt = db.get_share_by_target(tk, tid)?;
         let op = match (share_opt, p.pending_kind.as_str()) {
-            (Some(s), "pause") if s.audience_kind != AudienceKind::Peers => {
+            (Some(s), "pause") => {
                 let share_id = if p.remote_share_id.is_empty() {
                     s.id
                 } else {
@@ -1069,7 +1040,7 @@ pub(super) async fn sync_target_pending(
                     expected_version: (!s.writes_paused).then_some(p.expected_version).flatten(),
                 })
             }
-            (Some(s), _) if s.audience_kind != AudienceKind::Peers => {
+            (Some(s), _) => {
                 if db.claim_directory_publish(tk, tid, p.pending_gen)? {
                     Some(DirectoryShareMutation::Upsert {
                         share: s,
@@ -1307,7 +1278,7 @@ async fn pause_live_inner(
             && ex.permission == SharePermission::Write
             && ex.writes_paused
         {
-            super::tool::check_audience_reachable(c, ex.audience_kind, &ex.acl)?;
+            super::tool::check_audience_reachable(c, ex.audience_kind)?;
         }
         let cancel_ids = db.share_ids_with_aliases(sid)?;
         let s = db.pause_if(sid, paused, exp)?.context("Share not found")?;
@@ -1316,9 +1287,7 @@ async fn pause_live_inner(
         Ok((s, ver, rev, true))
     })
     .await?;
-    if s.audience_kind != AudienceKind::Peers {
-        spawn_target_sync(c, s.target_kind, s.target_id.clone());
-    }
+    spawn_target_sync(c, s.target_kind, s.target_id.clone());
     Ok((s, ver))
 }
 pub(crate) async fn handle(c: &Core, a: &Actor, sh: bool, m: &str, p: Value) -> Result<Value> {
@@ -1493,145 +1462,6 @@ pub(crate) async fn handle(c: &Core, a: &Actor, sh: bool, m: &str, p: Value) -> 
                 sync_directory_reconcile_worker(c);
             }
             Ok(json!({ "directories": results }))
-        }
-        "team.peers.list" => {
-            let now = chrono::Utc::now().timestamp_millis();
-            let peers = TeamPeersConfig::load_for_host(&c.state.root, &c.state.host)?.peers;
-            let pending = shared_offers(&c.state.root).pending(now);
-            let cfg = c.state.config.lock().team_sharing;
-            Ok(json!({
-                "peers": peers,
-                "pendingAttempt": pending,
-                "irohActive": team_iroh_wanted(c),
-                "config": cfg,
-                "metrics": shared_metrics(&c.state.root).snapshot(),
-            }))
-        }
-        "team.peers.remove" => {
-            let ep: EndpointId = non_empty(str_p("peerId")?, "peerId")?
-                .parse()
-                .context("Invalid peerId")?;
-            let pid = ep.to_string();
-            let (removed, rev, ver, wake_reaper) = {
-                let (_g, mut st) = (lock_share_mutations(), c.state.store.lock());
-                let mut cfg = TeamPeersConfig::load_for_host(&c.state.root, &c.state.host)?;
-                let removed = cfg.remove(&pid);
-                if removed {
-                    cfg.save(&c.state.root, &c.state.host)?;
-                }
-                let (mut ver, mut wake_reaper) = (None, false);
-                if let Some(mut db) = TeamSharingDb::open_if_exists(&c.state.root)? {
-                    if db.remove_peer_acl_and_routes(&pid)? {
-                        ver = Some(db.share_set_version()?);
-                    }
-                    let now = chrono::Utc::now().timestamp_millis();
-                    if !db.has_pending_hosted_request_routes(now)? {
-                        set_hosted_outbound_fence_durable(&mut st, false)?;
-                        wake_reaper = true;
-                    }
-                }
-                let rev = cancel_peer_reqs(&mut st, &pid)?;
-                let _ = st.cancel_external_team_requests_for_peer(&pid)?;
-                (removed, rev, ver, wake_reaper)
-            };
-            if wake_reaper {
-                super::iroh_transport::wake_hosted_fence_reaper(&c.state.root);
-            }
-            if !rev.is_empty() {
-                finish_revoked_external_turns(c, &rev).await;
-            }
-            shared_lines(&c.state.root).revoke(
-                &ep,
-                &Close::new(CloseCode::TEAM_REVOKED, "Teammate removed"),
-            );
-            evict_peer_in_all_transports(&c.state.root, &ep);
-            crate::phones::configure(c);
-            if let Some(v) = ver {
-                let _ = c.emit(EVENT, json!({"shareSetVersion": v}));
-            }
-            Ok(json!({"removed": removed, "peerId": pid}))
-        }
-        "team.pair.start" => {
-            ensure!(sharing_on(c), "Team sharing is turned off");
-            let _start_lease = hold_join_lease(c);
-            crate::phones::configure(c);
-            let (ep, relays, addrs) =
-                match crate::phone_endpoint::wait_for_team_endpoint_info(Duration::from_secs(3))
-                    .await
-                {
-                    Some(info) => info,
-                    None => {
-                        let key = crate::iroh_key::load_or_create(&c.state.root, &c.state.host)?;
-                        (
-                            SecretKey::from_bytes(key.bytes()).public(),
-                            Vec::new(),
-                            Vec::new(),
-                        )
-                    }
-                };
-            let now = chrono::Utc::now().timestamp_millis();
-            let offer =
-                shared_offers(&c.state.root).start_offer(ep, relays, addrs, now, PAIR_OFFER_TTL)?;
-            let uri = build_pair_uri(&ep, &offer.code, &offer.relays, &offer.addrs);
-            let core_exp = c.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(PAIR_OFFER_TTL + Duration::from_millis(50)).await;
-                crate::phones::configure(&core_exp);
-            });
-            Ok(json!({"offer": offer, "uri": uri}))
-        }
-        "team.pair.pending" => {
-            let now = chrono::Utc::now().timestamp_millis();
-            Ok(json!({"pending": shared_offers(&c.state.root).pending(now)}))
-        }
-        "team.pair.confirm" => {
-            let attempt = non_empty(str_p("attemptId")?, "attemptId")?;
-            let allow = p["allow"].as_bool().context("allow")?;
-            let local_name = p["name"].as_str().unwrap_or(&c.state.host);
-            let now = chrono::Utc::now().timestamp_millis();
-            let (ep, peer_name) =
-                shared_offers(&c.state.root).confirm_attempt(attempt, allow, local_name, now)?;
-            Ok(json!({"allowed": allow, "peerId": ep.to_string(), "peerName": peer_name}))
-        }
-        "team.pair.cancel" => {
-            let canceled = shared_offers(&c.state.root).cancel_offer();
-            crate::phones::configure(c);
-            Ok(json!({"canceled": canceled}))
-        }
-        "team.pair.join" => {
-            ensure!(sharing_on(c), "Team sharing is turned off");
-            let (ep, code, relays, addrs) = if let Some(uri) = p["uri"].as_str() {
-                let d = parse_pair_uri(uri)?;
-                (d.endpoint_id, d.code, d.relays, d.addrs)
-            } else {
-                let svec = |k: &str| {
-                    p[k].as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                };
-                (
-                    non_empty(str_p("endpointId")?, "endpointId")?
-                        .parse()
-                        .context("Invalid endpointId")?,
-                    non_empty(str_p("code")?, "code")?.to_owned(),
-                    svec("relays"),
-                    svec("addrs"),
-                )
-            };
-            let my_name = p["name"].as_str().unwrap_or(&c.state.host).to_owned();
-            let _join_guard = hold_join_lease(c);
-            crate::phones::configure(c);
-            if crate::phone_endpoint::dialer_for_team().is_none() {
-                let _ = crate::phone_endpoint::wait_for_team_dialer(Duration::from_secs(10)).await;
-            }
-            let (_, my_relays, my_addrs) =
-                crate::phone_endpoint::team_endpoint_info().unwrap_or((ep, Vec::new(), Vec::new()));
-            let peer = shared_transport(c)
-                .dial_pair(ep, relays, addrs, code, my_name, my_relays, my_addrs)
-                .await?;
-            Ok(json!({"peer": peer}))
         }
         other => bail!("Unknown team-sharing RPC: {other}"),
     }

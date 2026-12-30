@@ -228,10 +228,11 @@ fn run(index: usize, case: Case, end: impl Fn(&Process, &str)) -> Vec<String> {
         dir.path().to_str().expect("a path"),
     ]
     .map(str::to_owned);
+    let log_path = dir.path().join("daemon.log");
     let supervisor = Supervisor {
         stop: stop.clone(),
         running: Some({
-            let (log, stop) = (dir.path().join("daemon.log"), stop.clone());
+            let (log, stop) = (log_path.clone(), stop.clone());
             std::thread::spawn(move || {
                 river_pilot_daemon::control::supervise_with_grace(
                     &log,
@@ -280,6 +281,11 @@ fn run(index: usize, case: Case, end: impl Fn(&Process, &str)) -> Vec<String> {
         if process.ended(Duration::ZERO) {
             wrong.push(what.to_owned());
         }
+    }
+    if !wrong.is_empty() {
+        let log =
+            fs_err::read_to_string(&log_path).unwrap_or_else(|e| format!("<unreadable: {e}>"));
+        wrong.push(format!("daemon.log:\n{log}"));
     }
     wrong
 }

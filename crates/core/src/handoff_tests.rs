@@ -1725,6 +1725,7 @@ async fn handoff_enforces_thread_flags_on_actual_transfer_and_offer_fetch() -> R
                         require_simulator_probe: false,
                         peer_supports_thread_flags: false,
                         peer_supported_flags: std::collections::BTreeSet::new(),
+                        peer_supports_warp_orders: false,
                     },
                 )
                 .await
@@ -1800,6 +1801,7 @@ async fn handoff_enforces_thread_flags_on_actual_transfer_and_offer_fetch() -> R
                         require_simulator_probe: false,
                         peer_supports_thread_flags: true,
                         peer_supported_flags: std::collections::BTreeSet::from(["private".into()]),
+                        peer_supports_warp_orders: false,
                     },
                 )
                 .await?;

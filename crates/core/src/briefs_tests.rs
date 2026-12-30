@@ -2171,6 +2171,7 @@ async fn peer_set_brief_states_enforces_thread_flags_and_never_mutates_replicas(
             require_simulator_probe: false,
             peer_supports_thread_flags: false,
             peer_supported_flags: std::collections::BTreeSet::new(),
+            peer_supports_warp_orders: false,
         },
     )
     .await
@@ -2196,6 +2197,7 @@ async fn peer_set_brief_states_enforces_thread_flags_and_never_mutates_replicas(
             require_simulator_probe: false,
             peer_supports_thread_flags: true,
             peer_supported_flags: std::collections::BTreeSet::from(["private".into()]),
+            peer_supports_warp_orders: false,
         },
     )
     .await?;

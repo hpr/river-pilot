@@ -11,6 +11,7 @@ import {
   type ConnectionsConfig,
   type PhoneStatus,
   type ProviderPreset,
+  type ShownConnections,
 } from './types';
 import { usePhoneStatus } from './usePhoneStatus';
 import './phones-button.css';
@@ -29,6 +30,7 @@ const EDGE = 8;
  */
 export const PhonesButton = memo(function PhonesButton({
   connections,
+  hostedRelays = false,
   moving,
   movingOn = false,
   iosApp,
@@ -37,6 +39,8 @@ export const PhonesButton = memo(function PhonesButton({
 }: {
   /** `connections.toml` as saved; `null` before it is first written. */
   connections: ConnectionsConfig | null;
+  /** River Pilot's own relays are chosen, as the config says beside it. */
+  hostedRelays?: boolean;
   /** While the daemon has still to move older phones over, the address that waits on. */
   moving?: string;
   /** Whether phones are allowed meanwhile, as `phones.toml` says. */
@@ -109,7 +113,11 @@ export const PhonesButton = memo(function PhonesButton({
           <PhonesPopover
             anchor={button}
             place={place}
-            shown={{ ...DEFAULT_CONNECTIONS, ...connections }}
+            shown={{
+              ...DEFAULT_CONNECTIONS,
+              ...connections,
+              ...(hostedRelays && status?.hosted && { relays: 'hosted' as const }),
+            }}
             moving={moving === undefined ? undefined : movingOn ? MOVING : movingOff(moving)}
             status={status}
             iosApp={iosApp}
@@ -139,7 +147,7 @@ function PhonesPopover({
 }: {
   anchor: RefObject<HTMLButtonElement | null>;
   place: { top: number; right: number };
-  shown: ConnectionsConfig;
+  shown: ShownConnections;
   /** What to say in the controls' place while older phones still move. */
   moving?: string;
   status: PhoneStatus | undefined;
@@ -154,7 +162,7 @@ function PhonesPopover({
   useDismiss(true, inside, close);
   useEffect(() => panel.current?.focus({ preventScroll: true }), []);
 
-  const saved = applied(shown, status?.connections);
+  const saved = applied(shown, status?.connections, status?.hosted);
   const ready = shown.phones && saved && status?.endpoint.state === 'ready';
   const phones = status?.phones;
   const manual = keepsSwitch(status);

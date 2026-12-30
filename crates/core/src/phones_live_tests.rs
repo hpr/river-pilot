@@ -1173,28 +1173,28 @@ async fn phones_go_off_once_a_code_left_waiting_for_allow_expires() -> Result<()
     Ok(())
 }
 
+/// A linked computer that is there, and is asked nothing.
+struct Linked;
+impl crate::peers::Session for Linked {
+    fn request(
+        &self,
+        _: crate::session::Request,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>> {
+        Box::pin(async { bail!("nothing is asked of this computer") })
+    }
+    fn connected(&self) -> bool {
+        true
+    }
+    fn state(&self) -> Value {
+        json!({"state": "connected", "daemon": {"shared": false, "capabilities": []}})
+    }
+}
+
 /// A linked computer's code keeps phones on while it is open, and they go
 /// off once it expires unused: whether it turned them on itself, or a
 /// window's code ended meanwhile.
 #[tokio::test(flavor = "multi_thread")]
 async fn phones_go_off_once_a_linked_computers_code_expires() -> Result<()> {
-    struct Linked;
-    impl crate::peers::Session for Linked {
-        fn request(
-            &self,
-            _: crate::session::Request,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
-        {
-            Box::pin(async { bail!("nothing is asked of this computer") })
-        }
-        fn connected(&self) -> bool {
-            true
-        }
-        fn state(&self) -> Value {
-            json!({"state": "connected", "daemon": {"shared": false, "capabilities": []}})
-        }
-    }
-
     let _guard = crate::phones::lock_for_test().await;
     let live = live().await?;
     live.core
@@ -1474,6 +1474,452 @@ async fn a_new_lookup_reaches_connected_phones_before_the_endpoint_restarts() ->
     wait_until(|| matches!(crate::phone_endpoint::state(), EndpointState::Ready { .. })).await?;
     assert_eq!(live.endpoint_id()?, id, "the same key");
     ada_app.shutdown();
+    Ok(())
+}
+
+/// Phones keep what they are told. After any change of settings that is enough
+/// for an app that is started again to find this computer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_freshly_started_app_comes_back_after_every_change_of_settings() -> Result<()> {
+    let mut lost = Vec::new();
+    let mut changes = vec![
+        (json!({"portMapping": true}), 4006),
+        (json!({"port": free_port_below_ephemeral()?}), 4006),
+        (json!({"phones": false}), 4004),
+    ];
+    // Not every machine that runs this has IPv6.
+    if UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok() {
+        let both = ["127.0.0.1", "::1"];
+        changes.push((json!({"listen": both}), 4006));
+        changes.push((
+            json!({"port": free_port_below_ephemeral()?, "listen": both}),
+            4006,
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    changes.push((json!({"listen": ["127.0.0.2"]}), 4006));
+    for (change, closed_with) in changes {
+        let _guard = crate::phones::lock_for_test().await;
+        let live = live().await?;
+        let ada = Arc::new(Phone::new()?);
+        live.register(&ada, "Ada's iPhone")?;
+        let (_wss, welcome) = live.old(&ada).await?;
+        let mut kept = offered(&welcome)?;
+        let ada_app = app(&ada)?;
+        let (session, _) = welcomed(&ada_app, kept.clone()).await?;
+        crate::config::patch(&live.core, json!({"connections": change})).await?;
+        let end = loop {
+            match timeout(WAIT, session.recv()).await? {
+                Ok(SessionEvent::SettingsChanged {
+                    relays,
+                    lookup,
+                    addrs,
+                }) => (kept.relays, kept.lookup, kept.addrs) = (relays, lookup, addrs),
+                Ok(_) => {}
+                Err(error) => break error,
+            }
+        };
+        assert!(
+            matches!(end, PhoneError::Closed { code, .. } if code == closed_with),
+            "{change}: {end:?}"
+        );
+        ada_app.shutdown();
+        if change["phones"] == false {
+            live.turn_on().await?;
+        }
+        wait_until(|| matches!(crate::phone_endpoint::state(), EndpointState::Ready { .. }))
+            .await?;
+        let started_again = app(&ada)?;
+        if let Err(error) = welcomed(&started_again, kept.clone()).await {
+            lost.push(format!("{change}, told {kept:?}: {error:#}"));
+        }
+        started_again.shutdown();
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+    Ok(())
+}
+
+/// Phones that were told the next port come back at once, while the old
+/// endpoint may still wait for others. Its welcome names the next port too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_comes_back_before_the_restart_still_hears_the_new_port() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let live = live().await?;
+    let ada = Arc::new(Phone::new()?);
+    live.register(&ada, "Ada's iPhone")?;
+    let (_wss, welcome) = live.old(&ada).await?;
+    let address = offered(&welcome)?;
+    let (reached, resume) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    *crate::phone_endpoint::PUSH_GATE.lock() = Some((reached.clone(), resume.clone()));
+    let port = free_port_below_ephemeral()?;
+    crate::config::patch(&live.core, json!({"connections": {"port": port}})).await?;
+    timeout(WAIT, reached.notified())
+        .await
+        .context("the push to phones began")?;
+    let ada_app = app(&ada)?;
+    let (_session, welcome) = welcomed(&ada_app, address.clone()).await?;
+    crate::phone_endpoint::PUSH_GATE.lock().take();
+    resume.notify_one();
+    let next = format!("127.0.0.1:{port}");
+    assert!(
+        welcome.addrs.contains(&next) && welcome.addrs.contains(&address.addrs[0]),
+        "{:?}",
+        welcome.addrs
+    );
+    ada_app.shutdown();
+    Ok(())
+}
+
+/// The service does not answer in time as someone chooses its relays, and does
+/// the next time. The endpoint restarts twice, half a minute apart, and a phone
+/// that is connected hears of either beforehand.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registration_that_comes_late_is_a_change_of_its_own() -> Result<()> {
+    use crate::relay_access::{Access, TEST_ACCESS, reset_for_test};
+    use crate::share_byo_tests::{MockResp, MockServer};
+    use std::sync::atomic::Ordering;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            reset_for_test();
+        }
+    }
+    let _guard = crate::phones::lock_for_test().await;
+    let _reset = Reset;
+    let hosted = "https://127.0.0.1:1/";
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let service = MockServer::start(move |_| {
+        if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_secs(12)));
+        }
+        MockResp::empty(204)
+    })
+    .await;
+    *TEST_ACCESS.lock() = Some(Access {
+        url: service.base_url.clone(),
+        relays: vec![hosted.parse()?],
+    });
+    let live = live().await?;
+    let ada = Arc::new(Phone::new()?);
+    live.register(&ada, "Ada's iPhone")?;
+    let (_wss, welcome) = live.old(&ada).await?;
+    let mut kept = offered(&welcome)?;
+    let ada_app = app(&ada)?;
+    let (mut session, _) = welcomed(&ada_app, kept.clone()).await?;
+    let starts = || crate::phone_endpoint::START_ATTEMPTS.load(Ordering::SeqCst);
+    let before = starts();
+    let chosen = std::time::Instant::now();
+    crate::config::patch(&live.core, json!({"connections": {"relays": [hosted]}})).await?;
+
+    // Until the answer it stays as it is, and shows that a change is coming.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let status = crate::phones::status(&live.core)?;
+    assert_eq!(status["endpoint"]["state"], "starting", "{status}");
+    assert_ne!(status["endpointRevision"], status["wantedRevision"]);
+    assert_eq!(starts(), before);
+    // A code asked for now waits too. It ends at once, or it would keep the
+    // endpoint where it is.
+    let core = live.core.clone();
+    let code = tokio::spawn(async move {
+        let code = crate::phones::backend(&core, "phone_pair", &json!({})).await?;
+        let offer = json!({"offer": code["offer"]});
+        crate::phones::backend(&core, "phone_pair_cancel", &offer).await?;
+        anyhow::Ok(code["link"].to_string())
+    });
+
+    let mut heard: Vec<(Duration, usize, Vec<String>)> = Vec::new();
+    let follow = async {
+        while heard.last().is_none_or(|(.., relays)| relays != &[hosted]) {
+            match session.recv().await {
+                Ok(SessionEvent::SettingsChanged { relays, addrs, .. }) => {
+                    if heard.last().is_none_or(|(.., last)| *last != relays) {
+                        heard.push((chosen.elapsed(), starts() - before, relays.clone()));
+                    }
+                    (kept.relays, kept.addrs) = (relays, addrs);
+                }
+                Ok(_) => {}
+                Err(_) => loop {
+                    match welcomed(&ada_app, kept.clone()).await {
+                        Ok((back, _)) => {
+                            session = back;
+                            break;
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+                    }
+                },
+            }
+        }
+        anyhow::Ok(())
+    };
+    timeout(Duration::from_secs(70), follow).await??;
+    let [(first, 0, public), (second, 1, _)] = &heard[..] else {
+        bail!("{heard:?}");
+    };
+    assert!(
+        public.iter().all(|relay| relay.contains("n0")),
+        "{public:?}"
+    );
+    let ten = Duration::from_secs(10);
+    assert!(
+        (ten..ten + Duration::from_secs(3)).contains(first),
+        "{heard:?}"
+    );
+    // Counted from when the first request was given up, just before.
+    assert!(*second - *first > Duration::from_secs(29), "{heard:?}");
+    let link = code.await??;
+    assert!(link.contains("n0.iroh.link"), "{link}");
+    let ready = || matches!(crate::phone_endpoint::state(), EndpointState::Ready { .. });
+    let moved = wait_until(|| starts() - before == 2 && ready()).await;
+    moved.with_context(|| {
+        format!(
+            "{} starts, {:?}",
+            starts() - before,
+            crate::phone_endpoint::state()
+        )
+    })?;
+    let uses = crate::phone_endpoint::needs().context("an endpoint")?;
+    assert_eq!(
+        uses.settings.relays,
+        river_pilot_net::settings::Relays::custom(&[hosted])?
+    );
+    ada_app.shutdown();
+    Ok(())
+}
+
+/// Stands in for address lookup (pkarr): gives what was last put at a path.
+async fn some_lookup(tls: tokio_rustls::rustls::ServerConfig) -> Result<String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let url = format!("https://{}/pkarr", listener.local_addr()?);
+    let accept = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let kept = std::collections::HashMap::<String, Vec<u8>>::new();
+    let kept = Arc::new(parking_lot::Mutex::new(kept));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (accept, kept) = (accept.clone(), kept.clone());
+            tokio::spawn(async move {
+                let mut stream = tokio::io::BufReader::new(accept.accept(stream).await?);
+                let (mut first, mut length) = (String::new(), 0);
+                stream.read_line(&mut first).await?;
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await?;
+                    let line = line.trim().to_ascii_lowercase();
+                    if let Some(text) = line.strip_prefix("content-length:") {
+                        length = text.trim().parse()?;
+                    }
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await?;
+                let path = first.split(' ').nth(1).context("a path")?.to_owned();
+                let found = if first.starts_with("PUT") {
+                    kept.lock().insert(path, body);
+                    Some(Vec::new())
+                } else {
+                    kept.lock().get(&path).cloned()
+                };
+                let status = if found.is_some() {
+                    "200 OK"
+                } else {
+                    "404 Not Found"
+                };
+                let body = found.unwrap_or_default();
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).await?;
+                stream.write_all(&body).await?;
+                stream.shutdown().await?;
+                anyhow::Ok(())
+            });
+        }
+    });
+    Ok(url)
+}
+
+/// The hosted relay goes away for good. A phone and a linked computer that know
+/// no other, and no address, find this computer on n0's by address lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_and_a_linked_computer_follow_to_the_public_relays() -> Result<()> {
+    use crate::{
+        phone_endpoint::home_relay,
+        relay_access::{Access, TEST_ACCESS, reset_for_test},
+        relay_access_tests::{PUBLIC, Public},
+    };
+    use river_pilot_net::{
+        EndpointAddr, Options, RelayUrl, SecretKey,
+        settings::{Listen, Lookup, Relays},
+    };
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *PUBLIC.lock() = None;
+            reset_for_test();
+        }
+    }
+    let _guard = crate::phones::lock_for_test().await;
+    let _reset = Reset;
+    let tls = local_tls()?;
+    let (mut servers, relays) = relays_with(&tls, 2).await?;
+    let lookup = some_lookup(tls).await?;
+    let (hosted, n0): (RelayUrl, RelayUrl) = (relays[0].parse()?, relays[1].parse()?);
+    let service =
+        crate::share_byo_tests::MockServer::start(|_| crate::share_byo_tests::MockResp::empty(204))
+            .await;
+    *TEST_ACCESS.lock() = Some(Access {
+        url: service.base_url.clone(),
+        relays: vec![hosted.clone()],
+    });
+    let up = n0.clone();
+    *PUBLIC.lock() = Some(Public {
+        relays: Relays::Custom(vec![n0.clone()]),
+        answers: Box::new(move |relays| (relays.contains(&up), Duration::ZERO)),
+    });
+
+    let key = SecretKey::generate();
+    let live = live().await?;
+    let allow = crate::session::Request::Backend {
+        method: "host_iroh_allow".into(),
+        params: json!({"endpoint": key.public().to_string(), "name": "laptop"}),
+    };
+    crate::session::handle_in(&live.core, crate::action::Actor::User, allow, None).await?;
+    let chosen = json!({"connections": {"relays": [relays[0]], "lookup": lookup}});
+    crate::config::patch(&live.core, chosen).await?;
+    wait_until(|| home_relay().as_ref() == Some(&relays[0])).await?;
+    let ada = Arc::new(Phone::new()?);
+    live.register(&ada, "Ada's iPhone")?;
+    let (_wss, welcome) = live.old(&ada).await?;
+    let known = DaemonAddress {
+        addrs: Vec::new(),
+        ..offered(&welcome)?
+    };
+    assert_eq!(known.relays, [relays[0].clone()]);
+
+    servers.remove(0).shutdown().await?;
+    let gone = std::time::Instant::now();
+    timeout(Duration::from_secs(120), async {
+        while home_relay().as_ref() != Some(&relays[1]) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("it stayed")?;
+    assert!(gone.elapsed() > Duration::from_secs(75), "{gone:?}");
+
+    let ada_app = app(&ada)?;
+    let (_session, welcome) = timeout(WAIT, async {
+        loop {
+            match welcomed(&ada_app, known.clone()).await {
+                Ok(found) => break found,
+                Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        }
+    })
+    .await
+    .context("the phone")?;
+    assert_eq!(welcome.relays, [relays[1].clone()]);
+
+    let settings = river_pilot_net::Connections {
+        phones: Some(false),
+        relays: Relays::Custom(vec![hosted.clone()]),
+        lookup: Some(lookup.parse::<Lookup>()?),
+        listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
+        port: 0,
+        port_mapping: Some(false),
+    };
+    let root = crate::phone_endpoint::TEST_RELAY_ROOT.lock().clone();
+    let options = Options::new(settings, key).trust_test_root(root.context("a root")?);
+    let linked = river_pilot_net::Endpoint::bind(options).await?;
+    let computer = EndpointAddr::new(known.endpoint_id.parse()?).with_relay_url(hosted);
+    let link = timeout(WAIT, linked.connect(computer, crate::ssh_iroh::ALPN)).await??;
+    // Not turned away either.
+    let refused = timeout(Duration::from_secs(1), link.closed()).await;
+    assert!(refused.is_err(), "{refused:?}");
+    ada_app.shutdown();
+    Ok(())
+}
+
+/// A linked computer has moved to another relay. This one knows no address of
+/// it and there is no lookup, so it finds it once it has heard of that relay.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_computer_is_found_on_the_relay_it_names() -> Result<()> {
+    use crate::{
+        iroh_hosts::{DialHost, IrohHosts, learn_route},
+        link::{conn::open_native, wire::IrohRoute},
+        ssh_iroh::{AllowedHosts, LinkProtocol, SshLines},
+    };
+    use river_pilot_net::{
+        Connections, Endpoint, Options, SecretKey,
+        settings::{Listen, Lookup, Relays},
+    };
+    let _guard = crate::phones::lock_for_test().await;
+    let (_servers, relays) = some_relays(2).await?;
+    let live = live().await?;
+    let chosen = json!({"connections": {"relays": [relays[0]], "lookup": "none"}});
+    crate::config::patch(&live.core, chosen).await?;
+    let home = || crate::phone_endpoint::home_relay();
+    wait_until(|| home().as_ref() == Some(&relays[0])).await?;
+    let this = crate::phone_endpoint::host_endpoint_status().id;
+    let this = this.context("an endpoint id")?.parse()?;
+
+    let daemon = crate::ssh_iroh_tests::link::fake_daemon()?;
+    let allowed = Arc::new(AllowedHosts::default());
+    allowed.insert(this);
+    allowed.grant_link(this, "this-computer");
+    let settings = Connections {
+        phones: Some(false),
+        relays: Relays::custom(&relays[1..])?,
+        lookup: Some(Lookup::None),
+        listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
+        port: 0,
+        port_mapping: Some(false),
+    };
+    let root = crate::phone_endpoint::TEST_RELAY_ROOT.lock().clone();
+    let socket = daemon.socket.clone();
+    let links = LinkProtocol::new(allowed, Arc::new(SshLines::default()), move || {
+        Some(socket.clone())
+    });
+    let options = Options::new(settings, SecretKey::generate())
+        .trust_test_root(root.context("a root")?)
+        .protocol(links);
+    let mini = Endpoint::bind(options).await?;
+    timeout(WAIT, mini.online()).await.context("its relay")?;
+
+    let endpoint = mini.id().to_string();
+    IrohHosts::update_for(&live.core, |hosts| {
+        hosts.dial = vec![DialHost {
+            host: "mini".into(),
+            endpoint: endpoint.clone(),
+            relays: relays[..1].to_vec(),
+            addrs: Vec::new(),
+            fallback_ssh: true,
+        }];
+        Ok((true, ()))
+    })?;
+    let limit = Duration::from_secs(5);
+    let lost = timeout(limit, open_native(&endpoint, "mini")).await;
+    assert!(!matches!(lost, Ok(Ok(_))), "found where it no longer is");
+
+    let named = IrohRoute {
+        endpoint: endpoint.clone(),
+        relays: relays[1..].to_vec(),
+    };
+    learn_route(&live.core, "mini", &named, || true);
+    timeout(WAIT, async {
+        while open_native(&endpoint, "mini").await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("not found on the relay it named")?;
     Ok(())
 }
 
@@ -2610,6 +3056,19 @@ async fn pair_with_allow(
     river_pilot_phone_client::Welcome,
 )> {
     let offer = crate::phones::backend(core, "phone_pair", &json!({})).await?;
+    claim_with_allow(core, phone, &offer, at).await
+}
+
+async fn claim_with_allow(
+    core: &Core,
+    phone: &Arc<Phone>,
+    offer: &Value,
+    at: Option<Vec<String>>,
+) -> Result<(
+    Arc<PhoneClient>,
+    Arc<Session>,
+    river_pilot_phone_client::Welcome,
+)> {
     let river_pilot_phone_client::PairingLink::V2 {
         mut daemon, code, ..
     } = river_pilot_phone_client::parse_pairing_link(offer["link"].as_str().context("a link")?)?
@@ -2637,6 +3096,438 @@ async fn pair_with_allow(
         bail!("not welcomed");
     };
     Ok((app, session, welcome))
+}
+
+/// River Pilot's own log lines, at every level. Iroh's are not among them: the
+/// daemon's never sees a pass, and the phone apps log nothing it says.
+#[derive(Clone, Default)]
+pub(crate) struct OurLog(pub(crate) Arc<parking_lot::Mutex<String>>);
+
+impl tracing::Subscriber for OurLog {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target().starts_with("river_pilot")
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        use std::fmt::Write as _;
+        let mut log = self.0.lock();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                let _ = write!(log, "{field}={value:?} ");
+            },
+        );
+        log.push('\n');
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Runs `work` on threads of its own, and gives what they logged.
+fn logged(work: impl Future<Output = Result<()>> + Send + 'static) -> Result<String> {
+    let log = OurLog::default();
+    let threads = log.clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            // For as long as the thread runs.
+            std::mem::forget(tracing::subscriber::set_default(threads.clone()));
+        })
+        .build()?;
+    runtime.block_on(async { tokio::spawn(work).await? })?;
+    let log = log.0.lock().clone();
+    Ok(log)
+}
+
+/// A certificate for loopback that the computer and the phones trust.
+fn local_tls() -> Result<tokio_rustls::rustls::ServerConfig> {
+    use tokio_rustls::rustls;
+    let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+    let certificate = made.cert.der().clone();
+    crate::phone_endpoint::TEST_RELAY_ROOT
+        .lock()
+        .replace(certificate.to_vec());
+    river_pilot_phone_client::trust_test_relay_root(certificate.to_vec());
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    Ok(rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key.into())?)
+}
+
+/// Relays on loopback that the computer and the phones trust, and their URLs.
+async fn some_relays(count: usize) -> Result<(Vec<iroh_relay::server::Server>, Vec<String>)> {
+    relays_with(&local_tls()?, count).await
+}
+
+async fn relays_with(
+    tls: &tokio_rustls::rustls::ServerConfig,
+    count: usize,
+) -> Result<(Vec<iroh_relay::server::Server>, Vec<String>)> {
+    use iroh_relay::server::{CertConfig, RelayConfig, Server, ServerConfig, TlsConfig};
+    let (mut servers, mut urls) = (Vec::new(), Vec::new());
+    for _ in 0..count {
+        let tls = tls.clone();
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.tls = Some(TlsConfig::new(
+            (Ipv4Addr::LOCALHOST, 0),
+            CertConfig::Manual { server_config: tls },
+        ));
+        let mut config = ServerConfig::default();
+        config.relay = Some(relay);
+        let server = Server::spawn(config).await?;
+        let at = server.https_addr().context("no HTTPS address")?;
+        urls.push(format!("https://{at}/"));
+        servers.push(server);
+    }
+    Ok((servers, urls))
+}
+
+/// The first pairing of a computer that is to use hosted relays, by a window or
+/// for a linked computer: no key yet, n0's relays, then it registers and its
+/// endpoint restarts. The link names the relays it ends up on, with a pass or
+/// saying that there is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_pairing_names_the_relays_this_computer_ends_up_on() -> Result<()> {
+    use crate::{
+        relay_access::{Access, TEST_ACCESS, reset_for_test},
+        relay_access_tests::{PASS, gives_passes},
+        share_byo_tests::MockResp,
+    };
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            reset_for_test();
+        }
+    }
+    for passes in [true, false] {
+        for linked in [false, true] {
+            let _guard = crate::phones::lock_for_test().await;
+            let _reset = Reset;
+            let (_servers, relays) = some_relays(1).await?;
+            let relay = &relays[0];
+            let service = crate::share_byo_tests::MockServer::start(move |request| {
+                match request.method == "POST" && !passes {
+                    true => MockResp::empty(503),
+                    false => gives_passes(request),
+                }
+            })
+            .await;
+            *TEST_ACCESS.lock() = Some(Access {
+                url: service.base_url.clone(),
+                relays: vec![relay.parse()?],
+            });
+            crate::phones::HOLD_MIGRATION.store(true, std::sync::atomic::Ordering::SeqCst);
+            let root = tempfile::tempdir()?;
+            let core = core(root.path())?;
+            let connections = json!({
+                "relays": [relay], "lookup": "none", "listen": ["127.0.0.1"], "port": 0,
+            });
+            crate::config::patch(&core, json!({"connections": connections})).await?;
+            let _supervise = spawn_supervised(crate::phones::supervise(core.clone()));
+            core.state.peers.register(Arc::new(crate::peers::Peer::new(
+                "laptop-host".into(),
+                "Laptop".into(),
+                Arc::new(Linked),
+            )))?;
+            assert!(!crate::iroh_key::path(root.path()).exists(), "no key yet");
+            let offer = if linked {
+                let key = URL_SAFE_NO_PAD.encode(Phone::new()?.public_key());
+                crate::phones::pair_for_peer(&core, "laptop-host", &key).await?
+            } else {
+                // As the window does.
+                crate::config::patch(&core, json!({"connections": {"phones": true}})).await?;
+                wait_until(|| crate::phone_endpoint::ready_for_pairing().is_some()).await?;
+                let offer = crate::phones::backend(&core, "phone_pair", &json!({})).await?;
+                assert_eq!(offer["directOnly"], !passes, "{offer}");
+                assert_eq!(offer["relay"].as_str(), passes.then_some(relay.as_str()));
+                offer
+            };
+            let link = river_pilot_phone_client::parse_pairing_link(
+                offer["link"].as_str().context("a link")?,
+            )?;
+            let river_pilot_phone_client::PairingLink::V2 { daemon, .. } = link else {
+                bail!("not a version 2 link");
+            };
+            let expected = match passes {
+                true => format!("{relay}pass/{PASS}/"),
+                false => relay.clone(),
+            };
+            assert_eq!(
+                daemon.relays,
+                [expected],
+                "passes {passes}, linked {linked}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Goes no further than to say where this computer's endpoint is when it asks the
+/// other one to let it in, and keeps that endpoint up.
+struct AsksToBeLetIn {
+    core: Core,
+    said: parking_lot::Mutex<(Value, Option<crate::phone_endpoint::ProbeLease>)>,
+}
+
+impl crate::iroh_hosts::HostReacher for AsksToBeLetIn {
+    fn allow_on_remote(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<crate::iroh_hosts::RemoteAllowed>> + Send>,
+    > {
+        let status = json!(crate::phone_endpoint::host_endpoint_status());
+        let lease = crate::phone_endpoint::acquire_probe_lease(&self.core);
+        *self.said.lock() = (status, Some(lease));
+        Box::pin(async { bail!("no further") })
+    }
+}
+
+/// A computer that is to use hosted relays lets a first other one in, or links to
+/// it. Its endpoint starts on n0's relays and moves once it is registered. The
+/// link waits for that, so it leads to where this computer stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_link_leads_to_where_this_computer_ends_up() -> Result<()> {
+    use crate::{
+        phone_endpoint::host_endpoint_status,
+        relay_access::{Access, TEST_ACCESS, reset_for_test},
+        relay_access_tests::{PUBLIC, Public, gives_passes},
+    };
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *PUBLIC.lock() = None;
+            reset_for_test();
+        }
+    }
+    let other = river_pilot_net::SecretKey::generate().public().to_string();
+    for (method, params) in [
+        ("host_iroh_allow", json!({"endpoint": other})),
+        (
+            "host_iroh_enable",
+            json!({"host": "box", "endpoint": other, "relays": [], "addrs": []}),
+        ),
+        ("host_iroh_reach", json!({"host": "box"})),
+    ] {
+        let _guard = crate::phones::lock_for_test().await;
+        let _reset = Reset;
+        let (_servers, relays) = some_relays(2).await?;
+        let service = crate::share_byo_tests::MockServer::start(gives_passes).await;
+        service.answers_from.send_replace(usize::MAX);
+        *TEST_ACCESS.lock() = Some(Access {
+            url: service.base_url.clone(),
+            relays: vec![relays[0].parse()?],
+        });
+        *PUBLIC.lock() = Some(Public {
+            relays: river_pilot_net::settings::Relays::custom(&relays[1..])?,
+            answers: Box::new(|_| (true, Duration::ZERO)),
+        });
+        crate::phones::HOLD_MIGRATION.store(true, std::sync::atomic::Ordering::SeqCst);
+        let root = tempfile::tempdir()?;
+        let core = core(root.path())?;
+        let connections = json!({
+            "relays": [relays[0]], "lookup": "none", "listen": ["127.0.0.1"], "port": 0,
+        });
+        crate::config::patch(&core, json!({"connections": connections})).await?;
+        let _supervise = spawn_supervised(crate::phones::supervise(core.clone()));
+        let asks = Arc::new(AsksToBeLetIn {
+            core: core.clone(),
+            said: parking_lot::Mutex::default(),
+        });
+        crate::iroh_hosts::register_reacher(&core, asks.clone());
+
+        let linking = core.clone();
+        let link =
+            tokio::spawn(
+                async move { crate::iroh_hosts::backend(&linking, method, &params).await },
+            );
+        let asked = || service.requests().len() == 1;
+        let now = || json!(host_endpoint_status());
+        let started = wait_until(|| asked() && now()["state"] == "ready").await;
+        started.with_context(|| format!("{method} never started: {}", now()))?;
+        service.answers_from.send_replace(0);
+        let reply = timeout(WAIT, link).await??;
+        let said = match method {
+            "host_iroh_reach" => asks.said.lock().0.clone(),
+            _ => reply.with_context(|| method.to_owned())?["endpoint"].clone(),
+        };
+        let moved = wait_until(|| now()["homeRelay"] == relays[0]).await;
+        moved.with_context(|| format!("{method} never moved: {}, said {said}", now()))?;
+        assert_eq!(said["state"], "ready", "{method}: {said}");
+        assert_eq!(said["port"], now()["port"], "{method}: {said}");
+        if method == "host_iroh_allow" {
+            assert_eq!(said["homeRelay"], relays[0], "{said}");
+        }
+        let passes = service.requests();
+        assert!(passes.iter().all(|request| request.method == "PUT"));
+        asks.said.lock().1 = None;
+    }
+    Ok(())
+}
+
+/// The settings change just before a code opens: its link never leads to where
+/// the endpoint was. On hosted relays the code waits for the restart, and else
+/// it says that phones cannot connect yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_leads_to_where_the_endpoint_is_as_it_opens() -> Result<()> {
+    use crate::relay_access::{Access, TEST_ACCESS, reset_for_test};
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            reset_for_test();
+        }
+    }
+    for hosted in [false, true] {
+        let _guard = crate::phones::lock_for_test().await;
+        let _reset = Reset;
+        let (_servers, relays) = some_relays(1).await?;
+        let service =
+            crate::share_byo_tests::MockServer::start(crate::relay_access_tests::gives_passes)
+                .await;
+        if hosted {
+            *TEST_ACCESS.lock() = Some(Access {
+                url: service.base_url.clone(),
+                relays: vec![relays[0].parse()?],
+            });
+        }
+        let live = live().await?;
+        crate::config::patch(&live.core, json!({"connections": {"relays": relays}})).await?;
+        wait_until(|| crate::phone_endpoint::home_relay().is_some()).await?;
+        let port = free_port_below_ephemeral()?;
+        let (locked, is_locked) = tokio::sync::oneshot::channel();
+        let (change, changes) = std::sync::mpsc::channel::<()>();
+        let core = live.core.clone();
+        let settings = tokio::task::spawn_blocking(move || {
+            crate::config::with_apply_lock(|| {
+                let _ = locked.send(());
+                let _ = changes.recv();
+                if let Some(connections) = &mut core.state.config.lock().connections {
+                    connections.port = port;
+                }
+                crate::phones::configure_locked(&core);
+            });
+        });
+        is_locked.await?;
+        let core = live.core.clone();
+        let code =
+            tokio::spawn(
+                async move { crate::phones::backend(&core, "phone_pair", &json!({})).await },
+            );
+        // All that is left is to open it.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        change.send(())?;
+        settings.await?;
+        let code = timeout(WAIT, code).await??;
+        if !hosted {
+            let error = code.err().context("it leads to where the endpoint was")?;
+            assert!(error.to_string().contains("not ready yet"), "{error:#}");
+            continue;
+        }
+        let link = code?["link"].as_str().context("a link")?.to_owned();
+        let river_pilot_phone_client::PairingLink::V2 { daemon, .. } =
+            river_pilot_phone_client::parse_pairing_link(&link)?
+        else {
+            bail!("not a version 2 link");
+        };
+        assert_eq!(daemon.addrs, [format!("127.0.0.1:{port}")]);
+        assert!(daemon.relays[0].contains("/pass/"), "{daemon:?}");
+    }
+    Ok(())
+}
+
+/// The relay a pairing link names goes away before the link is scanned: the
+/// state of the code says so, and a phone that can reach this computer directly
+/// still pairs. The pass is in the link only: in no other answer, no debug
+/// output, no log line and no file.
+#[test]
+fn a_link_with_a_pass_works_without_its_relay_and_nothing_else_holds_the_pass() -> Result<()> {
+    use crate::{
+        phone_endpoint::home_relay,
+        relay_access::{Access, TEST_ACCESS, reset_for_test},
+        relay_access_tests::{PASS, gives_passes},
+    };
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            reset_for_test();
+        }
+    }
+    let log = logged(async {
+        let _guard = crate::phones::lock_for_test().await;
+        let _reset = Reset;
+        let (mut servers, mut relays) = some_relays(1).await?;
+        let (server, relay) = (servers.remove(0), relays.remove(0));
+        let service = crate::share_byo_tests::MockServer::start(gives_passes).await;
+        *TEST_ACCESS.lock() = Some(Access {
+            url: service.base_url.clone(),
+            relays: vec![relay.parse()?],
+        });
+        let live = live().await?;
+        crate::config::patch(&live.core, json!({"connections": {"relays": [relay]}})).await?;
+        wait_until(|| home_relay().as_ref() == Some(&relay)).await?;
+
+        let mut offer = crate::phones::backend(&live.core, "phone_pair", &json!({})).await?;
+        assert_eq!(offer["relay"], json!(relay));
+        assert_eq!(offer["directOnly"], false);
+        let link = river_pilot_phone_client::parse_pairing_link(
+            offer["link"].as_str().context("a link")?,
+        )?;
+        assert!(!format!("{link:?}").contains(PASS), "{link:?}");
+        let river_pilot_phone_client::PairingLink::V2 { daemon, .. } = link else {
+            bail!("not a version 2 link");
+        };
+        assert_eq!(daemon.relays, [format!("{relay}pass/{PASS}/")]);
+
+        server.shutdown().await?;
+        let state = json!({"offer": offer["offer"]});
+        let state = timeout(WAIT, async {
+            loop {
+                let now = crate::phones::backend(&live.core, "phone_pair_state", &state).await?;
+                if now["relay"].is_null() {
+                    break anyhow::Ok(now);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        assert_eq!(state["state"], "open", "{state}");
+        let ada = Arc::new(Phone::new()?);
+        let (app, _session, welcome) = claim_with_allow(&live.core, &ada, &offer, None).await?;
+        assert_eq!(welcome.relays, [relay], "without the pass");
+
+        offer["link"].take();
+        for held in [
+            offer.to_string(),
+            state.to_string(),
+            format!("{:?} {welcome:?}", app.diagnostics()),
+        ] {
+            assert!(!held.contains(PASS), "{held}");
+        }
+        let mut files = ignore::WalkBuilder::new(live._root.path());
+        for file in files.standard_filters(false).build() {
+            let file = file?;
+            if file.path().is_file() {
+                let bytes = fs_err::read(file.path())?;
+                let found = bytes.windows(PASS.len()).any(|at| at == PASS.as_bytes());
+                assert!(!found, "{}", file.path().display());
+            }
+        }
+        app.shutdown();
+        Ok(())
+    })?;
+    assert!(
+        log.contains("registered with the hosted relays"),
+        "it was kept: {log}"
+    );
+    assert!(!log.contains(PASS), "{log}");
+    Ok(())
 }
 
 /// Whether anything takes a TCP connection on `port` on loopback.
@@ -3959,7 +4850,7 @@ impl Drop for ShutGateGuard {
 
 /// While an endpoint is shutting down (for `phone_reset` / halt or a settings
 /// reconfigure), `phone_endpoint::state()` immediately leaves `Ready`,
-/// `offer()` and `reach()` hints are cleared, `phones::pair` refuses cleanly,
+/// `offer()` is cleared, `phones::pair` refuses cleanly,
 /// and `wantedRevision` leads `endpointRevision` until the new endpoint is
 /// bound and serving.
 #[tokio::test(flavor = "multi_thread")]
@@ -3973,7 +4864,7 @@ async fn a_reconfiguring_endpoint_is_not_ready_and_refuses_pairing_while_shuttin
 
     // Part A: `phone_reset` (halt) paused right before `endpoint.shut(close)`.
     // `want()` does not run on halt, so this specifically exercises Site 1 in
-    // `supervise` clearing `Ready` / `offer` / `reach` before `shut()`.
+    // `supervise` clearing `Ready` / `offer` before `shut()`.
     let reached = Arc::new(tokio::sync::Notify::new());
     let go = Arc::new(tokio::sync::Notify::new());
     crate::phone_endpoint::SHUT_GATE
@@ -3996,13 +4887,10 @@ async fn a_reconfiguring_endpoint_is_not_ready_and_refuses_pairing_while_shuttin
         crate::phone_endpoint::offer().is_none(),
         "stale wss:// offer survived into endpoint.shut()"
     );
+    // A phone welcomed just now keeps what it is told, so that is still where
+    // this computer is.
     let reach_during_halt = crate::phone_endpoint::reach();
-    assert!(
-        reach_during_halt.relays.is_empty()
-            && reach_during_halt.addrs.is_empty()
-            && reach_during_halt.lookup == "none",
-        "stale reach hints survived into endpoint.shut(): {reach_during_halt:?}"
-    );
+    assert!(!reach_during_halt.names_nothing(), "{reach_during_halt:?}");
     assert!(
         crate::phones::backend(&live.core, "phone_pair", &json!({}))
             .await
@@ -4069,10 +4957,8 @@ async fn a_reconfiguring_endpoint_is_not_ready_and_refuses_pairing_while_shuttin
         .context("supervise never reached SHUT_GATE on reconfigure")?;
     let reach_during_reconfig = crate::phone_endpoint::reach();
     assert!(
-        reach_during_reconfig.relays.is_empty()
-            && reach_during_reconfig.addrs.is_empty()
-            && reach_during_reconfig.lookup == "none",
-        "stale reach hints survived into reconfigure shut(): {reach_during_reconfig:?}"
+        !reach_during_reconfig.names_nothing(),
+        "{reach_during_reconfig:?}"
     );
     assert!(
         crate::phones::backend(&live.core, "phone_pair", &json!({}))

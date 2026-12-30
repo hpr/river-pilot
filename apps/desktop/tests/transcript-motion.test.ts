@@ -658,4 +658,157 @@ describe('transcript motion', () => {
     unheld.motion.update();
     expect(unheld.floor.style.minHeight).toBe('760px');
   });
+
+  it('uses an O(1) following fast path without scanning all children on mount, dock resize, or tail append', () => {
+    const preference = { matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    vi.stubGlobal('matchMedia', () => preference);
+    const floor = { style: { minHeight: '0' }, children: [] as unknown[] };
+    const count = 1500;
+    const rowHeight = 40;
+    const state = { natural: count * rowHeight, spacer: 120, height: 600, top: 0 };
+    vi.stubGlobal('document', { body: { classList: { contains: () => false } } });
+    vi.stubGlobal(
+      'MutationObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    let childMeasures = 0;
+    const makeRow = (index: number) => ({
+      top: index * rowHeight,
+      height: rowHeight,
+      style: { width: '', boxSizing: '' },
+      getBoundingClientRect() {
+        childMeasures++;
+        return {
+          top: this.top - state.top,
+          bottom: this.top - state.top + this.height,
+          height: this.height,
+          width: 700,
+        };
+      },
+      classList: { contains: () => false },
+      animate: vi.fn(),
+      getAnimations: () => [],
+    });
+    const children = Array.from({ length: count }, (_, i) => makeRow(i));
+    const content = {
+      clientWidth: 700,
+      children,
+      getBoundingClientRect: () => ({ top: -state.top, height: state.natural }),
+    };
+    const spacer = {
+      getBoundingClientRect: () => ({ top: state.natural - state.top, height: state.spacer }),
+    };
+    floor.children = [content, spacer];
+    const viewport = {
+      style: { overflowX: '' },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      getBoundingClientRect: () => ({ top: 0, bottom: state.height }),
+      get clientHeight() {
+        return state.height;
+      },
+      clientWidth: 700,
+      get scrollHeight() {
+        return Math.max(
+          state.height,
+          Math.ceil(Math.max(state.natural, Number.parseFloat(floor.style.minHeight))) +
+            state.spacer +
+            28,
+        );
+      },
+      get scrollTop() {
+        state.top = Math.max(0, Math.min(state.top, this.scrollHeight - state.height));
+        return state.top;
+      },
+      set scrollTop(value: number) {
+        state.top = Math.max(0, Math.min(value, this.scrollHeight - state.height));
+      },
+    };
+    const changed = vi.fn();
+    const motion = transcriptMotion(
+      viewport as unknown as HTMLElement,
+      floor as unknown as HTMLElement,
+      content as unknown as HTMLElement,
+      0,
+      changed,
+    );
+
+    // 1. Initial mount at bottom: O(1) — at most 1 child measured out of 1,500.
+    expect(motion.following()).toBe(true);
+    expect(childMeasures).toBeLessThanOrEqual(1);
+    expect(viewport.scrollTop).toBe(viewport.scrollHeight - state.height);
+
+    // 2. Composer line wrap/shrink changes dock spacer height (content unchanged): 0 child measures.
+    childMeasures = 0;
+    state.spacer = 164;
+    motion.update();
+    vi.advanceTimersByTime(300);
+    expect(childMeasures).toBe(0);
+    expect(viewport.scrollTop).toBe(viewport.scrollHeight - state.height);
+
+    state.spacer = 120;
+    motion.update();
+    expect(childMeasures).toBe(0);
+    expect(viewport.scrollTop).toBe(viewport.scrollHeight - state.height);
+
+    // 3. Streaming append while following: O(1) — at most 2 children measured out of 1,501.
+    childMeasures = 0;
+    const nextRow = makeRow(count);
+    children.push(nextRow);
+    state.natural += rowHeight;
+    motion.update();
+    vi.advanceTimersByTime(300);
+    expect(childMeasures).toBeLessThanOrEqual(2);
+    expect(viewport.scrollTop).toBe(viewport.scrollHeight - state.height);
+
+    // 4. Scrolling up twice across disjoint screens before any update still anchors
+    //    the newly visible row when an offscreen row above shrinks.
+    viewport.scrollTop = 30_000;
+    motion.scrolled();
+    expect(motion.following()).toBe(false);
+    viewport.scrollTop = 10_000;
+    motion.scrolled();
+    const visibleIndex = Math.floor(10_000 / rowHeight);
+    const visibleRow = children[visibleIndex];
+    const topBefore = visibleRow.top - state.top;
+    // Simulate an earlier offscreen row shrinking by 25px, shifting rows below it up by 25px.
+    for (let i = 10; i < children.length; i++) children[i].top -= 25;
+    state.natural -= 25;
+    motion.update();
+    expect(visibleRow.top - state.top).toBe(topBefore);
+
+    // 5. Read → follow → reflow (resize) → read → tail append must not apply stale
+    //    pre-reflow offsets as a spurious readingShift.
+    motion.latest(false);
+    expect(motion.following()).toBe(true);
+    // Simulate a pane resize while pinned at bottom that rewraps earlier history rows (+15px each).
+    viewport.clientWidth = 600;
+    content.clientWidth = 600;
+    for (let i = 0; i < children.length; i++) children[i].top += i * 15;
+    state.natural += (children.length - 1) * 15;
+    childMeasures = 0;
+    motion.update();
+    expect(childMeasures).toBeLessThanOrEqual(1);
+
+    // Scroll back up to the previously read history row (whose offset shifted during follow).
+    const readScroll = children[visibleIndex].top;
+    viewport.scrollTop = readScroll;
+    motion.scrolled();
+    expect(motion.following()).toBe(false);
+    const readTopBefore = visibleRow.top - state.top;
+
+    // A tail append arrives while reading history: visibleRow did NOT move, so scrollTop must hold!
+    const appendedRow = makeRow(children.length);
+    appendedRow.top = state.natural;
+    children.push(appendedRow);
+    state.natural += rowHeight;
+    motion.update();
+    expect(viewport.scrollTop).toBe(readScroll);
+    expect(visibleRow.top - state.top).toBe(readTopBefore);
+
+    motion.dispose();
+  });
 });

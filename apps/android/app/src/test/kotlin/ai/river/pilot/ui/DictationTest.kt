@@ -22,7 +22,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -698,12 +700,13 @@ class DictationTest : RiverPilotJourneyBase() {
         assertNull(service.lastRecognizerIntent)
         assertNull(service.latestModelDownloadIntent)
         val initial = compose.onNodeWithTag("stop").getUnclippedBoundsInRoot()
-        compose.onNodeWithContentDescription("Thread options").performClick()
-        compose.onNodeWithTag("thread-model").performClick()
-        waitFor("model-sheet")
-        compose.onNodeWithTag("effort-xhigh").performClick()
-        compose.onNodeWithTag("model-apply").performClick()
-        waitFor("model-sheet", present = false)
+        compose.onNodeWithTag("composer-model").performClick()
+        waitFor("model-effort")
+        compose.onNodeWithTag("model-effort").performSemanticsAction(SemanticsActions.SetProgress) {
+            it(3f)
+        }
+        compose.onNodeWithTag("model-gpt-6-astra").performClick()
+        waitFor("model-menu", present = false)
         mic.assertDoesNotExist()
         assertEquals(initial, compose.onNodeWithTag("stop").getUnclippedBoundsInRoot())
         field.assertIsEnabled()

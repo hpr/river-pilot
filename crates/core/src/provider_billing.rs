@@ -6,8 +6,9 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{Method, StatusCode};
+use river_pilot_harness::responses::RequestError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::debug;
@@ -15,6 +16,9 @@ use tracing::debug;
 use crate::{
     app::Core,
     provider::{Billing, Preset},
+    provider_billing_controls::{
+        BillingAutoReload, BillingCountryGate, BillingRefundSummary, BillingSpendLimit, lenient,
+    },
     provider_wallet::{
         BoundAccount, bound_accounts, safe_https_url, session_still_current, validate_amount_cents,
     },
@@ -84,6 +88,10 @@ pub struct BillingPlanView {
     pub included_credits_micro_usd: i64,
     pub allow_payg_overage: bool,
     pub checkout_enabled: bool,
+    /// What the service says the plan means for recording this account's conversations, in its
+    /// own words. The window shows it as it is, and says nothing of its own where there is none.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub trace_notice: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -118,6 +126,12 @@ pub struct BillingSubscriptionView {
 )]
 pub struct BillingCreditSummary {
     pub balance_micro_usd: i64,
+    /// The part of the balance that was bought. An older service sends only the whole.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub purchased_balance_micro_usd: Option<i64>,
+    /// Whether any were ever bought, spent since or not.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub has_purchased_credits: Option<bool>,
     pub overage_paused: bool,
 }
 
@@ -132,6 +146,9 @@ pub struct ProviderBillingSnapshot {
     pub min_topup_usd: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<BillingPlanView>,
+    /// `BillingPlanView::trace_notice` of the plan the account is on now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_notice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription: Option<BillingSubscriptionView>,
     pub credits: BillingCreditSummary,
@@ -141,6 +158,24 @@ pub struct ProviderBillingSnapshot {
     pub can_change_subscription: bool,
     pub can_checkout_topup: bool,
     pub can_open_portal: bool,
+    /// Whether the account ever had a payment or a paid plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_billing_history: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_country_gate: Option<BillingCountryGate>,
+    /// Whether the service has opened the three below to this account. Unless this
+    /// is true the window shows none, but for the switch that turns automatic reload off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_controls_enabled: Option<bool>,
+    /// Each of these is here only where the preset also says how to change it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spend_limit: Option<BillingSpendLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_reload: Option<BillingAutoReload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refund_summary: Option<BillingRefundSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub support_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -159,8 +194,22 @@ struct AccountAnswer {
     min_topup_usd: Option<u32>,
     subscription: Option<BillingSubscriptionView>,
     plan: Option<BillingPlanView>,
+    #[serde(deserialize_with = "lenient")]
+    trace_notice: Option<String>,
     effective_plans: BTreeMap<String, Option<BillingPlanView>>,
     wallet: BillingCreditSummary,
+    #[serde(deserialize_with = "lenient")]
+    has_billing_history: Option<bool>,
+    #[serde(deserialize_with = "lenient")]
+    billing_country_gate: Option<BillingCountryGate>,
+    #[serde(deserialize_with = "lenient")]
+    billing_controls_enabled: Option<bool>,
+    #[serde(deserialize_with = "lenient")]
+    spend_limit: Option<BillingSpendLimit>,
+    #[serde(deserialize_with = "lenient")]
+    auto_reload: Option<BillingAutoReload>,
+    #[serde(deserialize_with = "lenient")]
+    refund_summary: Option<BillingRefundSummary>,
 }
 
 enum Outcome {
@@ -181,10 +230,26 @@ pub async fn read_all(core: &Core) -> ProviderBilling {
     read_all_in(core, crate::provider::presets()).await
 }
 
+/// Reads every account's billing because its owner asked, also while the account's models are
+/// rate limited or down: what stops automatic reload has to be in reach all the same.
+pub async fn refresh_all(core: &Core) -> ProviderBilling {
+    read_accounts(core, crate::provider::presets(), false).await
+}
+
 pub(crate) async fn read_all_in(core: &Core, presets: &[Preset]) -> ProviderBilling {
+    read_accounts(core, presets, true).await
+}
+
+pub(crate) async fn read_accounts(
+    core: &Core,
+    presets: &[Preset],
+    respect_backoff: bool,
+) -> ProviderBilling {
     let providers = core.state.config.lock().providers.clone();
     let (accounts, sources) = bound_accounts(core, &providers, presets, |p| p.billing.as_ref());
-    let results = futures_util::future::join_all(sources.iter().map(|s| read_one(core, s))).await;
+    let results =
+        futures_util::future::join_all(sources.iter().map(|s| read_one(core, s, respect_backoff)))
+            .await;
     let (mut billing, mut transient) = (Vec::new(), BTreeMap::new());
     for outcome in results {
         match outcome {
@@ -227,6 +292,7 @@ pub(crate) async fn checkout_subscription_in(
         |b, _| Ok(b.checkout_subscription_url.clone()),
         json!({ "plan_id": plan_id }),
         "starting plan checkout",
+        |_, _| None,
     )
     .await
 }
@@ -276,11 +342,12 @@ pub(crate) async fn change_subscription_in(
         expected_quantity >= 1,
         "Confirmed subscription quantity must be at least 1"
     );
-    let parsed = post_billing_json(
+    let parsed = send_billing_json(
         core,
         presets,
         account,
         sign_in,
+        Method::POST,
         |b, _| Ok(b.change_subscription_url.clone()),
         json!({
             "plan_id": plan_id,
@@ -289,7 +356,8 @@ pub(crate) async fn change_subscription_in(
             "expected_quantity": expected_quantity,
         }),
         "switching plan",
-        true,
+        switch_refusal,
+        &[],
     )
     .await?;
     let raw: BillingSubscriptionView = parsed
@@ -345,6 +413,11 @@ pub(crate) async fn checkout_topup_in(
         },
         json!({ "amount_cents": amount_cents }),
         "starting credit checkout",
+        |code, _| {
+            (code == "monthly_spend_limit_exceeded").then_some(
+                "That would go over your monthly spend limit. Add less, or raise the limit first.",
+            )
+        },
     )
     .await
 }
@@ -371,6 +444,7 @@ pub(crate) async fn create_portal_in(
         |b, _| Ok(b.portal_url.clone()),
         json!({}),
         "opening billing portal",
+        |_, _| None,
     )
     .await
 }
@@ -387,16 +461,79 @@ fn validate_plan_id(raw: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
+fn switch_refusal(code: &str, status: StatusCode) -> Option<&'static str> {
+    Some(match code {
+        "already_on_plan" => "Your account is already on that plan.",
+        "invalid_plan" => "That billing plan cannot be switched to right now.",
+        "invalid_plan_change" => {
+            "That plan does not cover all products on your current subscription."
+        }
+        "billing_frozen" => "Billing is currently paused on this account. Contact support.",
+        "plan_not_found" => "That billing plan is no longer available.",
+        "no_active_subscription" => "No active Stripe subscription was found to switch.",
+        "plan_price_changed" | "plan_changed_concurrently" => {
+            "That plan's price changed. Review the updated price and confirm again."
+        }
+        "subscription_quantity_mismatch" => {
+            "Multi-seat subscriptions cannot be switched here. Contact support to change this plan."
+        }
+        "subscription_changed_concurrently" => {
+            "Your subscription changed elsewhere. Refresh and try again."
+        }
+        "" if status == StatusCode::NOT_FOUND => {
+            "Plan switching is not available on this billing server yet."
+        }
+        _ => return None,
+    })
+}
+
+/// The service did not do it, and will not: it said so, or was never asked. After any other
+/// error it may have, or still may.
+#[derive(Debug)]
+pub(crate) struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Puts a request without an answer in words for its owner.
+fn unanswered(error: anyhow::Error) -> anyhow::Error {
+    let detail = format!("{error:#}");
+    let never_sent = match error.downcast_ref::<RequestError>() {
+        Some(RequestError::Retryable { .. }) => None,
+        Some(RequestError::Unreachable { .. }) => {
+            Some("Couldn’t reach billing. Check your connection, then try again.")
+        }
+        // The answer had begun.
+        None if error.is::<reqwest::Error>() => None,
+        // Such as a sign-in that has ended, which says so itself.
+        _ => Some(detail.as_str()),
+    };
+    debug!(error = %detail, "billing did not answer");
+    match never_sent {
+        Some(why) => Refused(why.to_owned()).into(),
+        None => anyhow!(
+            "Billing didn’t answer, so this may or may not have gone through. Refresh to check before you try again."
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn post_billing_json(
+pub(crate) async fn send_billing_json(
     core: &Core,
     presets: &[Preset],
     account: &str,
     expected_sign_in: u64,
+    method: Method,
     pick_url: impl FnOnce(&Billing, &Preset) -> Result<String>,
     body: Value,
     action: &str,
-    is_subscription_switch: bool,
+    refusal: fn(&str, StatusCode) -> Option<&'static str>,
+    headers: &[(&str, String)],
 ) -> Result<Value> {
     let providers = core.state.config.lock().providers.clone();
     let (accounts, bound) = bound_accounts(core, &providers, presets, |p| p.billing.as_ref());
@@ -418,72 +555,40 @@ async fn post_billing_json(
         "{action} is not configured for account {account}"
     );
     let (status, text) = target
-        .request(Method::POST, &url, Some(&body))
+        .request_with(method, &url, Some(&body), headers)
         .await
-        .context("requesting billing service")?;
+        .map_err(unanswered)?;
     ensure!(
         session_still_current(core, target.account, target.sign_in),
-        "Sign-in changed while contacting billing service; please try again"
+        "Sign-in changed before billing answered. Refresh to see whether it went through."
     );
     if !status.is_success() {
         let parsed_err = serde_json::from_str::<Value>(&text).ok();
-        let code = parsed_err
+        let msg = parsed_err
             .as_ref()
-            .and_then(|v| v.pointer("/error/code")?.as_str());
-        let friendly = if is_subscription_switch {
-            match code {
-                Some("already_on_plan") => Some("Your account is already on that plan.".to_owned()),
-                Some("invalid_plan") => {
-                    Some("That billing plan cannot be switched to right now.".to_owned())
-                }
-                Some("invalid_plan_change") => Some(
-                    "That plan does not cover all products on your current subscription.".to_owned(),
-                ),
-                Some("billing_frozen") => {
-                    Some("Billing is currently paused on this account. Contact support.".to_owned())
-                }
-                Some("plan_not_found") => {
-                    Some("That billing plan is no longer available.".to_owned())
-                }
-                Some("no_active_subscription") => {
-                    Some("No active Stripe subscription was found to switch.".to_owned())
-                }
-                Some("plan_price_changed") | Some("plan_changed_concurrently") => Some(
-                    "That plan's price changed. Review the updated price and confirm again."
-                        .to_owned(),
-                ),
-                Some("subscription_quantity_mismatch") => Some(
-                    "Multi-seat subscriptions cannot be switched here. Contact support to change this plan."
-                        .to_owned(),
-                ),
-                Some("subscription_changed_concurrently") => {
-                    Some("Your subscription changed elsewhere. Refresh and try again.".to_owned())
-                }
-                _ => None,
-            }
-        } else {
-            None
-        }
-        .or_else(|| {
-            parsed_err.as_ref().and_then(|v| {
-                v.pointer("/error/message")?
+            .and_then(|v| refusal(v.pointer("/error/code")?.as_str()?, status))
+            .map(str::to_owned)
+            .or_else(|| {
+                parsed_err
+                    .as_ref()?
+                    .pointer("/error/message")?
                     .as_str()
                     .and_then(sanitize_text)
             })
-        });
-        let msg = friendly.unwrap_or_else(|| {
-            if is_subscription_switch && status == reqwest::StatusCode::NOT_FOUND {
-                "Plan switching is not available on this billing server yet.".to_owned()
-            } else {
-                format!("Unable to complete {action} (HTTP {})", status.as_u16())
-            }
-        });
+            // Neither a code it knows nor a word of the service's own.
+            .or_else(|| refusal("", status).map(str::to_owned))
+            .unwrap_or_else(|| format!("Unable to complete {action} (HTTP {})", status.as_u16()));
+        // Any other failure can come after the change was saved, or from a proxy that cannot say.
+        if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
+            return Err(Refused(msg).into());
+        }
         bail!("{msg}");
     }
     serde_json::from_str(&text).with_context(|| format!("{action} returned invalid JSON"))
 }
 
-async fn post_redirect(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn post_redirect(
     core: &Core,
     presets: &[Preset],
     account: &str,
@@ -491,16 +596,19 @@ async fn post_redirect(
     pick_url: impl FnOnce(&Billing, &Preset) -> Result<String>,
     body: Value,
     action: &str,
+    refusal: fn(&str, StatusCode) -> Option<&'static str>,
 ) -> Result<BillingRedirectView> {
-    let parsed = post_billing_json(
+    let parsed = send_billing_json(
         core,
         presets,
         account,
         expected_sign_in,
+        Method::POST,
         pick_url,
         body,
         action,
-        false,
+        refusal,
+        &[],
     )
     .await?;
     let safe_url = safe_https_url(parsed.get("url").and_then(Value::as_str).unwrap_or(""))
@@ -508,7 +616,7 @@ async fn post_redirect(
     Ok(BillingRedirectView { url: safe_url })
 }
 
-fn sanitize_text(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_text(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     (!trimmed.is_empty() && !trimmed.chars().any(char::is_control)).then(|| trimmed.to_owned())
 }
@@ -532,6 +640,7 @@ fn sanitize_plan(raw: BillingPlanView) -> Option<BillingPlanView> {
         included_credits_micro_usd: raw.included_credits_micro_usd.max(0),
         allow_payg_overage: raw.allow_payg_overage,
         checkout_enabled: raw.checkout_enabled,
+        trace_notice: raw.trace_notice.as_deref().and_then(sanitize_text),
     })
 }
 
@@ -558,10 +667,14 @@ fn sanitize_subscription(raw: BillingSubscriptionView) -> Option<BillingSubscrip
     })
 }
 
-async fn read_one(core: &Core, source: &BoundAccount<'_, Billing>) -> Outcome {
+async fn read_one(
+    core: &Core,
+    source: &BoundAccount<'_, Billing>,
+    respect_backoff: bool,
+) -> Outcome {
     let transient = || Outcome::Transient(source.account.to_owned(), source.sign_in);
     let scope_key = crate::providers::session_scope_key(source.account);
-    if core.state.catalog.is_backoff_busy(&scope_key) {
+    if respect_backoff && core.state.catalog.is_backoff_busy(&scope_key) {
         debug!(account = source.account, "skipping billing poll in backoff");
         return transient();
     }
@@ -625,6 +738,12 @@ async fn read_one(core: &Core, source: &BoundAccount<'_, Billing>) -> Outcome {
         answer.plan
     }
     .and_then(sanitize_plan);
+    // The service says it of the account, or only of the plan the account is on.
+    let trace_notice = answer
+        .trace_notice
+        .as_deref()
+        .and_then(sanitize_text)
+        .or_else(|| plan.as_ref()?.trace_notice.clone());
 
     let mut available_plans = Vec::new();
     if checkout_enabled && !source.config.plans_url.is_empty() {
@@ -678,6 +797,8 @@ async fn read_one(core: &Core, source: &BoundAccount<'_, Billing>) -> Outcome {
         && subscription.is_none()
         && !checkout_enabled
         && answer.wallet.balance_micro_usd <= 0
+        // One left on stays in reach, to turn it off.
+        && !answer.auto_reload.as_ref().is_some_and(|reload| reload.enabled)
     {
         return Outcome::Empty;
     }
@@ -690,10 +811,15 @@ async fn read_one(core: &Core, source: &BoundAccount<'_, Billing>) -> Outcome {
         payg_eligible: answer.payg_eligible,
         min_topup_usd: answer.min_topup_usd.unwrap_or(10).max(1),
         plan,
+        trace_notice,
         subscription,
         credits: BillingCreditSummary {
             balance_micro_usd: answer.wallet.balance_micro_usd.max(0),
-            overage_paused: answer.wallet.overage_paused,
+            purchased_balance_micro_usd: answer
+                .wallet
+                .purchased_balance_micro_usd
+                .map(|bought| bought.max(0)),
+            ..answer.wallet
         },
         available_plans,
         can_checkout_subscription: !source.config.checkout_subscription_url.is_empty(),
@@ -702,5 +828,25 @@ async fn read_one(core: &Core, source: &BoundAccount<'_, Billing>) -> Outcome {
         can_checkout_topup: !wallet_owns_topup(source.preset)
             && !source.config.checkout_topup_url.is_empty(),
         can_open_portal: !source.config.portal_url.is_empty(),
+        has_billing_history: answer.has_billing_history,
+        billing_country_gate: answer.billing_country_gate,
+        billing_controls_enabled: answer.billing_controls_enabled,
+        spend_limit: answer
+            .spend_limit
+            .filter(|_| !source.config.spend_limit_url.is_empty()),
+        auto_reload: answer
+            .auto_reload
+            .filter(|_| !source.config.auto_reload_url.is_empty())
+            .map(|reload| BillingAutoReload {
+                // Without these it can only be turned off.
+                eligible: reload.eligible
+                    && reload.limits.is_some()
+                    && !source.config.auto_reload_setup_url.is_empty(),
+                ..reload
+            }),
+        refund_summary: answer
+            .refund_summary
+            .filter(|_| !source.config.refund_requests_url.is_empty()),
+        support_url: Some(source.config.support_url.clone()).filter(|url| !url.is_empty()),
     }))
 }

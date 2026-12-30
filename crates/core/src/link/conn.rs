@@ -3,21 +3,24 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    pin::Pin,
     process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context as TaskContext, Poll, ready},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, ReadBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout},
     sync::oneshot,
     task::JoinHandle,
 };
+use zstd::stream::raw::{self, DParameter, InBuffer, Operation, OutBuffer};
 
 /// Outbound `river-pilot/ssh/1` tunnel configuration for a [`Transport::Ssh`] link.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +98,14 @@ impl Transport {
     /// wedged daemon there is still given up on and dialed again.
     pub(crate) fn readies(&self) -> bool {
         matches!(self, Transport::Ssh { .. })
+    }
+
+    /// Whether a connection of this transport offers `DATA_ZSTD` on its
+    /// data connection: a native `river-pilot/link/1` stream and a command's
+    /// stdio carry the link's bytes as they are, while ssh compresses them
+    /// itself (`Compression=yes`).
+    pub(crate) fn offers_data_zstd(&self, native: bool) -> bool {
+        native || matches!(self, Transport::Command { .. })
     }
 
     #[expect(
@@ -520,27 +531,41 @@ pub(crate) fn max_line_bytes() -> usize {
 
 /// Reads lines from `stdout`, calling `arriving` as bytes come in,
 /// even mid-line, and each complete line goes to `line`. Stops early when
-/// either returns `false`.
+/// either returns `false`. Once `line` sets `zstd`, the bytes after that
+/// line are read as one zstd stream, and the limit holds on its lines.
 pub async fn read_lines(
     stdout: impl AsyncRead + Unpin,
+    zstd: &AtomicBool,
     current: impl FnMut() -> bool,
     arriving: impl FnMut(bool),
     line: impl FnMut(&str) -> bool,
 ) -> Result<()> {
-    read_lines_with_limit(stdout, current, arriving, line, max_line_bytes()).await
+    read_lines_with_limit(stdout, zstd, current, arriving, line, max_line_bytes()).await
 }
 
 async fn read_lines_with_limit(
-    mut stdout: impl AsyncRead + Unpin,
+    stdout: impl AsyncRead + Unpin,
+    zstd: &AtomicBool,
     mut current: impl FnMut() -> bool,
     mut arriving: impl FnMut(bool),
     mut line: impl FnMut(&str) -> bool,
     max_bytes: usize,
 ) -> Result<()> {
+    let mut stdout = ZstdReader::new(stdout, Vec::new());
     let mut buffer = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
-        let read = stdout.read(&mut chunk).await?;
+        let read = {
+            let mut filled = ReadBuf::new(&mut chunk);
+            match std::future::poll_fn(|cx| stdout.poll_decode(cx, &mut filled)).await? {
+                Decoded::Output => Some(filled.filled().len()),
+                Decoded::Input => None,
+            }
+        };
+        let Some(read) = read else {
+            arriving(true);
+            continue;
+        };
         if read == 0 || !current() {
             return Ok(());
         }
@@ -559,6 +584,12 @@ async fn read_lines_with_limit(
             }
             consumed = end + 1;
             from = consumed;
+            if zstd.load(Ordering::Acquire) && !stdout.started() {
+                stdout
+                    .start(buffer.split_off(consumed))
+                    .context("starting the link's zstd stream")?;
+                break;
+            }
         }
         buffer.drain(..consumed);
         anyhow::ensure!(
@@ -567,6 +598,263 @@ async fn read_lines_with_limit(
         );
         arriving(!buffer.is_empty());
     }
+}
+
+/// The zstd level of a data connection's streams: the link's JSON lines
+/// compress about as well at 1 as at 3, for less time and memory.
+const ZSTD_LEVEL: i32 = 1;
+/// The largest window a data connection's decoder takes (8 MiB), past what
+/// `ZSTD_LEVEL` writes, so a hostile frame cannot make it hold more.
+const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+/// Bytes compressed or read from the connection at a time.
+const ZSTD_CHUNK: usize = 64 * 1024;
+
+/// A connection's reader: its bytes as they came until `start`, then one
+/// zstd stream. Each read decodes at most what the caller's buffer holds,
+/// so a line limit on what it reads bounds what a frame can expand to.
+pub(crate) struct ZstdReader<R> {
+    inner: R,
+    /// Bytes read from `inner` and not yet passed on or decoded, from `at`.
+    input: Vec<u8>,
+    at: usize,
+    decoder: Option<Box<raw::Decoder<'static>>>,
+    /// The decoder filled the last buffer it was given, so it may hold more
+    /// output with no input. zstd fails a stream run again and again with
+    /// neither, so it is run without input only then.
+    draining: bool,
+}
+
+/// What one step of `ZstdReader::poll_decode` did.
+enum Decoded {
+    /// Bytes went into the caller's buffer, or none at the end of the stream.
+    Output,
+    /// Compressed bytes went into the decoder and none decoded yet: a block
+    /// still arriving.
+    Input,
+}
+
+impl<R> ZstdReader<R> {
+    /// Reads `buffered`, already read from `inner`, before `inner`.
+    pub(crate) fn new(inner: R, buffered: Vec<u8>) -> Self {
+        Self {
+            inner,
+            input: buffered,
+            at: 0,
+            decoder: None,
+            draining: false,
+        }
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        self.decoder.is_some()
+    }
+
+    /// Decodes everything from here on as zstd, starting with `buffered`:
+    /// what the caller already read past the line that started it.
+    pub(crate) fn start(&mut self, mut buffered: Vec<u8>) -> std::io::Result<()> {
+        let mut decoder = raw::Decoder::new()?;
+        decoder.set_parameter(DParameter::WindowLogMax(ZSTD_WINDOW_LOG_MAX))?;
+        buffered.extend_from_slice(&self.input[self.at..]);
+        self.input = buffered;
+        self.at = 0;
+        self.decoder = Some(Box::new(decoder));
+        Ok(())
+    }
+}
+
+impl<R: AsyncRead + Unpin> ZstdReader<R> {
+    /// Reads into `buf`, as `poll_read` does, but also says when compressed
+    /// bytes came in that decode to nothing yet.
+    fn poll_decode(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<Decoded>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(Decoded::Output));
+        }
+        let Some(decoder) = self.decoder.as_mut() else {
+            if self.at < self.input.len() {
+                let take = buf.remaining().min(self.input.len() - self.at);
+                buf.put_slice(&self.input[self.at..self.at + take]);
+                self.at += take;
+                return Poll::Ready(Ok(Decoded::Output));
+            }
+            return Pin::new(&mut self.inner)
+                .poll_read(cx, buf)
+                .map_ok(|()| Decoded::Output);
+        };
+        let mut consumed = false;
+        loop {
+            if self.at < self.input.len() || self.draining {
+                let (written, room) = {
+                    let mut input = InBuffer::around(&self.input[self.at..]);
+                    let mut output = OutBuffer::around(buf.initialize_unfilled());
+                    decoder.run(&mut input, &mut output)?;
+                    self.at += input.pos();
+                    consumed |= input.pos() > 0;
+                    (output.pos(), output.capacity())
+                };
+                self.draining = written == room;
+                if written > 0 {
+                    buf.advance(written);
+                    return Poll::Ready(Ok(Decoded::Output));
+                }
+                if self.at < self.input.len() {
+                    continue;
+                }
+            }
+            if consumed {
+                return Poll::Ready(Ok(Decoded::Input));
+            }
+            self.input.clear();
+            self.input.resize(ZSTD_CHUNK, 0);
+            self.at = 0;
+            let mut read = ReadBuf::new(&mut self.input);
+            let polled = Pin::new(&mut self.inner).poll_read(cx, &mut read);
+            let filled = read.filled().len();
+            self.input.truncate(filled);
+            ready!(polled)?;
+            if filled == 0 {
+                return Poll::Ready(Ok(Decoded::Output));
+            }
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ZstdReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            match ready!(this.poll_decode(cx, buf))? {
+                Decoded::Output => return Poll::Ready(Ok(())),
+                Decoded::Input => {}
+            }
+        }
+    }
+}
+
+/// A connection's writer: its bytes as they are until `start`, then one
+/// zstd stream, with everything written so far put out on each `flush`.
+/// The stream's window lasts across flushes, so each line compresses
+/// against the ones before it.
+pub(crate) struct ZstdWriter<W> {
+    inner: W,
+    encoder: Option<Box<raw::Encoder<'static>>>,
+    compressed: Compressed,
+    /// Bytes went into `encoder` since it last flushed.
+    unflushed: bool,
+}
+
+/// Compressed bytes not yet written, from `at`.
+#[derive(Default)]
+struct Compressed {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl Compressed {
+    fn poll_write_to<W: AsyncWrite + Unpin>(
+        &mut self,
+        inner: &mut W,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        while self.at < self.bytes.len() {
+            let written = ready!(Pin::new(&mut *inner).poll_write(cx, &self.bytes[self.at..]))?;
+            if written == 0 {
+                return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+            }
+            self.at += written;
+        }
+        self.bytes.clear();
+        self.at = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    /// Room for `encoder` to put out at least `ZSTD_CHUNK` more bytes.
+    fn spare(&mut self) -> OutBuffer<'_, Vec<u8>> {
+        self.bytes.reserve(ZSTD_CHUNK);
+        let end = self.bytes.len();
+        OutBuffer::around_pos(&mut self.bytes, end)
+    }
+}
+
+impl<W> ZstdWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            encoder: None,
+            compressed: Compressed::default(),
+            unflushed: false,
+        }
+    }
+
+    /// Compresses everything written from here on.
+    pub(crate) fn start(&mut self) -> std::io::Result<()> {
+        self.encoder = Some(Box::new(raw::Encoder::new(ZSTD_LEVEL)?));
+        Ok(())
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for ZstdWriter<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let Some(encoder) = this.encoder.as_mut() else {
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        };
+        // A full connection takes nothing more, as it would plain.
+        ready!(this.compressed.poll_write_to(&mut this.inner, cx))?;
+        let mut input = InBuffer::around(&buf[..buf.len().min(ZSTD_CHUNK)]);
+        while input.pos() < input.src.len() {
+            encoder.run(&mut input, &mut this.compressed.spare())?;
+        }
+        this.unflushed = true;
+        Poll::Ready(Ok(input.pos()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(encoder) = this.encoder.as_mut() {
+            while this.unflushed {
+                ready!(this.compressed.poll_write_to(&mut this.inner, cx))?;
+                this.unflushed = encoder.flush(&mut this.compressed.spare())? > 0;
+            }
+            ready!(this.compressed.poll_write_to(&mut this.inner, cx))?;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// `lines` read on through a `ZstdReader`, as one zstd stream from here on
+/// when `zstd` is set, keeping what `lines` already buffered past the line
+/// it last read.
+pub(crate) fn zstd_lines<R: AsyncRead + Unpin>(
+    lines: Lines<BufReader<R>>,
+    zstd: bool,
+) -> std::io::Result<Lines<BufReader<ZstdReader<R>>>> {
+    let reader = lines.into_inner();
+    let buffered = reader.buffer().to_vec();
+    let mut reader = ZstdReader::new(reader.into_inner(), buffered);
+    if zstd {
+        reader.start(Vec::new())?;
+    }
+    Ok(BufReader::new(reader).lines())
 }
 
 /// Keeps the last 4 KB `stderr` printed, which names why ssh or the remote
@@ -1032,6 +1320,7 @@ mod line_limit_tests {
             let mut seen = Vec::new();
             let result = read_lines_with_limit(
                 reader,
+                &AtomicBool::new(false),
                 || true,
                 |_| {},
                 |line| {
@@ -1061,6 +1350,7 @@ mod line_limit_tests {
         let mut seen = 0;
         read_lines(
             stream(),
+            &AtomicBool::new(false),
             || true,
             |_| {},
             |line| {
@@ -1080,5 +1370,271 @@ mod line_limit_tests {
         assert_eq!(line.len(), length);
         assert!(partial.is_empty());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod zstd_tests {
+    use super::*;
+    use crate::link::serve::{Inbound, next_line};
+
+    /// `lines` as a zstd stream, each line flushed as a data connection's
+    /// writer flushes it.
+    async fn compressed(lines: &[&str]) -> Result<Vec<u8>> {
+        let mut writer = ZstdWriter::new(Vec::new());
+        writer.start()?;
+        for line in lines {
+            writer.write_all(line.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+            writer.flush().await?;
+        }
+        Ok(writer.inner)
+    }
+
+    /// A daemon's hello and the first zstd frames behind it can come in one
+    /// read: what was read past the hello is decoded, on either end.
+    #[tokio::test]
+    async fn the_zstd_frames_read_with_the_hello_are_decoded() -> Result<()> {
+        let hello =
+            r#"{"hello":{"role":"data","client":"c","protocol":1,"capabilities":["data_zstd"]}}"#;
+        let frames = [
+            r#"{"msg":{"event":{"name":"river-pilot-daily","payload":null}}}"#,
+            r#"{"pong":{"seq":1}}"#,
+        ];
+        let mut bytes = format!("{hello}\n").into_bytes();
+        bytes.extend(compressed(&frames).await?);
+
+        let zstd = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        read_lines_with_limit(
+            &bytes[..],
+            &zstd,
+            || true,
+            |_| {},
+            |line| {
+                zstd.store(true, Ordering::Release);
+                seen.push(line.to_owned());
+                true
+            },
+            1024,
+        )
+        .await?;
+        assert_eq!(seen, [hello, frames[0], frames[1]]);
+
+        let inbound = Inbound::app();
+        let mut partial = Vec::new();
+        let mut lines = BufReader::new(&bytes[..]).lines();
+        let first = next_line(&mut lines, &mut partial, &inbound).await?;
+        assert_eq!(first.as_deref(), Some(hello));
+        let mut lines = zstd_lines(lines, true)?;
+        for frame in frames {
+            let line = next_line(&mut lines, &mut partial, &inbound).await?;
+            assert_eq!(line.as_deref(), Some(frame));
+        }
+        assert_eq!(next_line(&mut lines, &mut partial, &inbound).await?, None);
+        Ok(())
+    }
+
+    /// A flushed line reaches the far end while the stream stays open, so a
+    /// ping, a pong or a credit never waits in the encoder for more.
+    #[tokio::test]
+    async fn a_flushed_line_arrives_before_another_is_written() -> Result<()> {
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let mut writer = ZstdWriter::new(ours);
+        writer.start()?;
+        let mut reader = ZstdReader::new(theirs, Vec::new());
+        reader.start(Vec::new())?;
+        let mut lines = BufReader::new(reader).lines();
+        for seq in 0..3 {
+            let ping = format!(r#"{{"ping":{{"seq":{seq}}}}}"#);
+            writer.write_all(format!("{ping}\n").as_bytes()).await?;
+            writer.flush().await?;
+            let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await??;
+            assert_eq!(line, Some(ping));
+        }
+        Ok(())
+    }
+
+    /// An idle stream polled again and again, as a reader raced against
+    /// other work is, stays open: zstd is never run with nothing to do.
+    #[tokio::test]
+    async fn an_idle_stream_polled_again_and_again_stays_open() -> Result<()> {
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let mut writer = ZstdWriter::new(ours);
+        writer.start()?;
+        let mut reader = ZstdReader::new(theirs, Vec::new());
+        reader.start(Vec::new())?;
+        let mut chunk = [0u8; 1024];
+        for seq in 0..2 {
+            let ping = format!("{{\"ping\":{{\"seq\":{seq}}}}}\n");
+            writer.write_all(ping.as_bytes()).await?;
+            writer.flush().await?;
+            let read = std::future::poll_fn(|cx| {
+                let mut filled = ReadBuf::new(&mut chunk);
+                Pin::new(&mut reader)
+                    .poll_read(cx, &mut filled)
+                    .map_ok(|()| filled.filled().to_vec())
+            })
+            .await?;
+            assert_eq!(read, ping.as_bytes());
+            let idle = std::future::poll_fn(|cx| {
+                Poll::Ready((0..64).all(|_| {
+                    Pin::new(&mut reader)
+                        .poll_read(cx, &mut ReadBuf::new(&mut chunk))
+                        .is_pending()
+                }))
+            })
+            .await;
+            assert!(idle, "an idle stream waits, never failing");
+        }
+        Ok(())
+    }
+
+    /// Compressed bytes of a block still arriving count as a line arriving,
+    /// so a large line on a slow link is not taken for a silent one.
+    #[tokio::test]
+    async fn the_bytes_of_a_block_still_arriving_count_as_arriving() -> Result<()> {
+        let line = (0..200_000u64)
+            .map(|i| {
+                char::from(
+                    b"0123456789abcdef"[(i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize],
+                )
+            })
+            .collect::<String>();
+        let wire = compressed(&[line.as_str()]).await?;
+        let (mut ours, theirs) = tokio::io::duplex(1 << 20);
+        ours.write_all(b"hello\n").await?;
+        ours.write_all(&wire[..1000]).await?;
+        let (told, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let reading = tokio::spawn(async move {
+            let zstd = AtomicBool::new(false);
+            let mut lines = Vec::new();
+            read_lines_with_limit(
+                theirs,
+                &zstd,
+                || true,
+                |partial| {
+                    let _ = told.send(partial);
+                },
+                |line| {
+                    zstd.store(true, Ordering::Release);
+                    lines.push(line.len());
+                    true
+                },
+                1 << 20,
+            )
+            .await?;
+            anyhow::Ok(lines)
+        });
+        let arrived = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(partial) = arrivals.recv().await {
+                if partial {
+                    return true;
+                }
+            }
+            false
+        })
+        .await?;
+        assert!(arrived, "part of a block counts as a line arriving");
+        ours.write_all(&wire[1000..]).await?;
+        drop(ours);
+        assert_eq!(reading.await??, [5, line.len()]);
+        Ok(())
+    }
+
+    /// A small zstd frame that expands past the line limit ends the read at
+    /// the limit, never decoding the rest of it.
+    #[tokio::test]
+    async fn a_frame_expanding_past_the_line_limit_fails_at_the_limit() -> Result<()> {
+        let limit = 64 * 1024;
+        let bomb = vec![b'x'; 256 * limit];
+        let mut bytes = b"hello\n".to_vec();
+        bytes.extend(compressed(&[std::str::from_utf8(&bomb)?]).await?);
+        assert!(bytes.len() < limit, "{} bytes", bytes.len());
+        let zstd = AtomicBool::new(false);
+        let mut lines = 0;
+        let error = read_lines_with_limit(
+            &bytes[..],
+            &zstd,
+            || true,
+            |_| {},
+            |_| {
+                zstd.store(true, Ordering::Release);
+                lines += 1;
+                true
+            },
+            limit,
+        )
+        .await
+        .expect_err("a line past the limit fails");
+        assert!(format!("{error:#}").contains("exceeded"), "{error:#}");
+        assert_eq!(lines, 1, "only the hello was a line");
+        Ok(())
+    }
+
+    /// A catch-up's batch of replica rows, as JSON, crosses a zstd data
+    /// connection at a fifth of its size or less.
+    #[tokio::test]
+    async fn a_replica_batch_crosses_at_a_fifth_of_its_size() -> Result<()> {
+        let words = "the agent reads the file and runs the tests then edits the code to fix the failing case"
+            .split(' ')
+            .collect::<Vec<_>>();
+        let id = |i: u128| {
+            format!(
+                "{:032x}",
+                i.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(0x7F4A_7C15_9E37_79B9)
+                    .wrapping_mul(0xBF58_476D_1CE4_E5B9_D1B5_4A32_D192_ED03)
+            )
+        };
+        let rows = (0..256usize)
+            .map(|i| {
+                let text = (0..12 + i % 20)
+                    .map(|k| words[(i * 7 + k) % words.len()])
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let key = id(i as u128);
+                let kind = ["assistant", "tool", "reasoning"][i % 3];
+                serde_json::json!({"seq": 1000 + i, "table": "items", "key": key, "value": {
+                    "id": key, "threadId": format!("thread-{}", i % 8),
+                    "kind": kind,
+                    "state": "complete", "text": text, "rev": i,
+                    "at": format!("2026-12-28T10:{:02}:{:02}.{:03}Z", i / 60 % 60, i % 60, i * 37 % 1000),
+                }})
+            })
+            .collect::<Vec<_>>();
+        let batch =
+            serde_json::json!({"msg": {"batch": {"rows": rows, "generation": "g-1"}}}).to_string();
+        let wire = compressed(&[batch.as_str()]).await?;
+        assert!(
+            wire.len() * 5 <= batch.len() + 1,
+            "{} bytes became {}",
+            batch.len() + 1,
+            wire.len()
+        );
+        Ok(())
+    }
+
+    /// Only a transport that leaves the bytes as they are offers
+    /// `DATA_ZSTD`: ssh compresses its own (`Compression=yes`).
+    #[test]
+    fn only_an_uncompressed_transport_offers_data_zstd() {
+        let ssh = Transport::Ssh {
+            program: "ssh".into(),
+            destination: "devbox".into(),
+            link: "river-pilot-daemon link".into(),
+            attach: "river-pilot-daemon attach".into(),
+            iroh_proxy: None,
+            native: true,
+        };
+        assert!(!ssh.offers_data_zstd(false), "an ssh child");
+        assert!(
+            ssh.offers_data_zstd(true),
+            "a native river-pilot/link/1 stream"
+        );
+        let command = Transport::Command {
+            argv: vec!["river-pilot-daemon".into(), "link".into()],
+        };
+        assert!(command.offers_data_zstd(false), "a command's stdio");
     }
 }

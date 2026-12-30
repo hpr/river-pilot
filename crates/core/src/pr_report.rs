@@ -962,6 +962,9 @@ pub fn status_line(label: &str, record: &Value, age: TimeDelta) -> String {
             )
         });
         parts.push(format!("{} pending", count("pending").count()));
+        if record["requiredChecksError"].as_str().is_some() {
+            parts.push("required checks unknown".to_owned());
+        }
         let decision = text("reviewDecision");
         if !decision.is_empty() {
             parts.push(decision.to_lowercase().replace('_', " "));

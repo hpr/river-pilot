@@ -21,19 +21,66 @@ River Pilot checks the provider by listing its models before it saves it, and th
 models appear in the model picker (`⌘/`). Any number of providers can stand
 side by side, and River Pilot works fully with nothing but your own keys.
 
-In **Settings → Providers**, expand a provider and click **View models** to see
-its list without changing your selection. Press Escape to return to the same
-provider. Use **Refresh providers** to check again. If a refresh fails, Pilot
-marks the previous list as possibly out of date. Open **Provider settings**
-to rename, reorder, or remove a provider or edit its base URL when available.
+You can also paste an API key into the sheet's search box. River Pilot knows
+most vendors' keys by how they start, names the provider and adds it with
+the key filled in. The key isn't shown or sent anywhere until you add it. If
+River Pilot can't tell whose key it is, pick the provider and the key goes in
+for you.
+
+Before you add your first provider, **Settings → Providers** shows the same
+choices as setup. You can sign in if your build offers it, pick a shortcut
+such as **ChatGPT**, **Claude** or **Gemini**, or open **More providers**
+for the full list.
+
+The empty list and **Found on this computer** in the Add provider sheet
+also offer connections that need nothing typed:
+
+- **A server that is running**, such as Ollama. **Connect** adds it.
+- **A key already in the environment** River Pilot started from, such as
+  `GEMINI_API_KEY`. **Use it** reads the variable on each request and never
+  copies the key. The provider's own step offers the same key first, as
+  **Use `GEMINI_API_KEY` from your environment**, above the field a key is
+  pasted into.
+
+The composer's model list has a line over its models, **Add more
+providers**, beside the logos of two providers that aren't connected yet. It
+opens **Add provider**.
+Dismiss it or use it and it doesn't come back.
+
+In **Settings → Providers**, each provider is a row that says how it stands,
+what is left of its account's usage, and how many models it has.
+A row that needs something says what and offers the fix: **Sign in**,
+**Replace key** or **Check again**. When any row needs you, a line over the
+list says how many do.
+
+Click a row to open the provider's page:
+
+- its account or key, its name, and its base URL when it has one of its own;
+- its models, with a search when there are many. The star beside a model
+  starts new threads on it;
+- the threads that use it;
+- **Remove**.
+
+**‹ Providers** at the top, or Escape, goes back to the list. **Refresh
+providers** checks every provider again. If a refresh fails, River Pilot marks
+the previous list as possibly out of date.
+
+You can also choose the default model (`defaultModel`) in **Settings → Agent
+→ Model for new threads**.
+
+Removing a provider that threads use asks where each thread goes: the same
+model on another provider when one lists it, else the first model there is.
+You can choose another for each, or leave a thread without a model. New
+threads move too when their model was the provider's own. If a thread can't
+be moved, nothing is removed.
 
 ### OpenRouter
 
 Choose **OpenRouter** under **Use an API key**, paste an [OpenRouter key](https://openrouter.ai/keys)
 and click **Connect**. River Pilot checks the key against your account’s model
-list, so your provider preferences and privacy settings apply. To use an
-environment variable instead, open **Advanced** and select **Read the key from
-an environment variable**.
+list, so your provider preferences and privacy settings apply. To read the key
+from an environment variable that is not set yet, or one of another name, open
+**Advanced** and select **Read the key from an environment variable**.
 
 Search the picker for a model ID such as `openrouter/auto` or a variant such
 as `:free`. In a configuration file, include the provider ID too:
@@ -60,13 +107,13 @@ it (or on the only provider there is).
 A provider is a base URL, the wire API it speaks, how its key travels, and
 where the key comes from:
 
-| Field | Values |
-| --- | --- |
-| `api` | `responses` (Responses API), `messages` (Messages API), `interactions` (Gemini Interactions API), `chat` (Chat Completions, which most OpenAI-compatible servers speak) |
-| `auth` | `bearer` (`Authorization: Bearer`), `x-api-key`, `x-goog-api-key` |
-| `credential` | `none`, `env:VAR`, `file:PATH` (read on every request), `token:KEY` (stored), `session:ACCOUNT` (a signed-in account: one of `[signIns]`, see [OAuth sign-in](#oauth-sign-in), or `chatgpt` in a build with [ChatGPT sign-in](#chatgpt-sign-in)) |
-| `dialect` | Flags for how the server reads requests beyond its wire API: `reasoningScope`, `reasoningText`, `lateToolOutputs` (`user` or `tool`), `messagePhases`, `cacheKey`, `cacheBreakpoints`, `annotations`, `hostedSearch`, the `efforts` its models take, a `quotaHeader` that marks an exhausted quota, further `anthropic-beta` flags a Messages server needs (`betas`), and the `usageRefusals` phrases that mark a spent paid usage |
-| `models` | Where its models come from: its own listing, an OpenAI-shaped listing at `url`, kept by `ownedBy`, `exceptOwnedBy` or id `prefixes`, plus `fixed` models it serves without listing them |
+| Field        | Values                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `api`        | `responses` (Responses API), `messages` (Messages API), `interactions` (Gemini Interactions API), `chat` (Chat Completions, which most OpenAI-compatible servers speak)                                                                                                                                                                                                                                                            |
+| `auth`       | `bearer` (`Authorization: Bearer`), `x-api-key`, `x-goog-api-key`                                                                                                                                                                                                                                                                                                                                                                  |
+| `credential` | `none`, `env:VAR`, `file:PATH` (read on every request), `token:KEY` (stored), `session:ACCOUNT` (a signed-in account: one of `[signIns]`, see [OAuth sign-in](#oauth-sign-in), or `chatgpt` in a build with [ChatGPT sign-in](#chatgpt-sign-in))                                                                                                                                                                                   |
+| `dialect`    | Flags for how the server reads requests beyond its wire API: `reasoningScope`, `reasoningText`, `lateToolOutputs` (`user` or `tool`), `messagePhases`, `cacheKey`, `cacheBreakpoints`, `annotations`, `hostedSearch`, the `efforts` its models take, a `quotaHeader` that marks an exhausted quota, further `anthropic-beta` flags a Messages server needs (`betas`), and the `usageRefusals` phrases that mark a spent paid usage |
+| `models`     | Where its models come from: its own listing, an OpenAI-shaped listing at `url`, kept by `ownedBy`, `exceptOwnedBy` or id `prefixes`, plus `fixed` models it serves without listing them                                                                                                                                                                                                                                            |
 
 **Settings → Providers** adds providers from presets: OpenAI, Anthropic,
 Google, OpenRouter, Groq, DeepSeek, xAI, Together AI, Fireworks AI,
@@ -82,16 +129,30 @@ empty until you add a provider. A list you saved is kept as it is: remove a
 row you do not use in Settings.
 
 **Add provider** lists the presets by how they connect (sign in with an
-account, an API key, a server on this machine, a custom one), with search.
-A sign-in preset goes straight to its sign-in, and canceling it takes back
-what it added. A key, local or custom preset asks only for what it needs,
-with its address, name and an environment variable instead of a key under
-Advanced, and is checked before it is saved: the host lists its models with
-the key given (`check_provider`) and says why it could not (a key refused or
-not set, no model list at the address, a server out of reach). Only a custom
-server can be saved without answering. Each provider's row says how it
-stands (signed in, how many models it lists, or what is wrong) and opens on
-its settings; removing one that threads use asks first. A preset's `icon`,
+account, an API key, a server of your own), with search. A step chosen from
+the list has an arrow back to it. A sheet opened straight on one provider has
+none, and Escape closes it. A sign-in preset
+goes straight to its sign-in, and canceling it takes back what it added. A
+key, local or custom preset asks only for what it needs, with its address,
+name and an environment variable instead of a key under Advanced, and is
+checked before it is saved: the host lists its models with the key given
+(`check_provider`). The sheet shows the check as steps (reach the server,
+check the key, list its models) and says at which one it stopped and why (a
+key refused or not set, no model list at the address, a server out of
+reach). A refused key that starts as another preset's keys do offers that
+preset instead. Only a custom server can be saved without answering. When
+the new provider's preset recommends a model, the sheet offers to start new
+threads on it; threads you have keep their model. **Add another** then goes
+back to the list, and **Done** closes the sheet.
+
+A key preset's `keyPrefixes` says how its vendor's keys start, which is how a
+pasted key names its provider. No prefix may start another preset's, so a key
+names at most one. A vendor whose keys carry no mark of their own has none.
+The host's `provider_presets` answer adds `keyInEnvironment` to a key preset
+whose variable is set, without the value.
+
+Each provider's row says how it stands (signed in, how many models it lists,
+or what is wrong) and opens on a page of its settings. A preset's `icon`,
 the `d` of one SVG path on a 24×24 grid, is its owner's logo there, drawn in
 the text's color; every preset but the custom one, drawn as a server, has
 one. A provider no preset made shows the logo of the preset whose base URL
@@ -106,16 +167,34 @@ another account. For ChatGPT and the River Pilot plan, **Add provider**
 opens the existing account on this computer instead. Sign out there to
 switch accounts. Accounts saved by earlier versions stay available.
 
-At first run, River Pilot offers **Use your own providers** beside a **Sign in to
-…** button for each sign-in preset marked `firstRun`, and chooses neither for
-you.
-Signing in adds the preset's sign-in and puts its providers ahead of the
-others; your own providers open **Settings → Providers**. Either way only
-adds providers, so the other can be added later, and setup ends once a
-configured provider answers. A sign-in from a shell
+At first run, the **Connect a provider** step offers a **Sign in to …** button
+for each sign-in preset marked `firstRun`, then your own providers under a
+line that says **More**, and chooses neither for you. A sign-in that comes with
+a launch offer shows as a card that lists each model the offer gives at no
+cost. Your own providers are:
+
+- what River Pilot found on this computer, as in **Add provider**;
+- a button each for **ChatGPT**, **Claude** (the Anthropic preset) and
+  **Gemini** (the Google preset), where the build offers them. Each opens
+  **Add provider** on that provider, titled by the button's name. **ChatGPT**
+  opens a choice between signing in with a ChatGPT account and an OpenAI API
+  key, where the build offers both;
+- the other providers added so far, a first-run sign-in's never among them;
+- **More providers**, which opens its full list.
+
+A provider that is connected keeps its button's place and size and shows a
+tick instead of opening anything.
+
+Adding a provider leaves the step where it is, so you can add several, and
+**Continue** goes on with the ones there are. Signing in adds the preset's
+sign-in and puts its providers ahead of the others. Once the account is signed in, the step comes back with it marked **Signed in** and your own providers still there to add. Either way only adds
+providers, so the rest can be added later in **Settings → Providers**. A
+provider that already answers when River Pilot first opens skips the step.
+A sign-in from a shell
 [keeps the model new threads use](#signing-in-with-a-code) instead.
 
-Choose **Settings → Agent → Model for new threads** to set `defaultModel`.
+Choose **Settings → Agent → Model for new threads**, or **New threads start
+on** in **Settings → Providers**, to set `defaultModel`.
 New threads keep that model even if the provider stops listing it. If it’s
 unavailable, you can pick another model for one thread without changing the
 default. If you edit `config.toml` directly, use an exact model ID, not a
@@ -164,6 +243,61 @@ one in Settings, which shows only that a key is set. Settings from builds
 before providers (`[openai]`, `[anthropic]`, `[meta]`, `[gemini]`,
 `[codex]`) are ignored; set providers up afresh.
 
+### Custom request headers
+
+Some custom gateways require fixed request headers on every call (for example,
+a routing or session header). Configure them in a separate
+`api-keys/provider-headers.toml` file under your config folder, keyed by custom
+provider ID under `[providers.<id>]`:
+
+```toml
+# ~/.config/river-pilot/config.toml
+[[providers]]
+id = "opencode-go"
+name = "OpenCode Go"
+preset = "custom"
+api = "chat"
+baseUrl = "https://opencode.ai/inference/go/openai/v1"
+credential = "env:OPENCODE_GO_API_KEY"
+```
+
+```toml
+# ~/.config/river-pilot/api-keys/provider-headers.toml
+[providers.opencode-go]
+origin = "https://opencode.ai"
+
+[providers.opencode-go.headers]
+x-opencode-session = "river-pilot"
+```
+
+`origin` binds those headers to that exact scheme, host, and port so reusing a
+provider ID or changing a provider's URL in `config.toml` never sends old
+secrets to a different address (add `modelsOrigin = "https://..."` if the
+provider sets `models.url` on another origin).
+
+`api-keys/provider-headers.toml` is kept separate from `config.toml` and placed
+inside `api-keys/` for two reasons: older builds reject keys they do not
+recognize inside `config.toml`, so keeping headers in their own file lets an
+older version keep reading `config.toml` after a rollback; and header values
+may be secrets, so storing them under `api-keys/` keeps them out of Settings,
+`Debug` output, and client views, and ensures both current and older builds
+block agents from reading or editing the file. Restrict its permissions on Unix
+(`chmod 700 ~/.config/river-pilot/api-keys && chmod 600 ~/.config/river-pilot/api-keys/provider-headers.toml`).
+
+Custom headers apply only to custom providers (`preset = "custom"` or no
+preset), are sent with both completions and `GET /models`, and are preserved
+when you save changes in Settings. If an entry's `origin` (or `modelsOrigin`)
+is missing, malformed, or does not match the provider's address, River Pilot
+sends no headers for that provider and shows a notice naming it. Headers
+River Pilot or HTTP sets itself (`Authorization`, `Host`, `Content-Length`,
+`Content-Type`, `Content-Encoding`, `User-Agent`, `x-api-key`, `x-goog-api-key`,
+`anthropic-*`, `x-river-pilot-*`, and similar transport/protocol headers) are
+refused, and built-in per-window or policy headers take precedence over custom
+headers. Editing and saving `api-keys/provider-headers.toml` reloads it live.
+Entries for a provider ID that is not in `config.toml` are ignored with a
+warning; on a syntax or header mistake, River Pilot keeps its previous settings
+and raises the settings notice until you fix and save the file again.
+
 Reasoning stays tied to its source: a provider sends back only the reasoning
 its `reasoningScope` made, so switching a thread from one provider to
 another never sends one provider another's ciphertext. The ChatGPT and OpenAI
@@ -197,6 +331,16 @@ or a click outside it. **All** opens the full model picker (`⌘/`), where
 dated snapshots and superseded versions of a provider's models are folded
 under **Older models**; search finds them either way.
 
+## Promotions and pay as you go
+
+Where a sign-in's service says how your account gets a model, the picker shows
+it: a badge on a model under a promotion, with the day the promotion ends, and
+**Pay as you go** on a model charged as you use it. The full picker says the
+rest beside the list, such as a model included in your plan that is pay as you
+go past the plan's limit. A preset names the field of its service's model
+listing that says so (`modelOfferField`); a listing without it, or an offer
+this build cannot read, shows nothing.
+
 ## Favorite models
 
 In the model picker (`⌘/`), hover over a model to reveal its star button.
@@ -207,7 +351,8 @@ For a typed model name, apply it first, then reopen the picker to star its
 resolved model. This keeps nicknames out of the favorites list.
 `⌘⇧/` (⌘?, `mod+shift+?`) cycles through only favorites, wrapping
 to the first after the last; with no favorites it does nothing. Cycling preserves
-supported effort and context settings and does not change a running or waiting thread.
+supported effort and context settings and works in any thread state; while a turn
+is running, the new choice takes effect on the next turn without interrupting it.
 
 ## ChatGPT sign-in
 
@@ -438,6 +583,13 @@ and a check given to words or a sign-in that change before then is cleared.
 Sharing that is on while the service no longer offers it can still be
 turned off there.
 
+The answer may also carry a `notice`, a sentence on where the account's
+sharing stands, and `stopped_on_upgrade`, true where a plan upgrade turned
+sharing off and the user has not answered since. While sharing is off, the
+notice shows under the switch. Where the service offers no sharing, as on a
+plan that records nothing, it shows there alone, with nothing to turn on, and
+neither setup nor the model menu asks.
+
 On a host with no window, `river-pilot-daemon sign-in code <account>` asks the
 same question in the terminal after the sign-in, in the same words: 1 shares,
 2 does not, and Enter alone asks again. It asks only a person at a terminal;
@@ -449,10 +601,10 @@ shared; without a terminal it changes nothing and fails. `sign-in sharing
 <account> off` turns it off at once, with or without a terminal.
 
 An account not signed in, a service without the URL (404), an error or an
-answer that is neither an offer nor sharing that is on shows nothing,
-quietly. Only this computer's user may read or answer it; an answer given
-here is also noted, for its sign-in, in `provider-sharing.json` in River Pilot's
-data directory, for a service that keeps no revision.
+answer that is neither an offer nor sharing that is on, and has no `notice`,
+shows nothing, quietly. Only this computer's user may read or answer it; an
+answer given here is also noted, for its sign-in, in `provider-sharing.json`
+in River Pilot's data directory, for a service that keeps no revision.
 
 ## Usage limits a provider reports
 
@@ -467,8 +619,8 @@ percentages are rejected.
 
 When a signed-in account receives one or more windows, the status bar shows a
 compact meter pill (`usage_limits`) whose popover lists each window's
-remaining percentage and reset time, and Settings → Providers shows the same
-meters inside that provider's row. Signed-out accounts, accounts with no
+remaining percentage and reset time. Settings → Providers shows what is left
+on that provider's row and the same meters on its page. Signed-out accounts, accounts with no
 windows (`{"windows": []}`), and services without the route (`404`) hide the
 widget completely. Only this computer's user may call `provider_limits`.
 An agent reads a summary [of its own](#what-agents-can-see-of-your-accounts).
@@ -595,6 +747,16 @@ is not sent: the thread is compacted first, which keeps its newest messages and
 their images, and only if it is still too large are its images left out, which
 the thread then says. A service that states no limit is sent every request, and
 an HTTP 413 from any provider starts the same recovery.
+
+Each request carries the whole conversation, so a service can also say in its
+model list that it takes compressed requests, with the header
+`x-river-pilot-request-encoding: zstd`. Then River Pilot compresses request
+bodies of 16 KiB and more on the Responses, Messages and Interactions APIs, and
+sends them with `Content-Encoding: zstd`. The size limit above is still measured
+before compression. If the service answers a compressed request with an HTTP 415,
+River Pilot sends that request again uncompressed, and compresses no more until
+it next reads the model list. Without the header, or with any other value,
+nothing is compressed.
 
 A rate limit or provider overload (HTTP 429 or 529, or an `overloaded_error`,
 `rate_limit_error`, or `rate_limit_exceeded` stream event) is waited out for

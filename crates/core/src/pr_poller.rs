@@ -921,8 +921,9 @@ fn settle(
         return;
     }
     let mut cached_snapshot = None;
-    let error = match result {
+    let (error, degraded_error) = match result {
         Ok(read) => {
+            let degraded = read.snapshot.required_checks_error.clone();
             let changed = entry.snapshot.as_deref() != Some(&read.snapshot);
             entry.interval = if changed {
                 timing.base
@@ -933,18 +934,22 @@ fn settle(
                 entry.snapshot = Some(Arc::new(read.snapshot));
             }
             entry.observed = Some(started);
-            entry.failures = 0;
+            if degraded.is_some() {
+                entry.failures = entry.failures.saturating_add(1);
+            } else {
+                entry.failures = 0;
+            }
             cached_snapshot = entry.snapshot.clone();
-            None
+            (None, degraded)
         }
         Err(error) => {
             entry.failures += 1;
-            Some(format!("{error:#}"))
+            (Some(format!("{error:#}")), None)
         }
     };
-    let delay = match &error {
-        None => next_delay(entry.interval, quota, now),
-        Some(error) => {
+    let delay = match (&error, &degraded_error) {
+        (None, None) => next_delay(entry.interval, quota, now),
+        (Some(error), _) => {
             let backoff = timing
                 .base
                 .saturating_mul(1 << entry.failures.min(16))
@@ -955,6 +960,20 @@ fn settle(
                 backoff
             };
             warn!(%url, failures = entry.failures, retry_in_secs = delay.as_secs(), %error, "PR poll failed; retrying");
+            delay
+        }
+        (None, Some(degraded)) => {
+            let backoff = timing
+                .base
+                .saturating_mul(1 << entry.failures.min(16))
+                .min(timing.error_max);
+            let delay = if pr::rate_limited(degraded) {
+                backoff.max(next_delay(timing.base, quota, now))
+            } else {
+                backoff
+            }
+            .max(next_delay(entry.interval, quota, now));
+            warn!(%url, failures = entry.failures, retry_in_secs = delay.as_secs(), error = %degraded, "PR required-checks lookup failed; backing off");
             delay
         }
     };

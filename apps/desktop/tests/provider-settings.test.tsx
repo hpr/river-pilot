@@ -209,8 +209,15 @@ beforeEach(() => {
     return { sounds: [] };
   });
   vi.mocked(action).mockResolvedValue(undefined);
-  // jsdom lays nothing out.
+  // jsdom lays nothing out, so a row's menu has no size to watch.
   Element.prototype.scrollIntoView = vi.fn();
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
@@ -304,7 +311,18 @@ const labelled = (label: string) =>
   container.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
 const row = (id: string) => container.querySelector<HTMLElement>(`[data-provider="${id}"]`)!;
 const status = (id: string) => row(id).querySelector('.provider-status')!.textContent;
-const openRow = (id: string) => click(row(id).querySelector<HTMLElement>('.provider-summary')!);
+/** Opens a provider's page from the list, going back to the list from another's first. */
+const openRow = async (id: string) => {
+  const back = container.querySelector<HTMLElement>('[aria-label="Back to Providers"]');
+  if (back) await click(back);
+  await click(row(id).querySelector<HTMLElement>('.provider-summary')!);
+};
+/** Whether `id` shows as its page, in place of the list. */
+const paged = (id: string) => !!row(id)?.classList.contains('provider-page');
+async function removeProvider(id: string) {
+  await openRow(id);
+  await click(labelled(`Remove ${id}`));
+}
 const sheet = () => container.querySelector<HTMLDialogElement>('dialog.add-provider');
 const options = () =>
   [...sheet()!.querySelectorAll('[role="option"]')].map(
@@ -342,10 +360,11 @@ it('opens the correct sign-in group for a billing link to its second provider', 
     },
     { providerId: 'work-messages' },
   );
-  const expanded = (id: string) =>
-    row(id).querySelector('.provider-summary')?.getAttribute('aria-expanded');
-  expect(expanded('work')).toBe('true');
-  expect(expanded('hosted')).toBe('false');
+  // Its group's page shows, in place of the list.
+  expect(paged('work')).toBe(true);
+  expect(row('hosted')).toBeNull();
+  expect(container.querySelector('.settings-head h3')!.textContent).toBe('Providers');
+  expect(container.querySelector('.provider-page .provider-name')!.textContent).toContain('Hosted');
 });
 
 async function openSheet() {
@@ -361,7 +380,7 @@ async function choose(name: string) {
   await click(option);
 }
 
-it('lists each provider as one row that says how it stands, and opens on its settings', async () => {
+it('lists each provider as one row that says how it stands, and opens on a page of its settings', async () => {
   const providers = own([
     hosted(),
     { ...keyed('router', 'Router', 'token'), tokenId: 'id-1' },
@@ -401,22 +420,34 @@ it('lists each provider as one row that says how it stands, and opens on its set
     email: 'sam@example.com',
   };
   await show({ providers, signIns: { hosted: signIn } });
-  expect(status('hosted')).toBe('sam@example.com · 2 models');
-  expect(status('router')).toBe('Connected · 3 models');
+  expect(status('hosted')).toBe('sam@example.com');
+  expect(row('hosted').querySelector('.provider-count')?.textContent).toBe('2 models');
+  expect(status('router')).toBe('Connected');
   expect(status('openai')).toBe('OPENAI_API_KEY isn’t set');
   expect(row('openai').querySelector('[data-tone="error"]')).not.toBeNull();
-  // Closed, a row shows no fields.
+  // The list says how many need the user, and no more: OpenAI's key is not set, and the
+  // spare lists no model.
+  expect(container.querySelector('.provider-liststate')!.textContent).toBe('2 need you');
+  // A row that is fine says what it has; one that is not offers what fixes it.
+  expect(row('router').querySelector('.provider-count')!.textContent).toBe('3 models');
+  expect(button('Change key', row('openai'))).not.toBeNull();
+  // A row shows no fields.
   expect(labelled('router name')).toBeNull();
   await openRow('router');
-  expect(row('router').querySelector('.provider-summary')!.getAttribute('aria-expanded')).toBe(
-    'true',
-  );
+  expect(paged('router')).toBe(true);
+  expect(container.querySelector('.settings-head h3')!.textContent).toBe('Providers');
+  expect(container.querySelector('.provider-page .provider-name')!.textContent).toContain('Router');
   expect(labelled('router name').value).toBe('Router');
   // A stored key never shows, only that it is there.
   expect(row('router').textContent).toContain('Stored');
   expect(row('router').querySelector('input[type="password"]')).toBeNull();
-  await openRow('openai');
-  // One row opens at a time.
+  // The way back shows the list again, the row it left in it.
+  await click(labelled('Back to Providers'));
+  expect(paged('router')).toBe(false);
+  expect(container.querySelector('.settings-head h3')!.textContent).toBe('Providers');
+  // What fixes a row opens its page, where its key is.
+  await click(button('Change key', row('openai')));
+  expect(paged('openai')).toBe(true);
   expect(labelled('router name')).toBeNull();
   expect(row('openai').textContent).toContain('From the environment variable OPENAI_API_KEY');
   expect(row('openai').querySelector('[role="alert"]')!.textContent).toBe(
@@ -424,7 +455,7 @@ it('lists each provider as one row that says how it stands, and opens on its set
   );
 });
 
-it('opens a Models dialog for just this provider, including grouped and legacy endpoints', async () => {
+it('lists just this provider’s models on its page, including grouped and legacy endpoints', async () => {
   const providers = own([
     hosted(),
     { ...hosted('messages'), api: 'messages' },
@@ -445,45 +476,37 @@ it('opens a Models dialog for just this provider, including grouped and legacy e
     { id: 'other/shared', provider: 'other', api: 'chat' },
   ];
   await show({ providers, signIns: { hosted: signIn } });
-  expect(status('hosted')).toContain('4 models');
+  expect(row('hosted').querySelector('.provider-count')?.textContent).toBe('4 models');
   expect(container.querySelector('.provider-models')).toBeNull();
   vi.mocked(backend).mockClear();
+  // The whole line opens its page, not only its name.
   await act(async () => {
     row('hosted')
       .querySelector('.provider-chevron')!
       .dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
   const listed = () =>
-    [...container.querySelectorAll('.provider-models dialog[open] li')].map(
-      (item) => item.textContent,
-    );
-  const models = () => container.querySelector<HTMLButtonElement>('.provider-models > button')!;
-  expect(listed()).toEqual([]);
-  await click(models());
+    [...container.querySelectorAll('.provider-models li code')].map((item) => item.textContent);
+  expect(paged('hosted')).toBe(true);
   expect(listed().sort()).toEqual([
     'hosted/legacy',
     'hosted/shared',
     'messages/legacy',
     'messages/shared',
   ]);
-  const dialog = row('hosted').querySelector<HTMLDialogElement>('dialog[open]')!;
-  expect(dialog.querySelector('h2')!.textContent).toBe('Hosted models');
-  await press(dialog, 'Escape');
-  await new Promise(requestAnimationFrame);
-  expect(document.activeElement).toBe(models());
+  // Escape leaves the page for the list, and Settings stays open.
+  await press(container, 'Escape');
+  expect(paged('hosted')).toBe(false);
+  expect(listed()).toEqual([]);
   expect(close).not.toHaveBeenCalled();
   await openRow('other');
-  expect(listed()).toEqual([]);
-  await click(models());
   expect(listed()).toEqual(['other/shared']);
-  await click(row('other').querySelector<HTMLButtonElement>('dialog [aria-label="Close"]')!);
   expect(labelled('other name')).not.toBeNull();
-  expect(listed()).toEqual([]);
   expect(vi.mocked(backend).mock.calls.some(([method]) => method === 'models')).toBe(false);
   expect(patches()).toEqual([]);
 });
 
-it('uses the current listing in the read-only dialog and flags results retained after a failure', async () => {
+it('shows the current listing on its page, searchable, and flags results retained after a failure', async () => {
   const providers = own([keyed('google', 'Google')]);
   const model = (name: string) => ({
     id: `google/${name}`,
@@ -496,32 +519,29 @@ it('uses the current listing in the read-only dialog and flags results retained 
   host.models = { models: original, errors: [] };
   await show({ providers });
   await openRow('google');
-  const trigger = row('google').querySelector<HTMLButtonElement>('.provider-models > button')!;
-  const sheet = () => row('google').querySelector<HTMLDialogElement>('dialog[open]')!;
+  const models = () => row('google').querySelector<HTMLElement>('.provider-models')!;
+  const listed = () => models().querySelectorAll('li');
   expect(status('google')).toContain('24 models');
-  expect(sheet()).toBeNull();
-  await click(trigger);
-  expect(
-    sheet().querySelector('.provider-sheet-body input, .provider-sheet-body button'),
-  ).toBeNull();
-  expect(sheet().querySelectorAll('li')).toHaveLength(24);
-  await press(sheet(), 'Escape');
+  // A long list shows its first few, and the rest when asked.
+  expect(listed()).toHaveLength(6);
+  await click(button('Show all 24', models()));
+  expect(listed()).toHaveLength(24);
   host.models = { models: [...original, model('gemini-4-neon')], errors: [] };
   await click(labelled('Refresh providers'));
   expect(status('google')).toContain('25 models');
-  expect(trigger.textContent).not.toContain('25');
-  await click(trigger);
-  expect(sheet().querySelectorAll('li')).toHaveLength(25);
-  expect(sheet().querySelector('[title="google/gemini-4-neon"]')!.textContent).toBe(
+  expect(listed()).toHaveLength(25);
+  expect(models().querySelector('[title="google/gemini-4-neon"] code')!.textContent).toBe(
     'gemini-4-neon',
   );
-  await press(sheet(), 'Escape');
+  await type(labelled('Search Google models'), 'neon');
+  expect([...listed()].map((item) => item.querySelector('code')!.textContent)).toEqual([
+    'gemini-4-neon',
+  ]);
+  await type(labelled('Search Google models'), '');
   host.models = { models: [], errors: [{ endpoint: 'google', error: 'connection refused' }] };
   await click(labelled('Refresh providers'));
-  await click(trigger);
-  expect(sheet().textContent).toContain('may be out of date');
-  expect(sheet().querySelectorAll('li')).toHaveLength(25);
-  await press(sheet(), 'Escape');
+  expect(models().textContent).toContain('may be out of date');
+  expect(listed()).toHaveLength(25);
   host.models = { models: [], errors: [] };
   await click(labelled('Refresh providers'));
   expect(status('google')).toBe('No models listed');
@@ -534,7 +554,7 @@ it('shows the current plan once and lets the user refresh it without opening a s
   const fallback = vi.mocked(backend).getMockImplementation()!;
   let displayName = 'Starter';
   vi.mocked(backend).mockImplementation(async (method, params) =>
-    method === 'provider_billing'
+    method === 'refresh_provider_billing'
       ? {
           accounts: ['hosted'],
           billing: [
@@ -566,7 +586,7 @@ it('shows the current plan once and lets the user refresh it without opening a s
   expect(vi.mocked(backend).mock.calls.map(([method]) => method)).toEqual(
     expect.arrayContaining([
       'models',
-      'provider_billing',
+      'refresh_provider_billing',
       'provider_limits',
       'refresh_provider_wallets',
     ]),
@@ -575,7 +595,7 @@ it('shows the current plan once and lets the user refresh it without opening a s
   expect(billing.textContent).not.toContain('Starter');
 });
 
-it('keeps usage on its own row across refreshes, unsaved edits and account changes', async () => {
+it('keeps usage on its own row and page across refreshes, unsaved edits and account changes', async () => {
   const chat = { ...hosted('chatgpt', 'chatgpt', 'ChatGPT'), preset: 'chatgpt' };
   host.presets = [
     ...PRESETS,
@@ -621,21 +641,26 @@ it('keeps usage on its own row across refreshes, unsaved edits and account chang
   expect(row('chatgpt').textContent).toContain('7.25 credits left');
   expect(row('chatgpt').querySelector('[role="progressbar"]')).toBeNull();
   expect(container.querySelectorAll('.provider-limits-inline')).toHaveLength(2);
-  await openRow('router');
-  await click(row('router').querySelector<HTMLElement>('summary')!);
-  const endpoint = labelled('router base URL');
-  expect(endpoint.value).toBe('https://router.example/v1');
-  await type(endpoint, 'https://staged.example/v1');
-  await click(
-    container.querySelector<HTMLButtonElement>('button[aria-label="Refresh providers"]')!,
-  );
   expect(row('hosted').querySelector('.provider-limits-inline')?.textContent).toBe('Daily 62%');
   expect(row('hosted').textContent).toContain('team@example.invalid');
   expect(row('hosted').textContent).not.toContain('7.25');
+  await openRow('router');
+  const endpoint = labelled('router base URL');
+  expect(endpoint.value).toBe('https://router.example/v1');
+  await type(endpoint, 'https://staged.example/v1');
+  // A page keeps Refresh, and what is being typed on it through one.
+  await click(
+    container.querySelector<HTMLButtonElement>('button[aria-label="Refresh providers"]')!,
+  );
   expect(labelled('router base URL')).toBe(endpoint);
   expect(endpoint.value).toBe('https://staged.example/v1');
   expect(labelled('router name').value).toBe('Router');
   expect(row('router').querySelector('[aria-label="Replace router key"]')).not.toBeNull();
+  expect(action).not.toHaveBeenCalled();
+  // The list again: each account's own usage, read afresh.
+  await click(labelled('Back to Providers'));
+  expect(row('hosted').querySelector('.provider-limits-inline')?.textContent).toBe('Daily 62%');
+  expect(row('hosted').textContent).not.toContain('7.25');
   expect(action).not.toHaveBeenCalled();
   await show(config, { chatgpt: { ...chatgpt, stale: true } });
   expect(row('chatgpt').querySelector('.provider-limits-inline')).toBeNull();
@@ -644,8 +669,11 @@ it('keeps usage on its own row across refreshes, unsaved edits and account chang
   await openRow('hosted');
   expect(labelled('hosted base URL')).toBeNull();
   expect(row('hosted').textContent).toContain('Messages');
-  expect(row('hosted').querySelector('.provider-limits-inline')?.textContent).toBe('Daily 62%');
-  expect(row('hosted').querySelector('[role="progressbar"]')).toBeNull();
+  // Its page shows the limit in full, once: a meter, in place of the row's summary.
+  expect(row('hosted').querySelector('.provider-limits-inline')).toBeNull();
+  const meters = row('hosted').querySelectorAll('[role="progressbar"]');
+  expect(meters).toHaveLength(1);
+  expect(meters[0].getAttribute('aria-valuenow')).toBe('62');
   const footer = row('hosted').querySelector('.provider-details')!.lastElementChild!;
   expect(footer.getAttribute('datetime')).toBe('2026-12-03T14:05:00Z');
 });
@@ -664,26 +692,18 @@ it('keeps Sign out with the account identity and opens help without closing Sett
     email: 'test@example.invalid',
   });
   await show({ providers: own([chat]) }, { chatgpt });
-  await openRow('chatgpt');
-  const options = labelled('chatgpt name').closest('details')!;
-  expect(options.open).toBe(false);
-  expect(options.contains(button('Sign out', row('chatgpt')))).toBe(false);
-  await click(options.querySelector('summary')!);
-  expect(options.open).toBe(true);
-  const actions = buttons(options);
-  expect(actions.map((b) => b.title || b.textContent)).toEqual(['Move up', 'Move down', 'Remove']);
-  expect(actions[0].disabled).toBe(true);
-  for (const b of actions.filter((b) => b.title)) {
-    expect(b.textContent).toBe('');
-    expect(b.getAttribute('aria-label')).toBeTruthy();
-  }
-  expect(row('chatgpt').querySelector('.reset-link')).toBeNull();
+  expect(buttons(row('chatgpt'))).toEqual([row('chatgpt').querySelector('.provider-summary')]);
   await click(button('How providers work'));
   const guide = container.querySelector('dialog[open]')!;
   expect(guide.querySelectorAll('code')).toHaveLength(3);
   await press(guide.querySelector('button')!, 'Escape');
   expect(container.querySelector('dialog')).toBeNull();
   expect(close).not.toHaveBeenCalled();
+  await openRow('chatgpt');
+  expect(row('chatgpt').querySelector('.reset-link')).toBeNull();
+  // Its name and Remove are on its page, apart from its account.
+  expect(labelled('chatgpt name').closest('section[aria-label="ChatGPT account"]')).toBeNull();
+  expect(row('chatgpt').querySelector('[aria-label="Remove chatgpt"]')).not.toBeNull();
   const identity = row('chatgpt').querySelector<HTMLElement>(
     'section[aria-label="ChatGPT account"]',
   )!;
@@ -821,7 +841,92 @@ it('saves a cleared provider name, which falls back to its id', async () => {
   });
 });
 
-it('reorders providers, and asks before removing one that threads use', async () => {
+it('rechecks failures from a row, its page and the refresh button, clearing resolved issues', async () => {
+  const providers = own([keyed('router', 'Router', 'token')]);
+  const server = providers[1].id;
+  host.models = {
+    models: [{ id: 'router/fast', provider: 'router', endpoint: 'router', api: 'chat' }],
+    unavailable: [],
+    errors: [
+      { endpoint: 'router', error: 'models: HTTP 401 Unauthorized' },
+      { endpoint: server, error: 'Timed out listing Local’s models' },
+    ],
+  };
+  await show({ providers });
+  expect(row('router').querySelector('.provider-count')?.textContent).toBe('1 model');
+  await click(button('Replace key', row('router')));
+  expect(paged('router')).toBe(true);
+  await click(labelled('Back to Providers'));
+  const reads = () =>
+    vi.mocked(backend).mock.calls.filter(([method]) => method === 'models').length;
+  const initial = reads();
+  await click(button('Check again', row(server)));
+  expect(reads()).toBeGreaterThan(initial);
+  const checked = reads();
+  await openRow(server);
+  await click(labelled('Refresh providers'));
+  await click(labelled('Back to Providers'));
+  expect(reads()).toBeGreaterThan(checked);
+  host.models = {
+    models: providers.map(({ id }) => ({
+      id: `${id}/fast`,
+      provider: id,
+      endpoint: id,
+      api: 'chat',
+    })),
+    errors: [],
+    unavailable: [],
+  };
+  await click(labelled('Refresh providers'));
+  for (const { id } of providers) expect(status(id)).toContain('Connected');
+  expect(container.querySelector('.provider-liststate')?.textContent ?? '').not.toContain('need');
+});
+
+it('lists providers without a second model selector or rewriting a bare default', async () => {
+  const providers = own([keyed('zulu', 'Zulu'), keyed('alpha', 'Alpha')]);
+  host.models.models = ['alpha', 'zulu'].map((id) => ({
+    id: `${id}/shared`,
+    model: 'shared',
+    provider: id,
+    endpoint: id,
+    group: id,
+    api: 'chat',
+  }));
+  await show({ providers, defaultModel: 'shared' });
+  expect(row('zulu')).not.toBeNull();
+  expect(
+    container.querySelector('.provider-list')!.parentElement!.querySelector('select'),
+  ).toBeNull();
+  expect(action).not.toHaveBeenCalled();
+});
+
+it('switches the default between providers using model stars', async () => {
+  const providers = own([keyed('router', 'Router')]);
+  host.models.models = providers.map(({ id }) => ({
+    id: `${id}/fast`,
+    provider: id,
+    endpoint: id,
+    api: 'chat',
+    model: 'fast',
+  }));
+  const [router, spare] = host.models.models;
+  await show({ providers, defaultModel: spare.id });
+  await openRow('router');
+  await click(container.querySelector<HTMLButtonElement>('.provider-start')!);
+  expect(patches().at(-1)?.defaultModel).toBe(router.id);
+  await show({ providers, defaultModel: router.id });
+  await openRow('router');
+  expect(row('router').querySelector('.provider-start')?.getAttribute('aria-pressed')).toBe('true');
+  await openRow(providers[1].id);
+  await click(container.querySelector<HTMLButtonElement>('.provider-start')!);
+  expect(patches().at(-1)?.defaultModel).toBe(spare.id);
+  await show({ providers, defaultModel: spare.id });
+  await click(labelled('Back to Providers'));
+  await openRow(providers[1].id);
+  expect(container.querySelector('.provider-start')?.getAttribute('aria-pressed')).toBe('true');
+});
+
+it('removes unused providers immediately and asks before removing one that threads use', async () => {
   const thread = (id: string, model: string, rest: Partial<Thread> = {}) =>
     ({ id, model, placement: 'active', title: id, ...rest }) as Thread;
   await show(
@@ -840,28 +945,185 @@ it('reorders providers, and asks before removing one that threads use', async ()
   );
   const ids = (call: number) =>
     (patches()[call].providers as ProviderConfig[]).map((provider) => provider.id);
-  await openRow('anthropic');
-  await click(row('anthropic').querySelector<HTMLElement>('[aria-label="Move anthropic up"]')!);
-  expect(ids(0)).toEqual(['anthropic', 'openai', 'google']);
-  // No thread uses OpenAI here: it goes at once.
-  await openRow('openai');
-  await click(row('openai').querySelector<HTMLElement>('[aria-label="Remove openai"]')!);
-  expect(ids(1)).toEqual(['anthropic', 'google']);
+  await removeProvider('openai');
+  expect(ids(0)).toEqual(['anthropic', 'google']);
+  expect(row('google').querySelector('.provider-count')?.textContent).not.toContain('threads');
+  // Its page says what uses it, beside Remove.
   await openRow('google');
+  expect(row('google').querySelector('.provider-danger')!.textContent).toContain(
+    '2 threads use Google.',
+  );
+  expect(
+    [...row('google').querySelectorAll('.provider-threads li span')].map(
+      (item) => item.textContent,
+    ),
+  ).toEqual(['a', 'b']);
   await click(row('google').querySelector<HTMLElement>('[aria-label="Remove google"]')!);
-  expect(patches()).toHaveLength(2);
+  expect(patches()).toHaveLength(1);
   const confirm = row('google').querySelector('.provider-confirm')!;
+  // No other provider lists a model here, so there is nowhere to move them.
   expect(confirm.textContent).toContain('2 threads use Google. It will need another model');
+  expect(confirm.querySelector('select')).toBeNull();
   expect(document.activeElement).toBe(button('Remove Google'));
   await click(button('Cancel', confirm));
   expect(row('google').querySelector('.provider-confirm')).toBeNull();
   await click(row('google').querySelector<HTMLElement>('[aria-label="Remove google"]')!);
   await click(button('Remove Google'));
   // Each change goes on from the one before, though the host has not shown it back.
-  expect(ids(2)).toEqual(['anthropic']);
+  expect(ids(1)).toEqual(['anthropic']);
+  // Gone, its page gives way to the list.
+  expect(row('google')).toBeNull();
+  expect(row('anthropic')).not.toBeNull();
 });
 
-it('shows one sign-in’s providers as one, which moves and goes as one', async () => {
+it.each([false, true])(
+  'keeps additions during delayed removal (navigate away: %s)',
+  async (navigate) => {
+    const providers = own([keyed('google', 'Google'), keyed('openai', 'OpenAI')]);
+    host.models = {
+      models: [
+        {
+          id: 'openai/gpt',
+          model: 'gpt',
+          provider: 'openai',
+          endpoint: 'openai',
+          group: 'openai',
+          api: 'chat',
+        },
+      ],
+      errors: [],
+      unavailable: [],
+      providers: providers.map(({ id }) => id),
+    };
+    const alternate = { ...host.models.models[0], id: 'openai/other', model: 'other' };
+    host.models.models.push(alternate);
+    const thread = { id: 'a', title: 'A', model: 'google/shared', placement: 'active' } as Thread;
+    await show(
+      { providers, defaultModel: 'google/shared' },
+      { threads: [thread], capabilities: [] },
+    );
+    await removeProvider('google');
+    const move = deferred<undefined>();
+    vi.mocked(action).mockImplementationOnce(() => move.promise);
+    await click(button('Remove Google'));
+    expect(action).toHaveBeenCalledWith(expect.objectContaining({ action: 'set_model' }));
+    await press(container.querySelector('dialog')!, 'Escape');
+    expect(container.querySelector('.provider-confirm')).toBeNull();
+    if (navigate) {
+      await click(button('General'));
+      expect(row('google')).toBeNull();
+      await click(button('Providers'));
+      await settle();
+    } else {
+      await click(labelled('Back to Providers'));
+    }
+    await openSheet();
+    await choose('Router');
+    await type(labelled('API key'), 'sk-router');
+    await click(button('Connect', sheet()!));
+    await click(button('Done', sheet()!));
+    expect(row('router')).not.toBeNull();
+    await openRow('openai');
+    await click(
+      container.querySelector<HTMLButtonElement>(`[title="${alternate.id}"] .provider-start`)!,
+    );
+    const before = patches();
+    expect(before.at(-1)?.defaultModel).toBe(alternate.id);
+    await act(async () => move.settle(undefined));
+    expect(
+      patches()
+        .slice(before.length)
+        .some((patch) => patch.defaultModel),
+    ).toBe(false);
+    if (navigate) {
+      expect(patches()).toEqual(before);
+      return;
+    }
+    const saved = patches().at(-1)!.providers as ProviderConfig[];
+    expect(saved.map(({ id }) => id)).toEqual([
+      ...providers.slice(1).map(({ id }) => id),
+      'router',
+    ]);
+    expect(saved.at(-1)!.credential).toBe('token');
+  },
+);
+
+it('moves a removed provider’s threads to models that stay, and removes nothing when one cannot move', async () => {
+  const thread = (id: string, model: string, rest: Partial<Thread> = {}) =>
+    ({ id, model, effort: 'high', placement: 'active', title: id, ...rest }) as Thread;
+  const listed = (provider: string, model: string) => ({
+    id: `${provider}/${model}`,
+    model,
+    provider,
+    endpoint: provider,
+    group: provider,
+    api: 'chat' as const,
+  });
+  const providers = own([
+    keyed('google', 'Google'),
+    keyed('openai', 'OpenAI'),
+    keyed('anthropic', 'Anthropic'),
+  ]);
+  host.models = {
+    models: [
+      listed('google', 'shared'),
+      listed('google', 'only-here'),
+      listed('openai', 'gpt'),
+      listed('anthropic', 'shared'),
+    ],
+    errors: [],
+    unavailable: [],
+    providers: providers.map((provider) => provider.id),
+  };
+  const threads = [thread('a', 'google/shared'), thread('b', 'google/only-here')];
+  await show({ providers, defaultModel: 'google/shared' }, { threads });
+  await removeProvider('google');
+  const confirm = () => row('google').querySelector<HTMLElement>('.provider-confirm')!;
+  const target = (title: string) =>
+    confirm().querySelector<HTMLSelectElement>(`[aria-label="Model for ${title}"]`)!;
+  // Each thread goes to the same model on another provider, else to the first there is.
+  expect(target('a').value).toBe('anthropic/shared');
+  expect(target('b').value).toBe('openai/gpt');
+  expect([...target('a').options].map((option) => option.value)).not.toContain('google/shared');
+  expect(confirm().textContent).toContain('New threads start on anthropic/shared from now on.');
+  // A thread that cannot move keeps the provider: nothing is removed.
+  vi.mocked(action).mockImplementation(async (call) => {
+    if ((call as { action: string }).action === 'set_model') throw new Error('thread is busy');
+  });
+  await click(button('Remove Google'));
+  expect(fail).toHaveBeenCalledTimes(1);
+  expect(confirm().querySelector('[role="alert"]')!.textContent).toContain('nothing was removed');
+  expect(patches().filter(Boolean)).toEqual([]);
+  vi.mocked(action).mockReset();
+  vi.mocked(action).mockResolvedValue(undefined);
+  await act(async () => {
+    target('b').value = 'anthropic/shared';
+    target('b').dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await show(
+    { providers, defaultModel: 'google/shared' },
+    { threads: [...threads, thread('c', 'google/shared'), thread('d', 'google/shared')] },
+  );
+  expect(target('c').value).toBe('anthropic/shared');
+  await act(async () => {
+    target('d').value = '';
+    target('d').dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await click(button('Remove Google'));
+  const calls = vi.mocked(action).mock.calls.map(([call]) => call);
+  expect(calls.slice(0, 3)).toEqual([
+    { action: 'set_model', id: 'a', model: 'anthropic/shared', effort: 'high' },
+    { action: 'set_model', id: 'b', model: 'anthropic/shared', effort: 'high' },
+    { action: 'set_model', id: 'c', model: 'anthropic/shared', effort: 'high' },
+  ]);
+  // Then new threads, then the provider itself.
+  expect(calls.slice(3)).toEqual([
+    { action: 'set_config', patch: { defaultModel: 'anthropic/shared' } },
+    { action: 'set_config', patch: { providers: providers.slice(1) } },
+  ]);
+});
+
+it('shows and removes one sign-in’s providers together', async () => {
   const second = 'hosted-1a2b3c4d5e6f4a1b8c2d3e4f5a6b7c8d';
   const [lead, openai, ...rest] = ['lead', 'openai', 'anthropic', 'google'].map((id) =>
     keyed(id, id),
@@ -897,34 +1159,6 @@ it('shows one sign-in’s providers as one, which moves and goes as one', async 
   expect(row('hosted').querySelectorAll('section[aria-label="Hosted account"]')).toHaveLength(1);
   expect(row('hosted').querySelector('section[aria-label="Hosted account"] h3')).toBeNull();
   const ids = () => (patches()[0].providers as ProviderConfig[]).map((provider) => provider.id);
-  await click(row('hosted').querySelector<HTMLElement>('[aria-label="Move hosted down"]')!);
-  expect(ids()).toEqual([
-    'lead',
-    'openai',
-    'hosted',
-    'hosted-messages',
-    'hosted-interactions',
-    'hosted-2',
-    'hosted-messages-2',
-    'anthropic',
-    'google',
-  ]);
-  await remount(config);
-  await openRow('hosted-2');
-  await click(row('hosted-2').querySelector<HTMLElement>('[aria-label="Move hosted-2 up"]')!);
-  expect(ids()).toEqual([
-    'lead',
-    'hosted',
-    'hosted-messages',
-    'hosted-interactions',
-    'hosted-2',
-    'hosted-messages-2',
-    'openai',
-    'anthropic',
-    'google',
-  ]);
-  await remount(config);
-  await openRow('hosted');
   await click(row('hosted').querySelector<HTMLElement>('[aria-label="Remove hosted"]')!);
   expect(ids()).toEqual(['lead', 'openai', 'hosted-2', 'hosted-messages-2', 'anthropic', 'google']);
 });
@@ -944,15 +1178,14 @@ it('picks a preset from a list grouped by how one connects, searchable by keyboa
   expect(document.activeElement).toBe(search);
   expect(
     [...sheet()!.querySelectorAll('.add-provider-section')].map((heading) => heading.textContent),
-  ).toEqual(['Sign in with an account', 'Use an API key', 'Run on this computer', 'Other']);
-  expect(options()).toEqual([
-    'Hosted',
-    'Lab',
-    'OpenAI',
-    'Router',
-    'Local',
-    'Custom (OpenAI-compatible)',
+  ).toEqual([
+    // The fixture's local server answers, so it is found before anything is picked.
+    'Found on this computer',
+    'Sign in with an account',
+    'Use an API key',
+    'Run your own',
   ]);
+  expect(options()).toEqual(['Hosted', 'Lab', 'OpenAI', 'Router', 'Local', 'Custom']);
   const badges = (name: string) =>
     [
       ...[...sheet()!.querySelectorAll('[role="option"]')]
@@ -968,7 +1201,9 @@ it('picks a preset from a list grouped by how one connects, searchable by keyboa
   await type(search, 'gemini');
   expect(options()).toEqual(['Router']);
   await type(search, 'o');
-  expect(options().slice(0, 2)).toEqual(['OpenAI', 'Custom (OpenAI-compatible)']);
+  expect(options()[0]).toBe('OpenAI');
+  // A custom server is found by what it says it speaks, its name no longer saying so.
+  expect(options()).toContain('Custom');
   await type(search, '');
   await press(search, 'ArrowDown');
   await press(search, 'ArrowDown');
@@ -976,7 +1211,7 @@ it('picks a preset from a list grouped by how one connects, searchable by keyboa
   await press(search, 'ArrowUp');
   expect(selected()).toBe('Lab');
   await press(search, 'End');
-  expect(selected()).toBe('Custom (OpenAI-compatible)');
+  expect(selected()).toBe('Custom');
   await type(search, 'nothing like it');
   expect(sheet()!.textContent).toContain('No provider matches “nothing like it”.');
   await click(button('Connect any OpenAI-compatible server', sheet()!));
@@ -1001,7 +1236,7 @@ it('checks a key before saving it, says why one fails, and saves one that lists 
   await show({ providers });
   await openSheet();
   await choose('OpenAI');
-  expect(sheet()!.querySelector('a')!.textContent).toBe('Where do I get a key?');
+  expect(sheet()!.querySelector('a')!.textContent).toBe('Get one at keys.example');
   const connect = () => button('Connect', sheet()!);
   expect(connect().disabled).toBe(true);
   expect(document.activeElement).toBe(labelled('API key'));
@@ -1011,7 +1246,11 @@ it('checks a key before saving it, says why one fails, and saves one that lists 
     .mocked(backend)
     .mock.calls.filter(([method]) => method === 'check_provider')
     .map(([, params]) => (params as { provider: ProviderConfig }).provider);
-  expect(checked).toEqual([{ ...PRESETS[2].providers[0], credential: 'token:sk-wrong' }]);
+  expect(checked).toEqual([
+    // The sheet asked the local preset's server once as it opened; the key went to its own.
+    PRESETS[4].providers[0],
+    { ...PRESETS[2].providers[0], credential: 'token:sk-wrong' },
+  ]);
   // Refused: said in words, the key field to fix, and nothing saved.
   expect(action).not.toHaveBeenCalled();
   expect(sheet()!.querySelector('[role="alert"]')!.textContent).toBe(
@@ -1098,7 +1337,7 @@ it('connects a custom server, saves one that does not answer only when asked, an
   });
   await show({ providers });
   await openSheet();
-  await choose('Custom (OpenAI-compatible)');
+  await choose('Custom');
   expect(document.activeElement).toBe(labelled('Provider base URL'));
   expect(button('Connect', sheet()!).disabled).toBe(true);
   await type(labelled('Provider base URL'), 'not a url');
@@ -1134,7 +1373,7 @@ it('connects a custom server, saves one that does not answer only when asked, an
   });
   await click(button('Done', sheet()!));
   await openSheet();
-  await choose('Custom (OpenAI-compatible)');
+  await choose('Custom');
   await type(labelled('Provider base URL'), 'http://127.0.0.1:8000/v1');
   expect(sheet()!.textContent).toContain('127.0.0.1:8000 is set up already, as Mine.');
   expect(button('Connect', sheet()!).disabled).toBe(true);
@@ -1315,9 +1554,7 @@ it('opens the one ChatGPT account there is rather than adding another', async ()
   await openSheet();
   await choose('ChatGPT');
   expect(sheet()).toBeNull();
-  expect(row('chatgpt').querySelector('.provider-summary')!.getAttribute('aria-expanded')).toBe(
-    'true',
-  );
+  expect(paged('chatgpt')).toBe(true);
   expect(action).not.toHaveBeenCalled();
 });
 
@@ -1395,18 +1632,86 @@ it('marks an experimental preset and says what to know before using it', async (
   );
 });
 
+// Skip the decorative initial when a preset has no logo.
+const choiceLabel = (button: HTMLButtonElement) =>
+  button.querySelector('.setup-tile > span:last-child')?.textContent ?? button.textContent;
+
 it('lists no provider until one is set up, and adds the first from the empty list', async () => {
   await show({ providers: [] });
   expect(container.querySelector('[data-provider]')).toBeNull();
-  expect(container.querySelector('.provider-empty [role="status"]')!.textContent).toBe(
-    'No providers yet. Add one to choose models for your threads.',
+  // Setup's sign-in, a discovered server and a shortcut to the key form.
+  const empty = container.querySelector<HTMLElement>('.provider-empty')!;
+  expect(empty.querySelector('.add-provider-found-text strong')!.textContent).toBe(
+    'Local is running',
   );
-  await openSheet();
+  expect(buttons(empty).map(choiceLabel)).toEqual([
+    'Sign in to Hosted',
+    'Connect',
+    'ChatGPT',
+    'More providers',
+  ]);
+  await click(button('More providers', empty));
+  expect(options()).toContain('Router');
   await choose('Router');
   await type(labelled('API key'), 'sk-first');
   await click(button('Connect', sheet()!));
   expect(patches()).toEqual([
     { providers: [{ ...PRESETS[3].providers[0], credential: 'token:sk-first' }] },
+  ]);
+});
+
+it('opens the advertised sign-in directly from the empty list', async () => {
+  const offer = { title: 'Hosted models', text: 'Start here', badge: 'New', cta: 'Try Hosted' };
+  host.presets = [
+    { ...PRESETS[0], offer },
+    preset('anthropic', 'key', 30),
+    preset('google', 'key', 40),
+    ...PRESETS.slice(1),
+  ];
+  await show({ providers: [] }, { capabilities: ['provider_offer'] });
+  const empty = container.querySelector('.provider-empty')!;
+  expect(buttons(empty).map(choiceLabel)).toEqual([
+    'Try Hosted',
+    'ChatGPT',
+    'Claude',
+    'Gemini',
+    'More providers',
+  ]);
+  await click(button('Try Hosted', empty.querySelector('.setup-offer')!));
+  expect(sheet()!.querySelector('h2')!.textContent).toBe('Hosted');
+  expect(sheet()!.querySelector('[role="option"]')).toBeNull();
+});
+
+it('connects a server found running from the empty list in one click', async () => {
+  await show({ providers: [] });
+  await click(button('Connect', container.querySelector('.provider-empty')!));
+  // The sheet opens on it, checked a moment ago, and saves it: no picker, no second check.
+  expect(sheet()!.querySelector('[role="option"]')).toBeNull();
+  expect(sheet()!.querySelector('.add-provider-done')!.textContent).toContain('Local is connected');
+  expect(patches()).toEqual([{ providers: [PRESETS[4].providers[0]] }]);
+  expect(
+    vi.mocked(backend).mock.calls.filter(([method]) => method === 'check_provider'),
+  ).toHaveLength(1);
+  await click(button('Done', sheet()!));
+  expect(sheet()).toBeNull();
+});
+
+it('offers nothing found where the host cannot check a provider, or has none of its own', async () => {
+  await show({ providers: [] }, { capabilities: [] });
+  expect(container.querySelector('.provider-empty .add-provider-found-row')).toBeNull();
+  expect(vi.mocked(backend).mock.calls.some(([method]) => method === 'check_provider')).toBe(false);
+  // A build without sign-ins still opens a vendor's key form directly.
+  host.presets = PRESETS.filter((entry) => entry.connect !== 'sign-in');
+  resetPresetCacheForTest();
+  await remount({ providers: [] });
+  const tiles = buttons(container.querySelector('.provider-empty .setup-tiles')!);
+  expect(tiles.map(choiceLabel)).toEqual(['ChatGPT', 'More providers']);
+  await click(tiles[0]);
+  expect(sheet()!.querySelector('h2')!.textContent).toBe('ChatGPT');
+  await type(labelled('API key'), 'sk-first');
+  await click(button('Connect', sheet()!));
+  expect(patches()).toEqual([
+    { providers: [{ ...PRESETS[2].providers[0], credential: 'token:sk-first' }] },
   ]);
 });
 
@@ -1627,9 +1932,10 @@ it('shows a key saved a moment ago as Stored, never in a field, before the host 
   await type(labelled('API key'), 'sk-just-saved');
   await click(button('Connect', sheet()!));
   await click(button('Done', sheet()!));
-  expect(row('openai').querySelector('.provider-summary')!.getAttribute('aria-expanded')).toBe(
-    'true',
-  );
+  // Added, it shows in the list, marked; its page has its key.
+  expect(paged('openai')).toBe(false);
+  expect(row('openai').hasAttribute('data-added')).toBe(true);
+  await openRow('openai');
   expect(row('openai').textContent).toContain('Stored');
   expect(container.innerHTML).not.toContain('sk-just-saved');
   for (const input of container.querySelectorAll('input'))

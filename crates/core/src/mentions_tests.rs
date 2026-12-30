@@ -263,6 +263,8 @@ fn peer_events_carry_the_items_and_threads_they_link_without_changing_the_event(
             delegate: false,
             review: false,
             pr_status: None,
+            watch_event: None,
+            mandatory: false,
         };
         store.conn.execute(
             "INSERT INTO peer_inbox(recipient,body) VALUES(?1,?2)",

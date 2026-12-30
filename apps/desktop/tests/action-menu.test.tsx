@@ -3,6 +3,7 @@ import { act, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ActionMenu, below, type MenuPlace } from '../src/ActionMenu';
+import { claimEscape, useEscape, useEscapeAbove } from '../src/hooks';
 import { Lightbox } from '../src/Lightbox';
 
 const ran: string[] = [];
@@ -60,6 +61,30 @@ const key = (key: string) =>
   act(async () => {
     document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
   });
+
+it('keeps the focus off another item when the focused one goes', async () => {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const show = (labels: string[]) =>
+    act(async () =>
+      root.render(
+        <ActionMenu
+          at={below(host)}
+          label="Actions"
+          actions={labels.map((label) => ({ label, run: () => ran.push(label) }))}
+          close={() => {}}
+        />,
+      ),
+    );
+  await show(['Open', 'Comment…', 'Move to Trash']);
+  await key('ArrowDown');
+  expect(document.activeElement?.textContent).toBe('Comment…');
+  await show(['Open', 'Move to Trash']);
+  await key('Enter');
+  expect(ran).toEqual([]);
+  await act(async () => root.unmount());
+});
 
 it('opens on its first item, moves with the arrow keys, and gives focus back on Escape', async () => {
   const host = document.createElement('div');
@@ -136,6 +161,45 @@ it('closes only itself on Escape inside a lightbox', async () => {
   expect(closed).toBe(1);
   await act(async () => root.unmount());
 });
+
+it.each([false, true])(
+  'takes Escape before the dialog it is open in, which has it before the one beneath (preserveSelection: %s)',
+  async (preserveSelection) => {
+    const closed: string[] = [];
+    function Above() {
+      useEscapeAbove(() => closed.push('above'));
+      return <Menu preserveSelection={preserveSelection} />;
+    }
+    function Beneath() {
+      useEscape(true, () => closed.push('beneath'));
+      return <Above />;
+    }
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<Beneath />));
+    const trigger = host.querySelector<HTMLButtonElement>('.trigger')!;
+    trigger.focus();
+    await act(async () => trigger.click());
+
+    await key('Escape');
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(closed).toEqual([]);
+    await key('Escape');
+    expect(closed).toEqual(['above']);
+    await act(async () => root.unmount());
+  },
+);
+
+// Chromium marks the press as composing; WebKit only gives it key code 229.
+it.each([{ isComposing: true }, { keyCode: 229 }])(
+  'leaves the Escape that drops a half-typed word to the input method (%o)',
+  (init) => {
+    const press = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true, ...init });
+    expect(claimEscape(press)).toBe(false);
+    expect(press.defaultPrevented).toBe(false);
+  },
+);
 
 it('exposes aria-activedescendant on keyboard nav when preserveSelection is set, consumes Enter/Space/Escape, and restores focus', async () => {
   HTMLDialogElement.prototype.showModal = function () {

@@ -3,8 +3,9 @@
 //! pair` cancels its code however Ctrl-C finds it, and says when the daemon
 //! did not confirm the cancellation; `phones enable` and `phones disable`
 //! fail when the daemon does not confirm the listener within their
-//! deadline, even when it holds its answer. A fake control socket answers,
-//! or holds, each call the commands make.
+//! deadline, even when it holds its answer, but wait for one that says it is
+//! still applying the change. A fake control socket answers, or holds, each
+//! call the commands make.
 #![allow(
     clippy::disallowed_methods,
     reason = "tests start the programs they test directly"
@@ -41,12 +42,12 @@ fn answer(mut stream: UnixStream, ok: Value) -> Result<()> {
 }
 
 /// Answers one status call on `stream`, accepted from a nonblocking
-/// listener, with a listener that is up: `false` when the command at the
+/// listener, with `now`: unless the command at the
 /// other end had already hung up. At its deadline the command abandons the
 /// call it has in flight and exits, as a real daemon sees a client hang up:
 /// before this end sets the connection up (macOS then refuses socket
 /// options on it, EINVAL), before it asks, or before the answer.
-fn answer_listening(mut stream: UnixStream) -> Result<bool> {
+fn answer_status(mut stream: UnixStream, now: &Value) -> Result<()> {
     use std::io::ErrorKind;
     let gone = |error: &std::io::Error| {
         matches!(
@@ -58,24 +59,65 @@ fn answer_listening(mut stream: UnixStream) -> Result<bool> {
         .set_nonblocking(false)
         .and_then(|()| stream.set_read_timeout(Some(WAIT)))
     {
-        Err(error) if gone(&error) || error.kind() == ErrorKind::InvalidInput => return Ok(false),
+        Err(error) if gone(&error) || error.kind() == ErrorKind::InvalidInput => return Ok(()),
         set => set?,
     }
     let mut line = String::new();
     match BufReader::new(stream.try_clone()?).read_line(&mut line) {
-        Ok(0) => return Ok(false),
-        Err(error) if gone(&error) => return Ok(false),
+        Ok(0) => return Ok(()),
+        Err(error) if gone(&error) => return Ok(()),
         read => {
             read?;
         }
     }
     let call: Value = serde_json::from_str(&line)?;
     ensure!(call["method"] == "phones", "{call}");
-    let reply = format!("{}\n", json!({"id": 1, "ok": status("listening")}));
+    let reply = format!("{}\n", json!({"id": 1, "ok": now}));
     match stream.write_all(reply.as_bytes()) {
-        Err(error) if gone(&error) => Ok(false),
-        written => written.map(|()| true).map_err(Into::into),
+        Err(error) if gone(&error) => Ok(()),
+        written => written.map_err(Into::into),
     }
+}
+
+/// Answers every status call with what `now` says so long after the first,
+/// until the command exits, which it must within `limit` seconds.
+fn answer_until_exit(
+    listener: &UnixListener,
+    mut child: Child,
+    limit: u64,
+    now: impl Fn(Duration) -> Value,
+) -> Result<Child> {
+    listener.set_nonblocking(true)?;
+    let started = std::time::Instant::now();
+    let mut first = None;
+    while child.try_wait()?.is_none() {
+        ensure!(
+            started.elapsed() < Duration::from_secs(limit),
+            "the command never gave up"
+        );
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let first = first.get_or_insert_with(std::time::Instant::now);
+                answer_status(stream, &now(first.elapsed()))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    // A connection it opened as it gave up is not the next command's.
+    while listener.accept().is_ok() {}
+    listener.set_nonblocking(false)?;
+    Ok(child)
+}
+
+/// A status as of a change that the daemon is still applying, or has applied.
+fn changing(applied: bool) -> Value {
+    let mut now = status("listening");
+    now["endpointRevision"] = json!(if applied { 2 } else { 1 });
+    now["wantedRevision"] = json!(2);
+    now
 }
 
 fn offer() -> Value {
@@ -238,44 +280,33 @@ fn the_commands_say_only_what_the_daemon_confirmed() -> Result<()> {
     );
     answer(saving, json!({}))?;
     // Every status it asks for says the listener is up, until it exits.
-    listener.set_nonblocking(true)?;
-    let started = std::time::Instant::now();
-    let mut child = child;
-    while child.try_wait()?.is_none() {
-        ensure!(
-            started.elapsed() < Duration::from_secs(20),
-            "disable never gave up"
-        );
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if !answer_listening(stream)? {
-                    // The command gave up; whether it gave up as it should
-                    // is checked below.
-                    break;
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    // A connection it opened as it gave up is not the next command's.
-    while listener.accept().is_ok() {}
-    listener.set_nonblocking(false)?;
+    let child = answer_until_exit(&listener, child, 20, |_| status("listening"))?;
     let error = finished(child)?;
     ensure!(
         error.contains("did not confirm") && error.contains("may still connect"),
         "disable with a listener still up fails: {error}"
     );
 
-    // `enable` whose status the daemon holds: the deadline still holds.
+    // The same from a daemon that was still at it for a moment: no longer.
+    let child = command(&["phones", "disable"])?;
+    let (_, reading) = next_call(&listener)?;
+    answer(reading, status("listening"))?;
+    let (_, saving) = next_call(&listener)?;
+    answer(saving, json!({}))?;
+    let applied = |after| changing(after > Duration::from_secs(1));
+    let error = finished(answer_until_exit(&listener, child, 20, applied)?)?;
+    ensure!(error.contains("may still connect"), "{error}");
+
+    // `enable` whose daemon says that it is still at the change, and then holds
+    // its answer: the deadline still holds.
     let child = command(&["phones", "enable", "--relays", "none"])?;
     let (call, saving) = next_call(&listener)?;
     ensure!(call["request"] == "act", "{call}");
     answer(saving, json!({}))?;
-    let (call, _held) = next_call(&listener)?;
+    let (call, reading) = next_call(&listener)?;
     ensure!(call["method"] == "phones", "{call}");
+    answer(reading, changing(false))?;
+    let (_, _held) = next_call(&listener)?;
     let started = std::time::Instant::now();
     let error = finished_within(child, Duration::from_secs(15))?;
     ensure!(
@@ -318,5 +349,20 @@ fn the_commands_say_only_what_the_daemon_confirmed() -> Result<()> {
         "a status that came after the deadline is not taken: {error}"
     );
     drop(writer);
+
+    // `enable` whose daemon says past that deadline that it is still at the
+    // change, as while phones hear of it: it waits, and confirms it.
+    let child = command(&["phones", "enable", "--relays", "none"])?;
+    let (call, saving) = next_call(&listener)?;
+    ensure!(call["request"] == "act", "{call}");
+    answer(saving, json!({}))?;
+    let applied = |after| changing(after > Duration::from_secs(11));
+    let child = answer_until_exit(&listener, child, 40, applied)?;
+    let output = child.wait_with_output()?;
+    ensure!(
+        output.status.success(),
+        "a change that took longer fails: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }

@@ -55,7 +55,7 @@
   color: var(--text);
   font-weight: 600;
 }
-.thread-notice button {
+.thread-notice button:not(.thread-alert-text *) {
   flex: none;
   padding: 3px 10px;
   white-space: nowrap;
@@ -177,11 +177,53 @@
   stroke: none;
 }
 
+/* An alert wraps rather than cut a word, and one of more than three lines scrolls. In a narrow
+   pane its buttons go below it. */
+.thread-alert-banner:not(.thread-alert-banner-multi) {
+  flex-wrap: wrap;
+  height: auto;
+  min-height: 36px;
+}
+.thread-alert-banner .thread-notice-text {
+  flex: 1 1 min(200px, calc(100% - 26px));
+  /* A line with a reference chip in it is a little taller. */
+  max-height: calc(3 * 1.45em + 4px);
+  overflow-y: auto;
+  line-height: 1.45;
+  text-wrap: pretty;
+  white-space: normal;
+}
+.thread-alert-text {
+  font-size: inherit;
+  line-height: inherit;
+}
+.thread-alert-text strong {
+  color: var(--text);
+  font-weight: 600;
+}
+/* On the strip's tint, code and the app's reference chips are as light as the text around them. */
+.markdown.thread-alert-text :is(code, .file-reference, .message-reference) {
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+.markdown.thread-alert-text .file-reference code {
+  padding: 0;
+  background: none;
+}
+.markdown.thread-alert-text a:not(.file-reference) {
+  color: inherit;
+}
+
 .thread-alert-actions {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
+  margin-left: auto;
 }
 
 .thread-alert-banner-multi {
@@ -210,7 +252,7 @@
 .thread-alert-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 10px;
   max-height: 180px;
   margin: 0;
   padding: 6px 0 0;
@@ -221,18 +263,22 @@
 
 .thread-alert-row {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
   min-width: 0;
 }
 
 .thread-alert-row-text {
-  flex: 1;
+  flex: 1 1 min(200px, 100%);
   min-width: 0;
-  overflow: hidden;
   color: var(--text);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+/* A block, so a right-to-left alert starts at the right. */
+.thread-alert-row-text .thread-alert-text {
+  display: block;
 }
 
 .thread-freshness .status-dot {

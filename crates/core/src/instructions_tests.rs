@@ -96,7 +96,7 @@ fn instructions_file_is_read_on_each_call_mirrored_as_text_and_fails_loudly_when
             .unwrap_err();
         assert!(format!("{error:#}").contains("changed"), "{error:#}");
     }
-    let refused = store
+    let stale_orders = store
         .update_instructions(
             &id,
             "Captain rules v2",
@@ -106,9 +106,10 @@ fn instructions_file_is_read_on_each_call_mirrored_as_text_and_fails_loudly_when
         )
         .unwrap_err();
     assert!(
-        format!("{refused:#}").contains("roles/captain.md"),
-        "{refused:#}"
+        format!("{stale_orders:#}").contains("changed"),
+        "with a file set, previous is the standing orders, not the file's text: {stale_orders:#}"
     );
+    assert_eq!(store.thread(&id)?.instructions, "Captain rules v2");
 
     fs_err::remove_file(&commission)?;
     let error = read(&store.thread(&id)?).unwrap_err();
@@ -146,6 +147,73 @@ fn instructions_file_is_read_on_each_call_mirrored_as_text_and_fails_loudly_when
     drop(store);
     let store = Store::open(root.path())?;
     assert!(store.thread(&id)?.instructions_file.is_none());
+    Ok(())
+}
+
+#[test]
+fn standing_orders_are_kept_beside_the_file_and_join_the_text_when_the_file_is_cleared()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let repo = root.path().join("repo");
+    let mut store = Store::open(root.path())?;
+    let id = repository_thread(&mut store, &repo)?;
+    let commission = repo.join("roles/captain.md");
+    fs_err::create_dir_all(commission.parent().unwrap())?;
+    fs_err::write(&commission, "Captain rules v1\n")?;
+    let file = Some("roles/captain.md");
+    store.update_instructions(&id, "", None, None, file)?;
+
+    let thread = store.update_instructions(&id, "", file, Some("Order A"), None)?;
+    assert_eq!(thread.standing_orders, "Order A");
+    assert_eq!(
+        thread.instructions, "Captain rules v1\n",
+        "the mirror is the file alone"
+    );
+    assert_eq!(thread.instructions_file.as_deref(), file);
+    assert_eq!(
+        crate::instructions::composed(&read(&thread)?, &thread.standing_orders),
+        "Captain rules v1\n\n# Standing orders\n\nOrder A"
+    );
+    let own = store.read_thread(
+        &id,
+        crate::records::ReadThread {
+            id: None,
+            view: None,
+            before: None,
+        },
+    )?;
+    assert_eq!(own["thread"]["standingOrders"], "Order A");
+
+    for (previous, previous_file) in [("", file), ("Order A", None)] {
+        let stale = store
+            .update_instructions(&id, previous, previous_file, Some("Lost"), None)
+            .unwrap_err();
+        assert!(format!("{stale:#}").contains("changed"), "{stale:#}");
+    }
+    let missing = store
+        .update_instructions(&id, "Order A", file, None, None)
+        .unwrap_err();
+    assert!(
+        format!("{missing:#}").contains("instructions"),
+        "{missing:#}"
+    );
+
+    store.update_instructions(&id, "Order A", file, Some("Order B"), None)?;
+    fs_err::write(&commission, "Captain rules v2")?;
+    let thread = store.thread(&id)?;
+    assert_eq!(
+        crate::instructions::composed(&read(&thread)?, &thread.standing_orders),
+        "Captain rules v2\n\n# Standing orders\n\nOrder B"
+    );
+
+    let thread = store.update_instructions(&id, "Captain rules v1\n", file, None, Some(""))?;
+    assert!(thread.instructions_file.is_none());
+    assert!(thread.standing_orders.is_empty());
+    assert_eq!(
+        thread.instructions, "Captain rules v1\n\n# Standing orders\n\nOrder B",
+        "clearing the file keeps the orders in the text"
+    );
+    assert_eq!(crate::instructions::composed("Rules", "  \n"), "Rules");
     Ok(())
 }
 
@@ -327,5 +395,71 @@ fn instructions_file_rejects_river_pilot_config_data_and_credential_directories(
         }
         assert!(store.thread(&id)?.instructions_file.is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn instructions_file_and_text_refuse_above_project_doc_cap() -> Result<()> {
+    let limit = river_pilot_harness::context::PROJECT_DOC_MAX_BYTES;
+    let root = tempfile::tempdir()?;
+    let repo = root.path().join("repo");
+    let mut store = Store::open(root.path())?;
+    let id = repository_thread(&mut store, &repo)?;
+
+    let exact = "a".repeat(limit);
+    let oversized = "a".repeat(limit + 1);
+    let file = repo.join("roles/huge.md");
+    fs_err::create_dir_all(file.parent().unwrap())?;
+    fs_err::write(&file, &oversized)?;
+
+    let err = store
+        .update_instructions(&id, "", None, None, Some("roles/huge.md"))
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("roles/huge.md"), "{msg}");
+    assert!(msg.contains(&file.display().to_string()), "{msg}");
+    assert!(msg.contains(&limit.to_string()), "{msg}");
+    assert!(store.thread(&id)?.instructions_file.is_none());
+
+    fs_err::write(&file, &exact)?;
+    let thread = store.update_instructions(&id, "", None, None, Some("roles/huge.md"))?;
+    assert_eq!(thread.instructions.len(), limit);
+
+    // Growing the attached file past the cap is refused on strict read (used for
+    // new attachments), while read_capped (used on live/upgraded threads) truncates
+    // cleanly with a visible note naming the file and limit.
+    fs_err::write(&file, &oversized)?;
+    let err = read(&thread).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("roles/huge.md"), "{msg}");
+    assert!(msg.contains(&file.display().to_string()), "{msg}");
+    assert!(msg.contains(&limit.to_string()), "{msg}");
+    let capped = crate::instructions::read_capped(&thread, "roles/huge.md")?;
+    assert!(capped.starts_with(&exact));
+    assert!(
+        capped.contains("roles/huge.md")
+            && capped.contains("truncated")
+            && capped.contains(&limit.to_string()),
+        "{capped}"
+    );
+
+    // Clearing the file returns to text instructions without being trapped by the file error.
+    let cleared =
+        store.update_instructions(&id, &exact, Some("roles/huge.md"), Some(""), Some(""))?;
+    assert!(cleared.instructions_file.is_none());
+    assert!(cleared.instructions.is_empty());
+
+    // Direct text instructions via update_instructions and patch also enforce the 32 KiB cap.
+    let err = store
+        .update_instructions(&id, "", None, Some(&oversized), None)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains(&limit.to_string()), "{err:#}");
+    let err = store
+        .patch(json!({"id": id, "instructions": oversized}))
+        .unwrap_err();
+    assert!(format!("{err:#}").contains(&limit.to_string()), "{err:#}");
+
+    let saved = store.update_instructions(&id, "", None, Some(&exact), None)?;
+    assert_eq!(saved.instructions.len(), limit);
     Ok(())
 }

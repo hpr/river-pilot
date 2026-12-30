@@ -15,6 +15,7 @@ use tokio::{io::AsyncWriteExt, sync::mpsc, time::Instant};
 
 use crate::{
     SharedBackoff,
+    backoff::{BusyScope, Gate, RateLimitRecord},
     responses::{
         MAX_BACKOFF, RequestError, Retry, RetryPolicy, StreamEvent, outage_wait, reachable,
         retry_mark, service_error, with_retries_with,
@@ -337,7 +338,7 @@ async fn a_sign_in_refreshed_mid_probe_does_not_end_the_outage() {
     let url = format!("http://{addr}/v1/responses");
     let shared = Arc::new(SharedBackoff::new());
     let base = Duration::from_millis(10);
-    let _ = shared.record_outage("m", 0, None, base, "HTTP 503".into(), None);
+    let _ = shared.record_outage("m", 0, Instant::now(), None, base, "HTTP 503".into(), None);
     let policy = RetryPolicy {
         base_delay: base,
         ..policy(Duration::from_secs(60))
@@ -402,6 +403,106 @@ async fn a_probe_answered_ends_the_wait_for_every_thread_at_once() {
     assert!(spread < Duration::from_secs(25), "{spread:?}");
 }
 
+/// A connect that times out after another thread's request was answered says
+/// nothing about now: it neither opens an outage nor holds the others back.
+/// The answer counts even when its try fails in the same poll as its headers.
+#[tokio::test(start_paused = true)]
+async fn a_connect_timeout_older_than_another_answer_holds_back_no_one() {
+    for cut in [false, true] {
+        let shared = Arc::new(SharedBackoff::new());
+        let policy = policy(Duration::from_secs(30 * 60));
+        let hung = tokio::spawn({
+            let (shared, policy) = (shared.clone(), policy.clone());
+            async move {
+                let tries = AtomicU32::new(0);
+                with_retries_with(&policy, None, Some(&shared), None, "m", |_| {
+                    let first = tries.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move {
+                        if first {
+                            tokio::time::sleep(Duration::from_secs(20)).await;
+                            return Err(RequestError::Unreachable {
+                                message: "connect timed out".into(),
+                                base_url: BASE.into(),
+                                after: None,
+                                unavailable: false,
+                            });
+                        }
+                        Ok(())
+                    }
+                })
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let answered: anyhow::Result<()> =
+            with_retries_with(&policy, None, Some(&shared), None, "m", |_| async move {
+                crate::responses::observe_answer(StatusCode::OK);
+                if cut {
+                    return Err(RequestError::Terminal("stream cut".into()));
+                }
+                Ok(())
+            })
+            .await;
+        assert_eq!(answered.is_err(), cut);
+        let generation = shared.generation();
+        tokio::time::sleep(Duration::from_millis(19_001)).await;
+        assert_eq!(shared.generation(), generation, "cut: {cut}");
+        assert!(matches!(shared.begin("m"), (Gate::Proceed { .. }, None)));
+        hung.await.unwrap().unwrap();
+    }
+}
+
+/// `2xx` headers let the callers waiting out a model's rate limit go at
+/// once, while the answer is still streaming.
+#[tokio::test(start_paused = true)]
+async fn two_hundred_headers_free_a_busy_models_callers_while_the_answer_streams() {
+    let shared = Arc::new(SharedBackoff::new());
+    let RateLimitRecord::Wait { delay, .. } = shared.record_rate_limit(
+        "m",
+        0,
+        None,
+        Duration::from_millis(500),
+        BusyScope::Account,
+        "HTTP 429".into(),
+    ) else {
+        panic!("expected Wait");
+    };
+    tokio::time::sleep(delay + Duration::from_millis(1)).await;
+    let (headers_tx, headers_rx) = tokio::sync::oneshot::channel();
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let streaming = tokio::spawn({
+        let (shared, finish) = (shared.clone(), finish.clone());
+        async move {
+            let mut headers_tx = Some(headers_tx);
+            with_retries_with(
+                &policy(Duration::from_secs(60)),
+                None,
+                Some(&shared),
+                None,
+                "m",
+                |_| {
+                    let (headers_tx, finish) = (headers_tx.take(), finish.clone());
+                    async move {
+                        crate::responses::observe_answer(StatusCode::OK);
+                        if let Some(headers_tx) = headers_tx {
+                            let _ = headers_tx.send(());
+                        }
+                        finish.notified().await;
+                        Ok::<(), RequestError>(())
+                    }
+                },
+            )
+            .await
+        }
+    });
+    headers_rx.await.unwrap();
+    for _ in 0..3 {
+        assert!(matches!(shared.before_attempt("m"), Gate::Proceed { .. }));
+    }
+    finish.notify_one();
+    streaming.await.unwrap().unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_retries_of_an_outage_say_so() {
     // A 503, then a rate limit, then a server error, then an answer.
@@ -437,6 +538,7 @@ async fn a_connection_check_neither_waits_on_an_outage_nor_marks_its_tries() {
     let _ = shared.record_outage(
         "m",
         0,
+        Instant::now(),
         None,
         Duration::from_secs(30),
         "HTTP 503".into(),
@@ -467,6 +569,7 @@ async fn a_connection_check_neither_waits_on_an_outage_nor_marks_its_tries() {
     let _ = shared.record_outage(
         "m",
         0,
+        Instant::now(),
         Some(Duration::from_secs(60)),
         Duration::from_millis(500),
         "HTTP 503".into(),
@@ -589,6 +692,7 @@ async fn no_try_goes_out_before_a_servers_deadline() {
     let _ = shared.record_outage(
         "m",
         0,
+        Instant::now(),
         after,
         Duration::from_millis(500),
         "HTTP 503".into(),
@@ -805,6 +909,7 @@ async fn a_probe_answered_late_keeps_a_newer_failures_deadline() {
     let _ = shared.record_outage(
         "m",
         0,
+        Instant::now(),
         None,
         Duration::from_millis(1),
         "HTTP 503".into(),
@@ -819,6 +924,7 @@ async fn a_probe_answered_late_keeps_a_newer_failures_deadline() {
     let _ = shared.record_outage(
         "m",
         generation.wrapping_sub(1),
+        Instant::now(),
         Some(Duration::from_secs(120)),
         Duration::from_millis(500),
         "HTTP 503".into(),

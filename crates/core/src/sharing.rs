@@ -15,7 +15,8 @@
 //! its provider is removed, and pass on nothing older. An account not signed
 //! in, or a service that does not answer, answers with an error or with
 //! anything but a state, shows nothing, quietly; one that no longer offers
-//! sharing while it is on still lets the user turn it off.
+//! sharing while it is on still lets the user turn it off, and one that says
+//! where sharing stands (`notice`) is shown saying it, offered or not.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -51,7 +52,7 @@ pub struct Sharing {
 }
 
 /// One signed-in account's data sharing, as the service answered it. The
-/// window shows it while it is offered, or on.
+/// window shows it while it is offered, on, or has a `notice`.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Offer {
@@ -102,6 +103,13 @@ pub struct Offer {
     /// its models; none while the service promotes nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub promotion: Option<Promotion>,
+    /// Where the account's sharing stands, in the service's words, such as
+    /// that its plan records nothing, or that upgrading turned sharing off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// Whether a plan upgrade turned sharing off, and the user has not
+    /// answered since. False from a service from before it said so.
+    pub stopped_on_upgrade: bool,
 }
 
 /// An offer a service promotes with its data sharing, worded and limited by
@@ -143,6 +151,16 @@ struct Answer {
     policy_url: Option<String>,
     #[serde(default)]
     offer: Option<Promotion>,
+    #[serde(
+        default,
+        deserialize_with = "crate::provider_billing_controls::lenient"
+    )]
+    notice: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::provider_billing_controls::lenient"
+    )]
+    stopped_on_upgrade: Option<bool>,
 }
 
 /// The newest state seen of each account's data sharing, by account, kept
@@ -412,6 +430,8 @@ pub(crate) async fn set_in(
         )
     };
     if status.is_success() {
+        // The answer can change the terms the account's models are offered on.
+        crate::config::forget_listings(core, account);
         // The service holds the answer: a note that cannot be written here
         // only means the window may ask again, which the status bar says.
         if let Err(error) = mark_asked(&core.state.root, account, source.sign_in) {
@@ -421,6 +441,12 @@ pub(crate) async fn set_in(
                 &format!("Could not note the data-sharing answer here: {error:#}"),
             );
         }
+        // Every window, a linked host's too, lists the models and reads the
+        // sharing again, now that the answer is noted.
+        let _ = core.emit(
+            "river-pilot-sign-in",
+            json!({"account": account, "signIn": source.sign_in, "ready": true}),
+        );
         // The service's answer when it is the state, else the state read
         // again.
         let offer = match offer(source, &text) {
@@ -582,6 +608,11 @@ fn offer(source: &Source<'_>, text: &str) -> Option<Offer> {
         promotion: answer
             .offer
             .filter(|promotion| !promotion.title.trim().is_empty() && !promotion.models.is_empty()),
+        notice: answer
+            .notice
+            .as_deref()
+            .and_then(crate::provider_billing::sanitize_text),
+        stopped_on_upgrade: answer.stopped_on_upgrade.unwrap_or(false),
     })
 }
 

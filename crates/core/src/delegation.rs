@@ -318,6 +318,14 @@ pub struct PeerEvent {
     /// kept apart from the sender's words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_status: Option<String>,
+    /// The watch event kind that produced this digest, for receiver-side
+    /// filtering when a watched thread lives on a mixed-version host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_event: Option<WatchEvent>,
+    /// Mandatory delivery to an active request caller (such as a `stalled`
+    /// digest) that receiver-side watch filters must never drop.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mandatory: bool,
 }
 
 /// How many of the store's newest requests `waiting` looks through for
@@ -584,6 +592,8 @@ impl Store {
             delegate: !review && self.thread(from).is_ok_and(|sender| sender.delegate),
             review,
             pr_status: self.pr_report(from, text),
+            watch_event: None,
+            mandatory: false,
         };
         self.insert_peer_event(recipient, from, &event)?;
         Ok(event)
@@ -684,6 +694,8 @@ impl Store {
             delegate: false,
             review: false,
             pr_status: None,
+            watch_event: None,
+            mandatory: false,
         };
         let takes = self.writable(from).and_then(|()| {
             let sender = self.thread(from)?;
@@ -763,6 +775,8 @@ impl Store {
                 delegate: false,
                 review: false,
                 pr_status: None,
+                watch_event: None,
+                mandatory: false,
             })
             .collect())
     }
@@ -844,31 +858,34 @@ impl Store {
     }
 
     pub fn family(&self, owner: &str) -> Result<HashSet<String>> {
-        let threads = self.threads()?;
-        let mut family = HashSet::from([owner.to_owned()]);
-        loop {
-            let before = family.len();
-            for thread in &threads {
-                if thread
-                    .parent
-                    .as_ref()
-                    .is_some_and(|parent| family.contains(parent))
-                {
-                    family.insert(thread.id.clone());
+        self.with_threads(|threads| {
+            let mut family = HashSet::from([owner.to_owned()]);
+            loop {
+                let before = family.len();
+                for thread in threads {
+                    if thread
+                        .parent
+                        .as_ref()
+                        .is_some_and(|parent| family.contains(parent))
+                    {
+                        family.insert(thread.id.clone());
+                    }
+                }
+                if family.len() == before {
+                    return family;
                 }
             }
-            if family.len() == before {
-                return Ok(family);
-            }
-        }
+        })
     }
 
     pub fn unresolved_children(&self, owner: &str) -> Result<bool> {
-        Ok(self.threads()?.iter().any(|thread| {
-            thread.parent.as_deref() == Some(owner)
-                && thread.delegated()
-                && thread.delegation != Some(Delegation::Finished)
-        }))
+        self.with_threads(|threads| {
+            threads.iter().any(|thread| {
+                thread.parent.as_deref() == Some(owner)
+                    && thread.delegated()
+                    && thread.delegation != Some(Delegation::Finished)
+            })
+        })
     }
 
     pub fn pending_reviews(&self, owner: &str) -> Result<Vec<String>> {
@@ -882,12 +899,18 @@ impl Store {
     /// The results awaiting `owner`'s review, each named with its delivery:
     /// the same child with a new result is a new review, not an ignored one.
     pub fn pending_review_keys(&self, owner: &str) -> Result<Vec<PendingReview>> {
+        let awaiting: Vec<Thread> = self.with_threads(|threads| {
+            threads
+                .iter()
+                .filter(|thread| {
+                    thread.parent.as_deref() == Some(owner) && thread.awaiting_review()
+                })
+                .cloned()
+                .collect()
+        })?;
         let mut reviews = Vec::new();
-        for thread in self.threads()? {
-            if thread.parent.as_deref() == Some(owner)
-                && thread.awaiting_review()
-                && self.child_settled(&thread)?
-            {
+        for thread in awaiting {
+            if self.child_settled(&thread)? {
                 reviews.push(PendingReview {
                     thread: thread.id,
                     delivery: thread.delivery,
@@ -960,15 +983,17 @@ impl Store {
             return Ok(thread);
         }
         let family = self.family(child)?;
-        let members: Vec<Thread> = self
-            .threads()?
-            .into_iter()
-            .filter(|member| {
-                member.id != child
-                    && family.contains(&member.id)
-                    && member.placement != Placement::Retired
-            })
-            .collect();
+        let members: Vec<Thread> = self.with_threads(|threads| {
+            threads
+                .iter()
+                .filter(|member| {
+                    member.id != child
+                        && family.contains(&member.id)
+                        && member.placement != Placement::Retired
+                })
+                .cloned()
+                .collect()
+        })?;
         for member in &members {
             keeps_pin(member, owner.placement, member.warp.as_deref())?;
         }
@@ -1428,10 +1453,40 @@ impl Store {
         })
     }
 
+    /// Whether what thread `id` writes now is background work: recorded with
+    /// `display: background`, which every client folds into the turn's work,
+    /// and never the reply to a human request, so no Answers count holds it.
+    /// The user turned on `backgroundReplies.fold`, the thread is persistent
+    /// (its idle never alerts; `notify_user` is how it reaches the user), and
+    /// no input from the user reached its session since its last turn ended
+    /// (`Thread::background_turn`). Read on every streamed assistant item,
+    /// so it reads two fields rather than the thread.
+    pub(crate) fn folds_reply(&self, id: &str) -> Result<bool> {
+        if !self.background_replies.fold {
+            return Ok(false);
+        }
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT json_type(body,'$.persistent') IS 'object' AND json_extract(body,'$.backgroundTurn') IS 1 FROM threads WHERE id=?1",
+            )?
+            .query_row([id], |row| row.get(0))
+            .optional()
+            .context("Reading whether a thread's turn is background")?
+            .unwrap_or(false))
+    }
+
     /// Sets a `reply` event's `human` flag, and `to` when the active request
-    /// it answers came from another thread.
+    /// it answers came from another thread. A reply `folds_reply` folds is
+    /// `folded` and never a human one, whoever the request it continues came
+    /// from: unless it goes back to a thread caller, it is not the request's
+    /// reply either (`write_event`).
     pub(crate) fn address_reply(&self, id: &str, event: &mut Value) -> Result<()> {
-        event["human"] = json!(self.human_recipient(id)?);
+        let folded = self.folds_reply(id)?;
+        event["human"] = json!(self.human_recipient(id)? && !folded);
+        if folded {
+            event["folded"] = json!(true);
+        }
         let answered = rows(
             &self.conn,
             "SELECT body FROM requests WHERE thread_id=?1 AND id=(SELECT json_extract(body,'$.requestId') FROM threads WHERE id=?1) AND json_extract(body,'$.state')='active' AND json_extract(body,'$.inputId')=?2",
@@ -1753,6 +1808,8 @@ impl Store {
                             delegate: thread.delegate,
                             review: false,
                             pr_status: pr_status.clone().filter(|_| index + 1 == chunks.len()),
+                            watch_event: None,
+                            mandatory: false,
                         };
                         insert_peer(conn, &self.host, &recipient, &event)?;
                     }
@@ -2393,12 +2450,6 @@ impl Store {
         self.cancel_external_team_requests_matching(Some("shareId"), share_id)
     }
 
-    /// Cancels all unsettled AND resumable interrupted `Caller::ExternalTeam`
-    /// requests submitted by `peer_id`.
-    pub fn cancel_external_team_requests_for_peer(&mut self, peer_id: &str) -> Result<usize> {
-        self.cancel_external_team_requests_matching(Some("peerId"), peer_id)
-    }
-
     fn cancel_external_team_requests_matching(
         &mut self,
         field: Option<&'static str>,
@@ -2408,10 +2459,6 @@ impl Store {
             Some("shareId") => (
                 "json_extract(body,'$.caller.shareId')=?1",
                 "json_extract(body,'$.externalTeamCaller.shareId')=?1",
-            ),
-            Some("peerId") => (
-                "json_extract(body,'$.caller.peerId')=?1",
-                "json_extract(body,'$.externalTeamCaller.peerId')=?1",
             ),
             _ => (
                 "thread_id=?1",
@@ -2599,6 +2646,8 @@ impl Store {
                 delegate: false,
                 review: false,
                 pr_status: None,
+                watch_event: None,
+                mandatory: false,
             };
             insert_peer(&tx, &self.host, caller, &event)?;
         }
@@ -2637,6 +2686,8 @@ impl Store {
                 delegate: false,
                 review: false,
                 pr_status: None,
+                watch_event: None,
+                mandatory: false,
             };
             let tx = self.conn.transaction()?;
             tx.execute(
@@ -2803,6 +2854,8 @@ fn settlement_event(from: &str, request: &str, kind: PeerKind, text: &str, at: &
         delegate: false,
         review: false,
         pr_status: None,
+        watch_event: None,
+        mandatory: false,
     }
 }
 
@@ -2934,6 +2987,8 @@ pub enum WatchOp {
         scope: WatchScope,
         /// scope=thread: the thread ID. scope=warp: the warp id or name, or omit for this thread's warp. scope=all: ignored.
         target: Option<String>,
+        /// The digests to receive. Omit for all of them. Subscribing again replaces the list.
+        events: Option<Vec<WatchEvent>>,
     },
     Unsubscribe {
         scope: WatchScope,
@@ -2943,12 +2998,97 @@ pub enum WatchOp {
     List,
 }
 
+/// What a digest reports, as a subscription's `events` names it.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchEvent {
+    Replied,
+    Waiting,
+    Failed,
+    Disconnected,
+    Killed,
+    Delegating,
+    Retired,
+    Notified,
+    Pr,
+    Created,
+    Joined,
+    Stalled,
+}
+
+impl WatchEvent {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Replied => "replied",
+            Self::Waiting => "waiting",
+            Self::Failed => "failed",
+            Self::Disconnected => "disconnected",
+            Self::Killed => "killed",
+            Self::Delegating => "delegating",
+            Self::Retired => "retired",
+            Self::Notified => "notified",
+            Self::Pr => "pr",
+            Self::Created => "created",
+            Self::Joined => "joined",
+            Self::Stalled => "stalled",
+        }
+    }
+
+    /// Infers the event kind from a digest formatted by an older host that did
+    /// not populate `PeerEvent::watch_event`.
+    pub(crate) fn from_digest_text(text: &str, sender_id: &str) -> Option<Self> {
+        if text.starts_with("Model gateway") {
+            return Some(Self::Disconnected);
+        }
+        let after_header = if !sender_id.is_empty() {
+            let (_, after_id) = text.split_once(&format!("({sender_id}"))?;
+            if let Some(rest) = after_id.strip_prefix(") ") {
+                rest
+            } else {
+                after_id.strip_prefix(", warp \"")?.split_once("\") ")?.1
+            }
+        } else {
+            text.split_once(") ")?.1
+        };
+        if after_header.starts_with("replied") {
+            Some(Self::Replied)
+        } else if after_header.starts_with("is waiting for input") {
+            Some(Self::Waiting)
+        } else if after_header.starts_with("failed") {
+            Some(Self::Failed)
+        } else if after_header.starts_with("disconnected") {
+            Some(Self::Disconnected)
+        } else if after_header.starts_with("was killed") {
+            Some(Self::Killed)
+        } else if after_header.starts_with("is delegating") {
+            Some(Self::Delegating)
+        } else if after_header.starts_with("retired") {
+            Some(Self::Retired)
+        } else if after_header.starts_with("notified the user") {
+            Some(Self::Notified)
+        } else if after_header.starts_with("PR #") {
+            Some(Self::Pr)
+        } else if after_header.starts_with("created in ") {
+            Some(Self::Created)
+        } else if after_header.starts_with("joined the warp") {
+            Some(Self::Joined)
+        } else if after_header.starts_with("stalled:") {
+            Some(Self::Stalled)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Watch {
     pub subscriber: String,
     pub scope: WatchScope,
     pub target: String,
+    /// The digests this watch receives; `None` is all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<WatchEvent>>,
 }
 
 /// What a watched thread just did, as a digest names it.
@@ -2974,6 +3114,23 @@ pub enum Settled {
 }
 
 impl Settled {
+    fn event(&self) -> WatchEvent {
+        match self {
+            Self::Replied => WatchEvent::Replied,
+            Self::Waiting => WatchEvent::Waiting,
+            Self::Failed => WatchEvent::Failed,
+            Self::Disconnected => WatchEvent::Disconnected,
+            Self::Killed => WatchEvent::Killed,
+            Self::Delegating => WatchEvent::Delegating,
+            Self::Retired => WatchEvent::Retired,
+            Self::Notified(_) => WatchEvent::Notified,
+            Self::Pr { .. } => WatchEvent::Pr,
+            Self::Created => WatchEvent::Created,
+            Self::Joined => WatchEvent::Joined,
+            Self::Stalled => WatchEvent::Stalled,
+        }
+    }
+
     fn label(&self, thread: &Thread) -> String {
         match self {
             Self::Replied => "replied".to_owned(),
@@ -3002,7 +3159,11 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS watches(subscriber TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, scope TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(subscriber,scope,target));
             CREATE TABLE IF NOT EXISTS watch_sent(subscriber TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, scope TEXT NOT NULL, target TEXT NOT NULL, host TEXT NOT NULL, PRIMARY KEY(subscriber,scope,target,host));",
         )?;
-        Ok(())
+        match conn.execute_batch("ALTER TABLE watches ADD COLUMN events TEXT") {
+            Ok(()) => Ok(()),
+            Err(err) if err.to_string().contains("duplicate column") => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn watch_target(
@@ -3033,25 +3194,48 @@ impl Store {
         })
     }
 
+    /// Watches every digest of the target.
     pub fn subscribe(
         &mut self,
         subscriber: &str,
         scope: WatchScope,
         target: Option<&str>,
     ) -> Result<Watch> {
+        self.subscribe_to(subscriber, scope, target, None)
+    }
+
+    /// Watches the target's digests named in `events`, or all of them for
+    /// `None`, replacing the list an earlier subscription set.
+    pub fn subscribe_to(
+        &mut self,
+        subscriber: &str,
+        scope: WatchScope,
+        target: Option<&str>,
+        events: Option<Vec<WatchEvent>>,
+    ) -> Result<Watch> {
         self.writable(subscriber)?;
         if self.thread(subscriber)?.placement == Placement::Retired {
             bail!("A retired thread cannot watch");
         }
+        if events.as_ref().is_some_and(Vec::is_empty) {
+            bail!("events names no digest; omit it to receive all of them, or unsubscribe");
+        }
         let target = self.watch_target(subscriber, scope, target)?;
         self.conn.execute(
-            "INSERT OR IGNORE INTO watches(subscriber,scope,target) VALUES(?1,?2,?3)",
-            params![subscriber, scope_name(scope), target],
+            "INSERT INTO watches(subscriber,scope,target,events) VALUES(?1,?2,?3,?4)
+                ON CONFLICT(subscriber,scope,target) DO UPDATE SET events=excluded.events",
+            params![
+                subscriber,
+                scope_name(scope),
+                target,
+                events_column(events.as_deref())?
+            ],
         )?;
         Ok(Watch {
             subscriber: subscriber.to_owned(),
             scope,
             target,
+            events,
         })
     }
 
@@ -3074,7 +3258,7 @@ impl Store {
     pub fn watches(&self, subscriber: &str) -> Result<Vec<Watch>> {
         rows(
             &self.conn,
-            "SELECT json_object('subscriber',subscriber,'scope',scope,'target',target) FROM watches WHERE subscriber=?1 ORDER BY scope,target",
+"SELECT json_patch(json_object('subscriber',subscriber,'scope',scope,'target',target),json_object('events',json(events))) FROM watches WHERE subscriber=?1 ORDER BY scope,target",
             [subscriber],
         )?
         .into_iter()
@@ -3084,6 +3268,112 @@ impl Store {
 
     /// Unretired threads watching `id`, other than `id` itself.
     pub fn watchers(&self, id: &str) -> Result<Vec<String>> {
+        self.watchers_matching(id, None)
+    }
+
+    /// The watchers of `id` with a watch that receives `event`.
+    /// Returns `true` when `subscriber` has at least one local watch covering
+    /// `sender_id` (or its warp / `all`) whose `events` filter allows `event`,
+    /// or when `subscriber` holds no matching local watch rows at all. Drops
+    /// filtered-out digests sent by older hosts that ignored `Watch::events`.
+    /// Evaluates a legacy aggregate gateway outage/recovery digest against ONLY
+    /// the threads actually named in the digest (the primary `sender_id` plus
+    /// every parenthesized thread ID listed in `text`), matching their thread,
+    /// warp, or `all` subscriptions without admitting unrelated watches.
+    pub(crate) fn watch_allows_gateway_digest(
+        &self,
+        subscriber: &str,
+        sender_id: &str,
+        text: &str,
+        event: WatchEvent,
+    ) -> Result<bool> {
+        let mut affected: Vec<&str> = Vec::new();
+        if !sender_id.is_empty() {
+            affected.push(sender_id);
+        }
+        // Extract thread IDs from `(<id>)` or `(<id>, ...)` listings and bare UUID tokens.
+        for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+            if token.len() == 36 && Uuid::parse_str(token).is_ok() && !affected.contains(&token) {
+                affected.push(token);
+            }
+        }
+        if affected.is_empty() {
+            return Ok(true);
+        }
+        let mut matched_any_subscription = false;
+        for id in affected {
+            let warp = self
+                .thread(id)
+                .ok()
+                .and_then(|t| t.warp)
+                .unwrap_or_default();
+            let has_sub: bool = self.conn.query_row(
+                "SELECT EXISTS(                    SELECT 1 FROM watches                    WHERE subscriber=?1                      AND ((scope='thread' AND target=?2)                        OR (scope='warp' AND target=?3 AND ?3!='')                        OR scope='all')                )",
+                params![subscriber, id, warp],
+                |row| row.get(0),
+            )?;
+            if !has_sub {
+                continue;
+            }
+            matched_any_subscription = true;
+            let allowed: bool = self.conn.query_row(
+                "SELECT EXISTS(                    SELECT 1 FROM watches                    WHERE subscriber=?1                      AND ((scope='thread' AND target=?2)                        OR (scope='warp' AND target=?3 AND ?3!='')                        OR scope='all')                      AND (events IS NULL OR EXISTS(SELECT 1 FROM json_each(events) WHERE value=?4))                )",
+                params![subscriber, id, warp, event.name()],
+                |row| row.get(0),
+            )?;
+            if allowed {
+                return Ok(true);
+            }
+        }
+        Ok(!matched_any_subscription)
+    }
+
+    pub(crate) fn watch_allows_digest(
+        &self,
+        subscriber: &str,
+        sender_id: &str,
+        event: WatchEvent,
+    ) -> Result<bool> {
+        let warp = self
+            .thread(sender_id)
+            .ok()
+            .and_then(|t| t.warp)
+            .unwrap_or_default();
+        let has_any: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM watches
+                WHERE subscriber=?1
+                  AND ((scope='thread' AND target=?2)
+                    OR (scope='warp' AND target=?3 AND ?3!='')
+                    OR scope='all')
+            )",
+            params![subscriber, sender_id, warp],
+            |row| row.get(0),
+        )?;
+        if !has_any {
+            return Ok(true);
+        }
+        self.conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM watches
+                    WHERE subscriber=?1
+                      AND ((scope='thread' AND target=?2)
+                        OR (scope='warp' AND target=?3 AND ?3!='')
+                        OR scope='all')
+                      AND (events IS NULL OR EXISTS(SELECT 1 FROM json_each(events) WHERE value=?4))
+                )",
+                params![subscriber, sender_id, warp, event.name()],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn watchers_of(&self, id: &str, event: WatchEvent) -> Result<Vec<String>> {
+        self.watchers_matching(id, Some(event))
+    }
+
+    fn watchers_matching(&self, id: &str, event: Option<WatchEvent>) -> Result<Vec<String>> {
         let warp = self.thread(id)?.warp;
         Ok(rows(
             &self.conn,
@@ -3091,23 +3381,33 @@ impl Store {
                 WHERE w.subscriber!=?1 AND json_extract(t.body,'$.placement')!='retired'
                 AND json_extract(t.body,'$.deleted') IS NOT 1
                 AND ((w.scope='thread' AND w.target=?1) OR (w.scope='warp' AND w.target=?2) OR w.scope='all')
+                AND (?3 IS NULL OR w.events IS NULL OR EXISTS(SELECT 1 FROM json_each(w.events) WHERE value=?3))
                 ORDER BY w.subscriber",
-            params![id, warp],
+            params![id, warp, event.map(WatchEvent::name)],
         )?
         .into_iter()
         .filter_map(|value| value.as_str().map(str::to_owned))
         .collect())
     }
 
-    /// Unretired subscribers of one (scope, target) pair, other than `id`.
-    fn subscribers(&self, scope: WatchScope, target: &str, id: &str) -> Result<Vec<String>> {
+    /// Unretired subscribers of one (scope, target) pair that receive
+    /// `event`, other than `id`.
+    fn subscribers(
+        &self,
+        scope: WatchScope,
+        target: &str,
+        id: &str,
+        event: WatchEvent,
+    ) -> Result<Vec<String>> {
         Ok(rows(
             &self.conn,
             "SELECT DISTINCT json_quote(w.subscriber) FROM watches w JOIN threads t ON t.id=w.subscriber
                 WHERE w.subscriber!=?1 AND json_extract(t.body,'$.placement')!='retired'
                 AND json_extract(t.body,'$.deleted') IS NOT 1
-                AND w.scope=?2 AND w.target=?3 ORDER BY w.subscriber",
-            params![id, scope_name(scope), target],
+                AND w.scope=?2 AND w.target=?3
+                AND (w.events IS NULL OR EXISTS(SELECT 1 FROM json_each(w.events) WHERE value=?4))
+                ORDER BY w.subscriber",
+            params![id, scope_name(scope), target, event.name()],
         )?
         .into_iter()
         .filter_map(|value| value.as_str().map(str::to_owned))
@@ -3138,9 +3438,11 @@ impl Store {
                 continue;
             }
             let subscribers = match (&settled, &thread.parent, &thread.warp) {
-                (Settled::Created, None, _) => self.subscribers(WatchScope::All, "", &id)?,
+                (Settled::Created, None, _) => {
+                    self.subscribers(WatchScope::All, "", &id, WatchEvent::Created)?
+                }
                 (Settled::Joined, _, Some(warp)) => {
-                    self.subscribers(WatchScope::Warp, warp, &id)?
+                    self.subscribers(WatchScope::Warp, warp, &id, WatchEvent::Joined)?
                 }
                 _ => continue,
             };
@@ -3180,13 +3482,13 @@ impl Store {
                 Status::Idle => {
                     let callers = self.stalled_callers(id)?;
                     if !callers.is_empty() {
-                        let mut recipients = self.watchers(id)?;
+                        let mut recipients = self.watchers_of(id, WatchEvent::Stalled)?;
                         recipients.extend(callers);
                         recipients.sort();
                         recipients.dedup();
                         return self.digest(id, Settled::Stalled, recipients);
                     }
-                    let watchers = self.watchers(id)?;
+                    let watchers = self.watchers_of(id, WatchEvent::Replied)?;
                     if watchers.is_empty() || !self.replied_after(id, self.previous_settle(id)?)? {
                         return Ok(Vec::new());
                     }
@@ -3209,7 +3511,7 @@ impl Store {
                 Status::Disconnected => Settled::Disconnected,
                 Status::Killed => Settled::Killed,
                 Status::Delegating => {
-                    let watchers = self.watchers(id)?;
+                    let watchers = self.watchers_of(id, WatchEvent::Delegating)?;
                     if watchers.is_empty() {
                         return Ok(Vec::new());
                     }
@@ -3231,6 +3533,13 @@ impl Store {
     /// The thread callers of `id`'s active requests when its turn ended
     /// idle with nothing that will start another: no running tool, queued
     /// message, unread peer event, sleep, reminder, or open question.
+    pub(crate) fn is_active_request_caller(&self, target: &str, caller: &str) -> Result<bool> {
+        Ok(self
+            .requests(target, RequestState::Active)?
+            .into_iter()
+            .any(|request| matches!(request.caller, Caller::Thread { thread } if thread == caller)))
+    }
+
     fn stalled_callers(&self, id: &str) -> Result<Vec<String>> {
         let thread = self.thread(id)?;
         if thread.status != Status::Idle
@@ -3383,7 +3692,7 @@ impl Store {
     }
 
     pub fn watch_digest(&mut self, id: &str, settled: Settled) -> Result<Vec<(String, PeerEvent)>> {
-        let watchers = self.watchers(id)?;
+        let watchers = self.watchers_of(id, settled.event())?;
         self.digest(id, settled, watchers)
     }
 
@@ -3460,6 +3769,8 @@ impl Store {
                 delegate: thread.delegate,
                 review: false,
                 pr_status: pr_status.clone(),
+                watch_event: Some(settled.event()),
+                mandatory: settled == Settled::Stalled && store.is_active_request_caller(id, &subscriber)?,
             };
             conn.execute("DELETE FROM peer_inbox WHERE recipient=?1 AND consumed=0 AND json_extract(body,'$.from')=?2 AND json_extract(body,'$.kind')='watch'", params![subscriber, id])?;
             conn.execute(
@@ -3942,6 +4253,14 @@ pub(crate) fn keeps_pin(thread: &Thread, placement: Placement, warp: Option<&str
     Ok(())
 }
 
+/// `events` as the `watches.events` column holds it: a JSON array of names,
+/// or NULL for every digest.
+fn events_column(events: Option<&[WatchEvent]>) -> Result<Option<String>> {
+    events
+        .map(|events| serde_json::to_string(events).context("Writing a watch's events"))
+        .transpose()
+}
+
 fn scope_name(scope: WatchScope) -> &'static str {
     match scope {
         WatchScope::Thread => "thread",
@@ -3999,7 +4318,11 @@ pub fn watch(core: &Core, caller: &str, input: serde_json::Value) -> Result<serd
     let shared = crate::peers::shared_hosts(core);
     let mut store = state.store.lock();
     let (result, watch, subscribe) = match op {
-        WatchOp::Subscribe { scope, target } => {
+        WatchOp::Subscribe {
+            scope,
+            target,
+            events,
+        } => {
             if scope == WatchScope::Thread
                 && let Some(id) = target.as_deref()
                 && let Ok(thread) = store.thread(id)
@@ -4014,7 +4337,7 @@ pub fn watch(core: &Core, caller: &str, input: serde_json::Value) -> Result<serd
                     "{name} is a shared daemon; cross-host thread watches are disabled on shared links"
                 );
             }
-            let watch = store.subscribe(caller, scope, target.as_deref())?;
+            let watch = store.subscribe_to(caller, scope, target.as_deref(), events)?;
             (
                 json!({"subscribed": watch, "instruction": "Digests arrive as peer events of kind watch when a watched thread settles: a reply, a question or approval, a failure, delegation, retirement, a notify_user, or an attached PR merging or closing. scope=all also reports a new top-level thread (created); scope=warp also reports a thread joining the warp (joined). End your turn to wait for them."}),
                 watch,
@@ -4030,6 +4353,7 @@ pub fn watch(core: &Core, caller: &str, input: serde_json::Value) -> Result<serd
                     subscriber: caller.to_owned(),
                     scope,
                     target,
+                    events: None,
                 },
                 false,
             )
@@ -4073,14 +4397,13 @@ impl Store {
                     vec![thread.host]
                 }
             }
-            WatchScope::Warp | WatchScope::All => {
-                let own = self.host.clone();
-                self.threads()?
-                    .into_iter()
-                    .map(|thread| thread.host)
-                    .filter(|host| *host != own && !shared.contains(host))
+            WatchScope::Warp | WatchScope::All => self.with_threads(|threads| {
+                threads
+                    .iter()
+                    .filter(|thread| !self.owns(thread) && !shared.contains(&thread.host))
+                    .map(|thread| thread.host.clone())
                     .collect()
-            }
+            })?,
         };
         let key = params![watch.subscriber, scope_name(watch.scope), watch.target];
         if !subscribe {
@@ -4098,7 +4421,7 @@ impl Store {
         hosts.sort();
         hosts.dedup();
         for host in &hosts {
-            self.send_watch(host, &json!({"subscriber": watch.subscriber, "scope": scope_name(watch.scope), "target": watch.target}), subscribe)?;
+            self.send_watch(host, &json!({"subscriber": watch.subscriber, "scope": scope_name(watch.scope), "target": watch.target, "events": watch.events}), subscribe)?;
         }
         Ok(!hosts.is_empty())
     }
@@ -4153,7 +4476,7 @@ impl Store {
         )?;
         let watches = rows(
             &self.conn,
-            "SELECT json_object('subscriber',w.subscriber,'scope',w.scope,'target',w.target) FROM watches w JOIN threads s ON s.id=w.subscriber
+"SELECT json_object('subscriber',w.subscriber,'scope',w.scope,'target',w.target,'events',json(w.events)) FROM watches w JOIN threads s ON s.id=w.subscriber
                 WHERE json_extract(s.body,'$.host')=?1 AND json_extract(s.body,'$.deleted') IS NOT 1 AND (w.scope!='thread'
                     OR EXISTS(SELECT 1 FROM threads t WHERE t.id=w.target AND json_extract(t.body,'$.host')=?2))",
             params![self.host, host],
@@ -4174,9 +4497,14 @@ impl Store {
         let scope = body["scope"].as_str().unwrap_or_default();
         let target = body["target"].as_str().unwrap_or_default();
         if body["subscribe"] == true {
+            let events = body
+                .get("events")
+                .filter(|events| events.is_array())
+                .map(Value::to_string);
             self.conn.execute(
-                "INSERT OR IGNORE INTO watches(subscriber,scope,target) VALUES(?1,?2,?3)",
-                params![subscriber, scope, target],
+                "INSERT INTO watches(subscriber,scope,target,events) VALUES(?1,?2,?3,?4)
+                    ON CONFLICT(subscriber,scope,target) DO UPDATE SET events=excluded.events",
+                params![subscriber, scope, target, events],
             )?;
         } else {
             self.conn.execute(

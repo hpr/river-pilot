@@ -20,6 +20,22 @@ use crate::config::{
     managed_worktree_directory, patch_file, patch_file_where,
 };
 
+/// A key of digits written without quotes is a number, and one too large to read.
+#[test]
+fn an_error_never_quotes_a_number() {
+    for number in [
+        "12345678901234567890123",
+        "0x123456789abcdef0123456789abcdef0",
+    ] {
+        let text = format!("version = 1\ncredential = {number}\n");
+        let error = crate::config::parse_toml(&text, "config.toml".as_ref()).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "parsing config.toml:2:14: a value that can't be read, such as a number that is too large"
+        );
+    }
+}
+
 #[test]
 fn missing_file_loads_defaults_without_writing_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -380,6 +396,37 @@ fn the_needs_you_tab_stays_hidden_until_its_own_file_shows_it() {
     fs_err::write(&setting, "needsYou = 1\n").unwrap();
     let error = format!("{:#}", load(&path).unwrap_err());
     assert!(error.contains("sidebar-tabs.toml"), "{error}");
+}
+
+#[test]
+fn background_replies_show_until_their_own_file_folds_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let setting = dir.path().join("background-replies.toml");
+    fs_err::write(&path, "defaultModel = \"gpt-5.5\"\n").unwrap();
+    // No file yet: nothing folds, as before the setting.
+    let config = load(&path).unwrap();
+    assert!(!config.background_replies.fold);
+    assert_eq!(json!(config)["backgroundReplies"]["fold"], false);
+
+    let config = patch_file(&path, json!({"backgroundReplies": {"fold": true}})).unwrap();
+    assert!(config.background_replies.fold);
+    assert!(load(&path).unwrap().background_replies.fold);
+    // Builds that reject unknown keys in `config.toml` still read it
+    // unchanged after a rollback.
+    assert_eq!(
+        fs_err::read_to_string(&path).unwrap(),
+        "defaultModel = \"gpt-5.5\"\n"
+    );
+    assert_eq!(fs_err::read_to_string(&setting).unwrap(), "fold = true\n");
+
+    for patch in [json!({"fold": "yes"}), json!({"threads": ["all"]})] {
+        assert!(patch_file(&path, json!({"backgroundReplies": patch})).is_err());
+        assert!(load(&path).unwrap().background_replies.fold);
+    }
+    fs_err::write(&setting, "fold = 1\n").unwrap();
+    let error = format!("{:#}", load(&path).unwrap_err());
+    assert!(error.contains("background-replies.toml"), "{error}");
 }
 
 #[test]
@@ -1514,15 +1561,25 @@ fn default_windows_match_provider_docs() {
         ("kimi-k2", 200_000),
         ("kimi-k3.1-pro", 200_000),
         ("moonshotai/Kimi-K3.1-Pro", 200_000),
+        ("deepseek-ai/DeepSeek-V4.1-Flash-1214", 200_000),
     ] {
         assert_eq!(config.window(model, 0), window, "{model}");
     }
-    assert_eq!(
+    assert!(
         config
-            .model_info("moonshotai/Kimi-K3.1-Pro")
-            .context_windows,
-        vec![200_000, 1_000_000]
+            .models
+            .contains_key("deepseek-ai/DeepSeek-V4.1-Flash-1214")
     );
+    for model in [
+        "moonshotai/Kimi-K3.1-Pro",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    ] {
+        assert_eq!(
+            config.model_info(model).context_windows,
+            vec![200_000, 1_000_000],
+            "{model}"
+        );
+    }
 }
 
 #[test]
@@ -1530,6 +1587,7 @@ fn k31_context_selections_survive_upgrade_and_rollback() {
     let current = Config::default();
     let mut previous = Config::default();
     for key in [
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
         "moonshotai/Kimi-K3.1-Pro",
         "gemini-3.8-flash",
         "gemini-4-*",
@@ -1539,6 +1597,7 @@ fn k31_context_selections_survive_upgrade_and_rollback() {
     }
 
     for (model, expected_default) in [
+        ("deepseek-ai/DeepSeek-V4.1-Flash-1214", 200_000),
         ("moonshotai/Kimi-K3.1-Pro", 200_000),
         ("gemini-4-neon", 1_000_000),
         ("gemini-4-carbon", 1_000_000),
@@ -1876,6 +1935,7 @@ fn config_serializes_round_trip() {
     file.as_table_mut().unwrap().remove("keybindings");
     file.as_table_mut().unwrap().remove("sendAfterTurn");
     file.as_table_mut().unwrap().remove("autoOverflowToWallet");
+    file.as_table_mut().unwrap().remove("codeMode");
     file.as_table_mut().unwrap().remove("reviewEffort");
     file.as_table_mut().unwrap().remove("memory");
     file.as_table_mut().unwrap().remove("memoryAgent");
@@ -1889,6 +1949,7 @@ fn config_serializes_round_trip() {
     file.as_table_mut().unwrap().remove("titleBar");
     file.as_table_mut().unwrap().remove("sidebar");
     file.as_table_mut().unwrap().remove("sidebarTabs");
+    file.as_table_mut().unwrap().remove("backgroundReplies");
     file.as_table_mut().unwrap().remove("webLinks");
     file.as_table_mut().unwrap().remove("prLinks");
     file.as_table_mut().unwrap().remove("briefs");
@@ -1900,6 +1961,7 @@ fn config_serializes_round_trip() {
     file.as_table_mut().unwrap().remove("nextMessage");
     file.as_table_mut().unwrap().remove("phones");
     file.as_table_mut().unwrap().remove("phonesMoved");
+    file.as_table_mut().unwrap().remove("hostedRelays");
     let text = toml::to_string_pretty(&file).unwrap();
     let back: Config = toml::from_str(&text).unwrap();
     assert_eq!(back.default_effort, "medium");
@@ -9806,4 +9868,271 @@ async fn connections_phones_tri_state_is_preserved_across_load_and_patch() {
             .unwrap()
             .contains("phones = true")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_headers_uses_existing_side_file_watcher_reload_and_notice() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (_root, core) = crate::session_tests::core().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let headers_path = crate::config::provider_headers_path(&config_path);
+    let secret = "side-file-secret-88";
+
+    // WatchedSettings::beside watches for creation of `api-keys/` before it exists.
+    let watched_before = crate::config::WatchedSettings::beside(&config_path);
+    let canonical_dir = fs_err::canonicalize(dir.path()).unwrap();
+    let created_dir = notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::Any))
+        .add_path(canonical_dir.join("api-keys"));
+    assert!(
+        watched_before.matches(&created_dir),
+        "WatchedSettings must notice creation of api-keys/"
+    );
+
+    fs_err::create_dir_all(headers_path.parent().unwrap()).unwrap();
+
+    let seen: Arc<std::sync::Mutex<Vec<Option<String>>>> = Arc::default();
+    let seen_clone = seen.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen_clone.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos;
+                            }
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let tenant = head.lines().skip(1).find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("x-tenant")
+                        .then(|| v.trim().to_owned())
+                });
+                seen.lock().unwrap().push(tenant);
+                let body = concat!(
+                    "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",",
+                    "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",",
+                    "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    fs_err::write(
+        &config_path,
+        format!(
+            "[[providers]]\nid = \"opencode-go\"\npreset = \"custom\"\napi = \"chat\"\nbaseUrl = \"http://{addr}/v1\"\ncredential = \"none\"\n"
+        ),
+    )
+    .unwrap();
+    fs_err::write(
+        &headers_path,
+        format!(
+            "[providers.opencode-go]\norigin = \"http://{addr}\"\n[providers.opencode-go.headers]\nx-tenant = \"tenant-v1\"\n"
+        ),
+    )
+    .unwrap();
+
+    // WatchedSettings::beside watches api-keys/provider-headers.toml alongside config.toml.
+    let watched = crate::config::WatchedSettings::beside(&config_path);
+    let canonical_headers = fs_err::canonicalize(&headers_path).unwrap();
+    let changed = notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+        .add_path(canonical_headers);
+    assert!(watched.matches(&changed));
+
+    crate::config::reload_at(&core, &config_path);
+    let routed = crate::providers::RoutedClient::new(core.clone());
+    let req = || river_pilot_harness::responses::Request {
+        model: "opencode-go/kimi-k3".into(),
+        instructions: String::new(),
+        input: Vec::new(),
+        tools: Vec::new(),
+        effort: None,
+        thread: None,
+        tools_read_only: false,
+        force_tools_none: false,
+        web_search: None,
+    };
+
+    // 1. Initial request sends tenant-v1.
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    river_pilot_harness::ResponsesClient::stream(&routed, &req(), tx)
+        .await
+        .unwrap();
+
+    // 2. Broken api-keys/provider-headers.toml on reload keeps previous settings (tenant-v1),
+    //    raises existing SETTINGS_NOT_APPLIED notice, and config::unloaded names provider-headers.toml.
+    fs_err::write(
+        &headers_path,
+        format!("[providers.opencode-go\nx-tenant = \"{secret}"),
+    )
+    .unwrap();
+    let err = crate::config::load(&config_path).unwrap_err();
+    assert!(!format!("{err:#}").contains(secret));
+    assert_eq!(crate::config::unloaded(&config_path, &err), headers_path);
+    crate::config::reload_at(&core, &config_path);
+    assert_eq!(cards(&core, "Settings not applied").len(), 1);
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    river_pilot_harness::ResponsesClient::stream(&routed, &req(), tx)
+        .await
+        .unwrap();
+
+    // 3. Mismatched origin sends NO headers and raises one plain notice naming the provider
+    //    (never leaking any header values).
+    fs_err::write(
+        &headers_path,
+        format!(
+            "[providers.opencode-go]\norigin = \"https://other.example.com\"\n[providers.opencode-go.headers]\nx-tenant = \"{secret}\"\n"
+        ),
+    )
+    .unwrap();
+    crate::config::reload_at(&core, &config_path);
+    assert!(cards(&core, "Settings not applied").is_empty());
+    let skipped_cards = cards(&core, "Custom provider headers skipped");
+    assert_eq!(skipped_cards.len(), 1);
+    assert!(skipped_cards[0].text.contains("opencode-go"));
+    assert!(
+        !skipped_cards[0].text.contains(secret),
+        "origin-mismatch notice leaked header secret: {}",
+        skipped_cards[0].text
+    );
+    // Dismissing the card stays dismissed across an unrelated reload while the skipped set is unchanged.
+    crate::errors::dismiss(&core, &skipped_cards[0].id).unwrap();
+    assert!(cards(&core, "Custom provider headers skipped").is_empty());
+    crate::config::reload_at(&core, &config_path);
+    assert!(
+        cards(&core, "Custom provider headers skipped").is_empty(),
+        "dismissed skipped-headers notice must not resurface on unrelated reload"
+    );
+    // Startup notice sync surfaces the card cleanly for an initial skipped config.
+    crate::config::sync_provider_headers_notice(
+        &core,
+        &core.state.config.lock().provider_headers_skipped.clone(),
+    );
+    assert_eq!(cards(&core, "Custom provider headers skipped").len(), 1);
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    river_pilot_harness::ResponsesClient::stream(&routed, &req(), tx)
+        .await
+        .unwrap();
+
+    // 4. Fixing origin & rotating to tenant-v2 withdraws the notice and updates RoutedClient.
+    fs_err::write(
+        &headers_path,
+        format!(
+            "[providers.opencode-go]\norigin = \"http://{addr}\"\n[providers.opencode-go.headers]\nx-tenant = \"tenant-v2\"\n"
+        ),
+    )
+    .unwrap();
+    crate::config::reload_at(&core, &config_path);
+    assert!(cards(&core, "Settings not applied").is_empty());
+    assert!(cards(&core, "Custom provider headers skipped").is_empty());
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    river_pilot_harness::ResponsesClient::stream(&routed, &req(), tx)
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            Some("tenant-v1".to_owned()),
+            Some("tenant-v1".to_owned()),
+            None,
+            Some("tenant-v2".to_owned()),
+        ]
+    );
+
+    // SavedListing skips custom-header providers in InUse::of, relisted, lists, and models
+    // (including when headers are added to a provider that previously had saved listings).
+    let live = core.state.config.lock().clone();
+    assert!(crate::saved_listing::InUse::of(&live, "opencode-go/kimi-k3".into()).is_none());
+    let mut headerless = live.providers[0].clone();
+    headerless.headers = crate::provider::CustomHeaders::default();
+    let saved_before = crate::saved_listing::SavedListing::relisted(
+        None,
+        std::slice::from_ref(&headerless),
+        &["opencode-go/kimi-k3".to_owned()],
+        &[],
+        "2026-12-28T00:00:00Z".to_owned(),
+    );
+    assert!(saved_before.lists(&headerless, "opencode-go/kimi-k3"));
+    assert_eq!(saved_before.models(&headerless), vec!["kimi-k3"]);
+    assert!(!saved_before.lists(&live.providers[0], "opencode-go/kimi-k3"));
+    assert!(saved_before.models(&live.providers[0]).is_empty());
+    let mut rogue = json!({"providers": [{"id": "opencode-go", "headers": {"x-secret": secret}}]});
+    crate::config::redact(&mut rogue);
+    assert_eq!(rogue["providers"][0]["headers"], json!("set"));
+    assert!(!rogue.to_string().contains(secret));
+}
+
+#[test]
+fn code_mode_setting_lives_in_side_file_and_keeps_config_toml_rollback_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let side = dir.path().join("code-mode.toml");
+    fs_err::write(&path, "defaultModel = \"gpt-5.5\"\n").unwrap();
+
+    assert!(!crate::config::load(&path).unwrap().code_mode);
+    let enabled = crate::config::patch_file(&path, json!({"codeMode": true})).unwrap();
+    assert!(enabled.code_mode);
+    assert_eq!(
+        fs_err::read_to_string(&path).unwrap(),
+        "defaultModel = \"gpt-5.5\"\n",
+        "config.toml must stay untouched for strict older readers"
+    );
+    assert!(
+        fs_err::read_to_string(&side)
+            .unwrap()
+            .contains("codeMode = true")
+    );
+    assert!(crate::config::load(&path).unwrap().code_mode);
+
+    let disabled = crate::config::patch_file(&path, json!({"codeMode": false})).unwrap();
+    assert!(!disabled.code_mode);
+    assert_eq!(
+        fs_err::read_to_string(&path).unwrap(),
+        "defaultModel = \"gpt-5.5\"\n"
+    );
+    assert!(crate::config::patch_file(&path, json!({"codeMode": "yes"})).is_err());
+
+    // Verify WatchedSettings watches `code-mode.toml` for live edits & removal.
+    let watched = crate::config::WatchedSettings::beside(&path);
+    let modify = notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Data(
+        notify::event::DataChange::Any,
+    )))
+    .add_path(side.clone());
+    let remove = notify::Event::new(notify::EventKind::Remove(notify::event::RemoveKind::File))
+        .add_path(side.clone());
+    assert!(
+        watched.matches(&modify),
+        "WatchedSettings::beside must match edits to code-mode.toml"
+    );
+    assert!(
+        watched.matches(&remove),
+        "WatchedSettings::beside must match removal of code-mode.toml"
+    );
+    fs_err::write(&side, "codeMode = true\n").unwrap();
+    assert!(crate::config::load(&path).unwrap().code_mode);
+    fs_err::remove_file(&side).unwrap();
+    assert!(!crate::config::load(&path).unwrap().code_mode);
 }

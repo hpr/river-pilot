@@ -71,12 +71,14 @@ import Testing
         #expect(before.contains("Before"))
         #expect(between.contains("between"))
         #expect(after.contains("after"))
-        let task = MarkdownParser.blocks("- [x] ![Result](result.png)")
-        guard case .list(_, _, let items) = task.first, case .paragraph(_, let marker) = items.first?.first else {
-            Issue.record("Missing task marker"); return
+        let task = MarkdownParser.blocks("- [x] ![Result](result.png)\n- [/] ![Live](live.png)")
+        guard case .list(_, _, let items) = task.first, items.count == 2 else {
+            Issue.record("Missing task list"); return
         }
-        #expect(MarkdownParser.task(marker)?.done == true)
-        #expect(items[0].last?.showsPicture(at: "result.png") == true)
+        #expect(items[0].task == .done)
+        #expect(items[0].blocks.last?.showsPicture(at: "result.png") == true)
+        #expect(items[1].task == .inProgress)
+        #expect(items[1].blocks.last?.showsPicture(at: "live.png") == true)
     }
 
     @Test func recognizesTheSameAttachmentInNestedMarkdown() {

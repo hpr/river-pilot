@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { workflow } from './api';
 import { openWebUrl, safeWebUrl } from './openLink';
 import { followPrIndex, type PrIndex } from './prIndex';
+import { hasPrFetchError } from './prMergeTokens';
 import { CopyValue, refreshDetailsNow } from './ThreadHeader';
 import { Timestamp } from './Timestamp';
 import type { PullRequest, ThreadDetails } from './types';
@@ -274,7 +275,11 @@ export function PullRequests({
               Checked <Timestamp at={p.lastCheckedAt} />
               {now - Date.parse(p.lastCheckedAt) > 120_000 ? ' · Stale' : ''}
             </small>
-            {p.error && <p role="alert">Refresh failed; showing last observation. {p.error}</p>}
+            {hasPrFetchError(p) ? (
+              <p role="alert">Refresh failed; showing last observation. {p.error}</p>
+            ) : p.requiredChecksError ? (
+              <p role="status">Required checks unknown. {p.requiredChecksError}</p>
+            ) : null}
           </section>
         );
       })}

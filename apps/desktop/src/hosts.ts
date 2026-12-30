@@ -148,6 +148,7 @@ const empty: HostsState = {
 let state: HostsState = empty;
 const listeners = new Set<() => void>();
 const hostEpochs = new Map<string, number>();
+const returnListeners = new Set<(host: string) => void>();
 let subscription: Promise<() => void> | undefined;
 let configSubscription: Promise<() => void> | undefined;
 let hostEvents = 0;
@@ -211,15 +212,18 @@ function set(next: HostsState) {
     }
   }
   const prevHosts = selfChanged ? [] : prev.hosts;
+  const returned: string[] = [];
   for (const link of next.hosts) {
     if (!link.id || !hostReady(link)) continue;
     const previous = prevHosts.find((entry) => entry.id === link.id);
     if (!hostReady(previous)) {
       hostEpochs.set(link.id, (hostEpochs.get(link.id) ?? 0) + 1);
+      if (previous) returned.push(link.id);
     }
   }
   updateDirectory(next);
   for (const listener of listeners) listener();
+  for (const host of returned) for (const listener of returnListeners) listener(host);
 }
 
 function subscribe() {
@@ -288,6 +292,18 @@ export function subscribeHosts(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
+  };
+}
+
+/**
+ * Calls `listener` with a host's id each time a host already listed comes
+ * back to ready (`hostReady`), not when one is first listed ready, as at
+ * startup; returns the unsubscribe.
+ */
+export function subscribeHostReturns(listener: (host: string) => void): () => void {
+  returnListeners.add(listener);
+  return () => {
+    returnListeners.delete(listener);
   };
 }
 

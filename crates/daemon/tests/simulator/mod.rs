@@ -117,6 +117,7 @@ impl Window {
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         };
         let line = serde_json::to_string(&Line::<ControlMsg>::Hello(hello))?;
         writer.write_all(format!("{line}\n").as_bytes()).await?;

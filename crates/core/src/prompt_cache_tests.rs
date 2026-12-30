@@ -330,6 +330,7 @@ fn shape(dialect: &Dialect) -> Dialect {
         inline_developer_as_user,
         prefers_search_tool,
         max_request_bytes: _,
+        zstd_requests: _,
     } = dialect.clone();
     Dialect {
         reasoning_text,
@@ -553,6 +554,7 @@ fn settings(cwd: &Path) -> Settings {
         web_search: Some(HostedSearch::default()),
         read_only: false,
         release_after: None,
+        code_mode: false,
     }
 }
 

@@ -1,3 +1,5 @@
+import { hastText, inlineTree } from './inlineMarkdown';
+import { parseChatMarkdown } from './markdownCache';
 import { isBlankReply } from './transcriptView';
 import type { Item } from './types';
 
@@ -77,8 +79,11 @@ export function shouldShowAlertBanner({
   return lastVisibleItemId !== openAlerts[0].id;
 }
 
-/** Compact single-line summary of an alert's text for the top strip. */
+/** What the top strip says of an alert with no words of its own, such as a lone picture. */
+export const WORDLESS_ALERT = 'Undismissed alert';
+
+/** An alert's words on one line, as the top strip shows them, without their formatting. */
 export function alertSummary(text: string): string {
-  const collapsed = text.replace(/\s+/g, ' ').trim();
-  return collapsed || 'Undismissed alert';
+  const words = hastText(inlineTree(parseChatMarkdown(text)));
+  return words.replace(/\s+/g, ' ').trim() || WORDLESS_ALERT;
 }

@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, OnceLock};
 #[cfg(unix)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use anyhow::Context;
@@ -18,18 +18,79 @@ use tokio::process::Command;
 #[cfg(unix)]
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    sync::OnceCell,
+    sync::watch,
     time::timeout,
 };
 #[cfg(unix)]
-use tracing::debug;
+use tracing::{debug, warn};
 
 #[cfg(unix)]
 static LOGIN_SHELL: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
-static SUBPROCESS_PATH: OnceCell<OsString> = OnceCell::const_new();
+static SUBPROCESS_PATH: OnceLock<OsString> = OnceLock::new();
+#[cfg(unix)]
+static LOGIN_SHELL_STATE: LazyLock<Mutex<LoginShellState>> =
+    LazyLock::new(|| Mutex::new(LoginShellState::default()));
 #[cfg(unix)]
 const PATH_MARKER: &[u8] = b"\0RIVER_PILOT_PATH\0";
+#[cfg(unix)]
+const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
+const LOGIN_SHELL_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(unix)]
+const POSIX_PATH_PROBE: &str = "printf '\\0RIVER_PILOT_PATH\\0%s\\0' \"$PATH\"";
+
+#[cfg(unix)]
+#[derive(Default)]
+struct LoginShellState {
+    /// True once an initial probe has failed or timed out. Subsequent calls
+    /// never wait on retries: they use the inherited `PATH` immediately and
+    /// kick off at most one background retry per `LOGIN_SHELL_RETRY_INTERVAL`.
+    ever_failed: bool,
+    last_failed_at: Option<Instant>,
+    in_flight: Option<(watch::Receiver<bool>, tokio::task::AbortHandle)>,
+}
+
+#[cfg(unix)]
+struct ProbeGuard {
+    done: Option<watch::Sender<bool>>,
+    succeeded: bool,
+}
+
+#[cfg(unix)]
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = LOGIN_SHELL_STATE.lock();
+            state.in_flight = None;
+            if !self.succeeded {
+                state.ever_failed = true;
+                state.last_failed_at = Some(Instant::now());
+            }
+        }
+        if let Some(done) = self.done.take() {
+            let _ = done.send(true);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct WarmupAbortGuard(Option<tokio::task::AbortHandle>);
+
+#[cfg(unix)]
+impl Drop for WarmupAbortGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+/// Non-POSIX login shells (`fish`, `nu`, `csh`, `tcsh`) store `PATH` as a list
+/// or use different quoting rules; delegating to `/bin/sh` lets the login shell
+/// export `PATH` in standard colon-separated form (matching `execve`) with a
+/// single-quoted payload containing no `\'` or `\\` escapes.
+#[cfg(unix)]
+const SH_PATH_PROBE: &str = "/bin/sh -c 'printf \"\\0RIVER_PILOT_PATH\\0%s\\0\" \"$PATH\"'";
 
 #[derive(Clone, Debug)]
 struct PinnedBinary {
@@ -49,6 +110,22 @@ static FORCE_NO_LANDLOCK: AtomicBool = AtomicBool::new(false);
 #[cfg(all(test, target_os = "macos"))]
 static FORCE_NO_SANDBOX_EXEC: AtomicBool = AtomicBool::new(false);
 
+/// Queries the running Linux kernel's supported Landlock ABI version, if any.
+#[cfg(target_os = "linux")]
+pub fn linux_landlock_abi_version() -> Option<i32> {
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+    // SAFETY: read-only Landlock ABI version query with null attr pointer.
+    let version = unsafe {
+        nix::libc::syscall(
+            nix::libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<nix::libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    (version >= 1).then_some(version as i32)
+}
+
 /// Returns `Ok(())` when this host can enforce kernel-level `no-exec`
 /// confinement on registered shared workspaces (Linux Landlock ABI >= 2 with
 /// `LANDLOCK_ACCESS_FS_REFER` so cross-directory `git mv` / `git push` still
@@ -66,7 +143,7 @@ pub fn kernel_no_exec_supported() -> Result<(), String> {
                     .to_owned(),
             );
         }
-        if crate::external_isolation::linux_landlock_abi_version().is_some_and(|v| v >= 2) {
+        if linux_landlock_abi_version().is_some_and(|v| v >= 2) {
             Ok(())
         } else {
             Err(
@@ -1580,11 +1657,38 @@ fn resolve_pinned_program(
     Ok(None)
 }
 
-/// Resolve the login shell's PATH lazily for GUI-launched subprocesses.
-/// On Windows, GUI processes inherit the user+system PATH directly.
+/// Resolve the login shell's PATH lazily for GUI- and service-launched
+/// subprocesses, falling back to the inherited PATH if the shell fails or
+/// times out. On Windows, processes inherit the user+system PATH directly.
 pub fn enable_login_shell() {
     #[cfg(unix)]
     LOGIN_SHELL.store(true, Ordering::Release);
+}
+
+/// Starts loading the login shell's PATH in the background when login-shell
+/// PATH resolution is enabled. If this warmup future is aborted (e.g., on early
+/// daemon shutdown), any in-flight login shell probe it started is aborted too.
+pub async fn warm_login_shell() {
+    #[cfg(unix)]
+    {
+        if !LOGIN_SHELL.load(Ordering::Acquire) || SUBPROCESS_PATH.get().is_some() {
+            return;
+        }
+        let (mut rx, handle) = {
+            let mut state = LOGIN_SHELL_STATE.lock();
+            if SUBPROCESS_PATH.get().is_some() {
+                return;
+            }
+            if let Some((rx, handle)) = &state.in_flight {
+                (rx.clone(), handle.clone())
+            } else {
+                spawn_login_shell_probe(&mut state, LOGIN_SHELL_TIMEOUT)
+            }
+        };
+        let mut abort_guard = WarmupAbortGuard(Some(handle));
+        let _ = rx.wait_for(|done| *done).await;
+        abort_guard.0 = None;
+    }
 }
 
 /// Builds a pinned command (`tokio::process::Command` or `Grouped`) with
@@ -1658,7 +1762,7 @@ fn build_pinned_launcher<T>(
 /// (`command_with_path`), whose PATH must not be set again after.
 pub async fn command(program: impl AsRef<OsStr>) -> Result<Command> {
     let program = program.as_ref();
-    let path = subprocess_path().await?;
+    let path = subprocess_path().await;
     if let Some(pinned) = resolve_pinned_program(program, path, None)? {
         #[cfg(target_os = "linux")]
         let ruleset = prepare_linux_landlock_ruleset_async(program).await?;
@@ -1683,30 +1787,118 @@ pub async fn command(program: impl AsRef<OsStr>) -> Result<Command> {
     Ok(command_with_path(program, path))
 }
 
-/// The login shell's PATH when that is enabled; `None` for the inherited
-/// one.
-async fn subprocess_path() -> Result<Option<&'static OsStr>> {
+/// The login shell's PATH when that is enabled and has resolved cleanly;
+/// `None` for the inherited one.
+///
+/// The first successful lookup is cached permanently in `SUBPROCESS_PATH`.
+/// If the initial lookup fails or times out, calls fall back immediately to
+/// the inherited PATH and trigger at most one single-flight background retry
+/// per `LOGIN_SHELL_RETRY_INTERVAL` without blocking any command.
+async fn subprocess_path() -> Option<&'static OsStr> {
     #[cfg(unix)]
     {
-        if !LOGIN_SHELL.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        let path = SUBPROCESS_PATH
-            .get_or_try_init(|| async {
-                let shell = std::env::var_os("SHELL")
-                    .context("SHELL is not set; cannot load the login shell PATH")?;
-                let inherited = std::env::var_os("PATH").unwrap_or_default();
-                let path =
-                    resolve_path(Path::new(&shell), &inherited, Duration::from_secs(5)).await?;
-                debug!(shell = ?shell, "loaded subprocess PATH");
-                Ok::<_, anyhow::Error>(path)
-            })
-            .await?;
-        Ok(Some(path.as_os_str()))
+        subprocess_path_with(LOGIN_SHELL_TIMEOUT, LOGIN_SHELL_RETRY_INTERVAL).await
     }
     #[cfg(not(unix))]
     {
-        Ok(None)
+        None
+    }
+}
+
+#[cfg(unix)]
+fn spawn_login_shell_probe(
+    state: &mut LoginShellState,
+    deadline: Duration,
+) -> (watch::Receiver<bool>, tokio::task::AbortHandle) {
+    let runtime = tokio::runtime::Handle::current();
+    let (tx, rx) = watch::channel(false);
+    // Construct `ProbeGuard` outside `async move` so aborting the task before
+    // its first poll still drops the guard and clears `state.in_flight`.
+    let mut guard = ProbeGuard {
+        done: Some(tx),
+        succeeded: false,
+    };
+    let task = runtime.spawn(async move {
+        if let Some(path) = load_subprocess_path(deadline).await {
+            let _ = SUBPROCESS_PATH.set(path);
+            guard.succeeded = true;
+        }
+        drop(guard);
+    });
+    let abort = task.abort_handle();
+    state.in_flight = Some((rx.clone(), abort.clone()));
+    (rx, abort)
+}
+
+#[cfg(unix)]
+async fn subprocess_path_with(
+    deadline: Duration,
+    retry_interval: Duration,
+) -> Option<&'static OsStr> {
+    if !LOGIN_SHELL.load(Ordering::Acquire) {
+        return None;
+    }
+    if let Some(path) = SUBPROCESS_PATH.get() {
+        return Some(path.as_os_str());
+    }
+    enum Action {
+        Cached(&'static OsStr),
+        Wait(watch::Receiver<bool>),
+        UseInherited,
+    }
+    let action = {
+        let mut state = LOGIN_SHELL_STATE.lock();
+        if let Some(path) = SUBPROCESS_PATH.get() {
+            Action::Cached(path.as_os_str())
+        } else if let Some((rx, _)) = &state.in_flight {
+            if state.ever_failed {
+                Action::UseInherited
+            } else {
+                Action::Wait(rx.clone())
+            }
+        } else if !state.ever_failed {
+            let (rx, _) = spawn_login_shell_probe(&mut state, deadline);
+            Action::Wait(rx)
+        } else {
+            let due = state
+                .last_failed_at
+                .is_none_or(|at| at.elapsed() >= retry_interval);
+            if due {
+                let _ = spawn_login_shell_probe(&mut state, deadline);
+            }
+            Action::UseInherited
+        }
+    };
+    match action {
+        Action::Cached(path) => Some(path),
+        Action::UseInherited => None,
+        Action::Wait(mut rx) => {
+            let _ = rx.wait_for(|done| *done).await;
+            SUBPROCESS_PATH.get().map(OsString::as_os_str)
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn load_subprocess_path(deadline: Duration) -> Option<OsString> {
+    let Some(shell) = std::env::var_os("SHELL").filter(|shell| !shell.is_empty()) else {
+        warn!("SHELL is not set; subprocesses use the inherited PATH");
+        return None;
+    };
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    match resolve_path(Path::new(&shell), &inherited, deadline).await {
+        Ok(path) => {
+            debug!(shell = ?shell, "loaded subprocess PATH");
+            Some(path)
+        }
+        Err(error) => {
+            warn!(
+                shell = ?shell,
+                error = format!("{error:#}"),
+                "loading login shell PATH failed; subprocesses use the inherited PATH"
+            );
+            None
+        }
     }
 }
 
@@ -1748,6 +1940,72 @@ fn command_with_path(program: &OsStr, path: Option<&OsStr>) -> Command {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginShellKind {
+    Posix,
+    FishOrNu,
+    Csh,
+    Tcsh,
+}
+
+#[cfg(unix)]
+fn classify_shell_name(name: &str) -> Option<LoginShellKind> {
+    match name {
+        "fish" | "nu" => Some(LoginShellKind::FishOrNu),
+        "csh" => Some(LoginShellKind::Csh),
+        "tcsh" => Some(LoginShellKind::Tcsh),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn login_shell_kind(shell: &Path) -> LoginShellKind {
+    if let Some(kind) = shell
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(classify_shell_name)
+    {
+        return kind;
+    }
+    if let Ok(resolved) = std::fs::canonicalize(shell)
+        && let Some(kind) = resolved
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(classify_shell_name)
+    {
+        return kind;
+    }
+    LoginShellKind::Posix
+}
+
+#[cfg(unix)]
+fn login_shell_probe(shell: &Path) -> (Option<&'static str>, &'static [&'static str]) {
+    match login_shell_kind(shell) {
+        // csh/tcsh reject `-lc` and `-l -c` (`-l` is only valid as the sole
+        // flag), so start them as login shells via a leading `-` in `argv[0]`.
+        LoginShellKind::Csh => (Some("-csh"), &["-c", SH_PATH_PROBE]),
+        LoginShellKind::Tcsh => (Some("-tcsh"), &["-c", SH_PATH_PROBE]),
+        // fish and nushell store PATH as a list and accept separate `-l -c`;
+        // delegating to `/bin/sh` reads their exported colon-separated PATH.
+        LoginShellKind::FishOrNu => (None, &["-l", "-c", SH_PATH_PROBE]),
+        // POSIX shells (sh, dash, bash, zsh, ksh, mksh) accept `-lc`. Shells
+        // with no non-interactive login mode (such as elvish, whose only
+        // startup file is interactive `rc.elv`) reject `-l` and fall back to
+        // the inherited PATH cleanly via `subprocess_path`.
+        LoginShellKind::Posix => (None, &["-lc", POSIX_PATH_PROBE]),
+    }
+}
+
+#[cfg(unix)]
+fn configure_login_shell_probe(command: &mut Grouped, shell: &Path) {
+    let (arg0, args) = login_shell_probe(shell);
+    if let Some(arg0) = arg0 {
+        std::os::unix::process::CommandExt::arg0(command.as_std_mut(), arg0);
+    }
+    command.args(args);
+}
+
+#[cfg(unix)]
 async fn resolve_path(shell: &Path, inherited: &OsStr, deadline: Duration) -> Result<OsString> {
     if !shell.is_absolute() {
         bail!("Login shell path must be absolute: {}", shell.display());
@@ -1755,13 +2013,12 @@ async fn resolve_path(shell: &Path, inherited: &OsStr, deadline: Duration) -> Re
     // A group of its own, and a session of its own when River Pilot has a
     // terminal (`Grouped`): a startup file that asks the terminal
     // (`ssh-add`, `keychain`, a `read`) fails at once rather than stopping
-    // the shell until the deadline, which a failed lookup would pay again
-    // at every command. Its group goes with it (`Leftovers::Kill`): past the
-    // deadline, or on an error, the shell is ended with everything it
+    // the shell until the deadline. Its group goes with it (`Leftovers::Kill`):
+    // past the deadline, or on an error, the shell is ended with everything it
     // started, killed until the group is empty, then reaped.
     let mut shell_command = Grouped::new(shell);
+    configure_login_shell_probe(&mut shell_command, shell);
     shell_command
-        .args(["-lc", "printf '\\0RIVER_PILOT_PATH\\0%s\\0' \"$PATH\""])
         .env("PATH", inherited)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1913,7 +2170,7 @@ fn build_grouped_blocking(
 /// along it (`Grouped::with_path`), whose PATH must not be set again after:
 /// every git and gh River Pilot runs for itself that can await starts here.
 pub async fn grouped(program: impl AsRef<OsStr>) -> Result<Grouped> {
-    build_grouped_async(program.as_ref(), subprocess_path().await?, None).await
+    build_grouped_async(program.as_ref(), subprocess_path().await, None).await
 }
 
 /// Like [`grouped`], honoring an explicit caller `PATH` override (e.g.
@@ -1922,7 +2179,7 @@ pub async fn grouped_with_env_path(
     program: impl AsRef<OsStr>,
     path_override: Option<&OsStr>,
 ) -> Result<Grouped> {
-    build_grouped_async(program.as_ref(), subprocess_path().await?, path_override).await
+    build_grouped_async(program.as_ref(), subprocess_path().await, path_override).await
 }
 
 /// Synchronous twin of [`grouped`] for blocking Git callers (`migrate`,
@@ -2654,6 +2911,516 @@ pub(crate) mod tests {
         .await;
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_posix_login_shell_probe_invocations_match_each_shell() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let login_bin = root.path().join("login tools");
+        fs_err::create_dir(&login_bin)?;
+
+        // Verify the exact `(arg0, args)` spec and end-to-end flag delivery on
+        // every Unix host, even when a shell is not installed locally.
+        for (name, expected_arg0, expected_flags) in [
+            ("fish", None, vec!["-l", "-c", SH_PATH_PROBE]),
+            ("nu", None, vec!["-l", "-c", SH_PATH_PROBE]),
+            ("csh", Some("-csh"), vec!["-c", SH_PATH_PROBE]),
+            ("tcsh", Some("-tcsh"), vec!["-c", SH_PATH_PROBE]),
+            ("zsh", None, vec!["-lc", POSIX_PATH_PROBE]),
+        ] {
+            let stub = root.path().join(name);
+            let record = root.path().join(format!("{name}.args"));
+            script(
+                &stub,
+                &format!(
+                    "printf '%s\\n' \"$@\" > '{}'\n\
+                     printf '\\0RIVER_PILOT_PATH\\0%s\\0' '{}:/usr/bin:/bin'",
+                    record.display(),
+                    login_bin.display()
+                ),
+            )?;
+            let (arg0, spec_args) = login_shell_probe(&stub);
+            assert_eq!(arg0, expected_arg0, "{name}");
+            assert_eq!(spec_args, expected_flags.as_slice(), "{name}");
+            let path =
+                resolve_path(&stub, OsStr::new("/usr/bin:/bin"), Duration::from_secs(2)).await?;
+            assert!(
+                std::env::split_paths(&path).any(|entry| entry == login_bin),
+                "{name}: {path:?}"
+            );
+            let args: Vec<String> = fs_err::read_to_string(&record)?
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(args, expected_flags, "{name}: {args:?}");
+        }
+
+        // Verify at the kernel `execve` boundary that `configure_login_shell_probe`
+        // actually delivers `arg0 = "-csh"` / `"-tcsh"` on an executable binary
+        // (unlike `#!/bin/sh` scripts, where the kernel replaces `$0` with the path).
+        for (name, expected_arg0) in [("csh", "-csh"), ("tcsh", "-tcsh")] {
+            let (arg0, _) = login_shell_probe(Path::new(&format!("/bin/{name}")));
+            let mut probe = Grouped::new("/bin/sh");
+            std::os::unix::process::CommandExt::arg0(probe.as_std_mut(), arg0.unwrap());
+            let out = probe
+                .args(["-c", "printf '%s' \"$0\""])
+                .output(Some(Duration::from_secs(2)), Leftovers::Kill)
+                .await?;
+            assert!(out.status.success(), "{name}: {out:?}");
+            assert_eq!(out.stdout, expected_arg0.as_bytes(), "{name}");
+        }
+
+        // Symlinked non-POSIX shell resolves via canonical target name.
+        let alias = root.path().join("custom-shell-link");
+        std::os::unix::fs::symlink(root.path().join("fish"), &alias)?;
+        assert_eq!(login_shell_kind(&alias), LoginShellKind::FishOrNu);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_path_works_across_installed_login_shells() -> Result<()> {
+        const CASE: &str = "environment::tests::resolve_path_works_across_installed_login_shells";
+        const CHILD_SHELL: &str = "RIVER_PILOT_TEST_LOGIN_SHELL_BIN";
+        const CHILD_NAME: &str = "RIVER_PILOT_TEST_LOGIN_SHELL_NAME";
+        const CHILD_BIN: &str = "RIVER_PILOT_TEST_LOGIN_SHELL_DIR";
+
+        if let (Some(shell), Some(name), Some(expected_bin)) = (
+            std::env::var_os(CHILD_SHELL),
+            std::env::var_os(CHILD_NAME),
+            std::env::var_os(CHILD_BIN),
+        ) {
+            let name = name.to_string_lossy();
+            let result = resolve_path(
+                Path::new(&shell),
+                OsStr::new("/usr/bin:/bin"),
+                Duration::from_secs(5),
+            )
+            .await;
+            if name == "elvish" {
+                // Elvish has no non-interactive login flag or login startup
+                // file (only interactive `rc.elv`, which we intentionally skip),
+                // so `resolve_path` rejects it and `subprocess_path` falls back
+                // to the inherited PATH.
+                assert!(
+                    result.is_err(),
+                    "elvish should fall back cleanly: {result:?}"
+                );
+                return Ok(());
+            }
+            let path = result.with_context(|| format!("resolving PATH under {name}"))?;
+            let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+            assert!(
+                entries.contains(&PathBuf::from("/usr/bin")),
+                "{name}: inherited PATH lost: {entries:?}"
+            );
+            assert!(
+                entries.contains(&PathBuf::from(&expected_bin)),
+                "{name}: login-shell directory {expected_bin:?} missing from {entries:?}"
+            );
+            return Ok(());
+        }
+
+        for (name, shell) in crate::fixture::login_shells()? {
+            let root = tempfile::tempdir()?;
+            let home = root.path().join("home");
+            let xdg = home.join(".config");
+            let login_bin = root.path().join("tools with spaces");
+            fs_err::create_dir_all(&xdg)?;
+            fs_err::create_dir_all(&login_bin)?;
+            let bin = login_bin.display();
+            match name {
+                "zsh" => fs_err::write(
+                    home.join(".zprofile"),
+                    format!("export PATH='{bin}':\"$PATH\"\n"),
+                )?,
+                "bash" => fs_err::write(
+                    home.join(".bash_profile"),
+                    format!("export PATH='{bin}':\"$PATH\"\n"),
+                )?,
+                "sh" | "dash" | "ksh" | "mksh" => fs_err::write(
+                    home.join(".profile"),
+                    format!("PATH='{bin}':\"$PATH\"\nexport PATH\n"),
+                )?,
+                "fish" => {
+                    let dir = xdg.join("fish");
+                    fs_err::create_dir_all(&dir)?;
+                    fs_err::write(
+                        dir.join("config.fish"),
+                        format!("set -gx PATH '{bin}' $PATH\n"),
+                    )?;
+                }
+                "csh" | "tcsh" => {
+                    fs_err::write(home.join(".login"), format!("set path = ('{bin}' $path)\n"))?
+                }
+                "nu" => {
+                    for dir in [
+                        xdg.join("nushell"),
+                        home.join("Library/Application Support/nushell"),
+                    ] {
+                        fs_err::create_dir_all(&dir)?;
+                        fs_err::write(
+                            dir.join("login.nu"),
+                            format!("$env.PATH = ($env.PATH | prepend '{bin}')\n"),
+                        )?;
+                    }
+                }
+                "elvish" => {}
+                other => bail!("unexpected login shell in fixture: {other}"),
+            }
+            let output = timeout(
+                Duration::from_secs(15),
+                Command::new(std::env::current_exe()?)
+                    .args(["--exact", CASE, "--nocapture"])
+                    .env("HOME", &home)
+                    .env("XDG_CONFIG_HOME", &xdg)
+                    .env("PATH", "/usr/bin:/bin")
+                    .env_remove("ZDOTDIR")
+                    .env(CHILD_SHELL, &shell)
+                    .env(CHILD_NAME, name)
+                    .env(CHILD_BIN, &login_bin)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await??;
+            assert!(
+                output.status.success(),
+                "{name} ({}): {}\n{}",
+                shell.display(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subprocess_path_falls_back_to_inherited_path_once_on_failure_and_timeout() -> Result<()>
+    {
+        const CASE: &str = "environment::tests::subprocess_path_falls_back_to_inherited_path_once_on_failure_and_timeout";
+        const MODE: &str = "RIVER_PILOT_TEST_FALLBACK_MODE";
+
+        if let Some(mode) = std::env::var_os(MODE) {
+            enable_login_shell();
+            if mode == "timeout" {
+                // Exercise the real timeout fallback path with a short deadline
+                // so the test stays fast while proving the timeout fired.
+                let started = std::time::Instant::now();
+                let resolved =
+                    subprocess_path_with(Duration::from_millis(400), LOGIN_SHELL_RETRY_INTERVAL)
+                        .await;
+                assert!(resolved.is_none(), "timed-out shell should fall back");
+                assert!(
+                    started.elapsed() >= Duration::from_millis(300),
+                    "hanging shell exited before the timeout elapsed: {:?}",
+                    started.elapsed()
+                );
+            }
+            for _ in 0..2 {
+                let output = command("probe").await?.output().await?;
+                assert!(output.status.success());
+                assert_eq!(output.stdout, b"inherited-fallback");
+            }
+            let output = grouped("probe")
+                .await?
+                .output(None, Leftovers::Kill)
+                .await?;
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"inherited-fallback");
+            return Ok(());
+        }
+
+        let root = tempfile::tempdir()?;
+        let fallback_bin = root.path().join("fallback");
+        fs_err::create_dir(&fallback_bin)?;
+        script(&fallback_bin.join("probe"), "printf inherited-fallback")?;
+
+        let fail_calls = root.path().join("fail-calls");
+        let broken_shell = root.path().join("broken-shell");
+        script(
+            &broken_shell,
+            &format!("echo call >> '{}'\nexit 7", fail_calls.display()),
+        )?;
+
+        let system_sleep = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file())
+            .context("neither /bin/sleep nor /usr/bin/sleep exists")?;
+        let hang_calls = root.path().join("hang-calls");
+        let hanging_shell = root.path().join("hanging-shell");
+        script(
+            &hanging_shell,
+            &format!(
+                "echo call >> '{}'\nexec '{}' 30",
+                hang_calls.display(),
+                system_sleep.display()
+            ),
+        )?;
+
+        let missing_shell = root.path().join("missing-shell");
+
+        for (mode, shell, counter) in [
+            ("fail", &broken_shell, Some(&fail_calls)),
+            ("missing", &missing_shell, None),
+            ("timeout", &hanging_shell, Some(&hang_calls)),
+        ] {
+            let output = timeout(
+                Duration::from_secs(10),
+                Command::new(std::env::current_exe()?)
+                    .args(["--exact", CASE, "--nocapture"])
+                    .env("HOME", root.path())
+                    .env("PATH", &fallback_bin)
+                    .env("SHELL", shell)
+                    .env(MODE, mode)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await??;
+            assert!(
+                output.status.success(),
+                "{mode}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if let Some(counter) = counter {
+                assert_eq!(
+                    fs_err::read_to_string(counter)?.lines().count(),
+                    1,
+                    "{mode}: login shell must be probed at most once"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subprocess_path_retries_in_background_after_failure_or_hang_and_finds_gh() -> Result<()>
+    {
+        const CASE: &str = "environment::tests::subprocess_path_retries_in_background_after_failure_or_hang_and_finds_gh";
+        const MODE: &str = "RIVER_PILOT_TEST_RETRY_MODE";
+        const COUNTER: &str = "RIVER_PILOT_TEST_RETRY_COUNTER";
+        const LOGIN_BIN: &str = "RIVER_PILOT_TEST_RETRY_LOGIN_BIN";
+        const STARTED_GATE: &str = "RIVER_PILOT_TEST_RETRY_STARTED";
+        const RELEASE_GATE: &str = "RIVER_PILOT_TEST_RETRY_RELEASE";
+
+        assert_eq!(LOGIN_SHELL_RETRY_INTERVAL, Duration::from_secs(60));
+
+        if let (
+            Some(mode),
+            Some(counter),
+            Some(login_bin),
+            Some(started_gate),
+            Some(release_gate),
+        ) = (
+            std::env::var_os(MODE),
+            std::env::var_os(COUNTER),
+            std::env::var_os(LOGIN_BIN),
+            std::env::var_os(STARTED_GATE),
+            std::env::var_os(RELEASE_GATE),
+        ) {
+            enable_login_shell();
+            let gh_bin = "gh";
+            let initial_deadline = if mode == "hang-then-succeed" {
+                Duration::from_millis(300)
+            } else {
+                Duration::from_secs(2)
+            };
+
+            // 1) First attempt fails or hangs past its deadline; the command
+            //    falls back to the inherited PATH without failing.
+            let started = Instant::now();
+            assert!(
+                subprocess_path_with(initial_deadline, LOGIN_SHELL_RETRY_INTERVAL)
+                    .await
+                    .is_none(),
+                "{mode:?}: initial failed/hung probe should return None"
+            );
+            if mode == "hang-then-succeed" {
+                assert!(
+                    started.elapsed() >= Duration::from_millis(250),
+                    "hanging shell exited before the timeout elapsed: {:?}",
+                    started.elapsed()
+                );
+            }
+            let first = grouped(gh_bin).await?.output(None, Leftovers::Kill).await?;
+            assert!(first.status.success());
+            assert_eq!(first.stdout, b"inherited-gh");
+
+            // 2) Within the retry cooldown, calls stay non-blocking and do not
+            //    trigger another shell probe.
+            assert!(
+                subprocess_path_with(Duration::from_secs(2), LOGIN_SHELL_RETRY_INTERVAL)
+                    .await
+                    .is_none()
+            );
+            assert_eq!(
+                fs_err::read_to_string(&counter)?.lines().count(),
+                1,
+                "{mode:?}: cooldown must throttle retries"
+            );
+
+            // 3) Once the cooldown elapses (simulated with `Duration::ZERO`),
+            //    concurrent callers kick off at most one single-flight
+            //    background retry and return None immediately without blocking.
+            let trigger_started = Instant::now();
+            let (a, b) = tokio::join!(
+                subprocess_path_with(Duration::from_secs(2), Duration::ZERO),
+                subprocess_path_with(Duration::from_secs(2), Duration::ZERO),
+            );
+            assert!(a.is_none() && b.is_none());
+            assert!(
+                trigger_started.elapsed() < Duration::from_millis(500),
+                "{mode:?}: background retry must not block callers: {:?}",
+                trigger_started.elapsed()
+            );
+
+            // Wait until the background retry is actually running at its gate,
+            // then verify another call still does not block or start a second
+            // retry while the first is in flight.
+            let gate_deadline = Instant::now() + Duration::from_secs(5);
+            while !Path::new(&started_gate).exists() {
+                assert!(
+                    Instant::now() < gate_deadline,
+                    "{mode:?}: background retry never reached its start gate"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let while_running = Instant::now();
+            assert!(
+                subprocess_path_with(Duration::from_secs(2), Duration::ZERO)
+                    .await
+                    .is_none()
+            );
+            assert!(
+                while_running.elapsed() < Duration::from_millis(500),
+                "{mode:?}: call during in-flight retry must not block: {:?}",
+                while_running.elapsed()
+            );
+            let during = grouped(gh_bin).await?.output(None, Leftovers::Kill).await?;
+            assert!(during.status.success());
+            assert_eq!(during.stdout, b"inherited-gh");
+
+            // Release the background retry and wait for it to populate PATH.
+            fs_err::write(&release_gate, "go")?;
+            let settle_deadline = Instant::now() + Duration::from_secs(5);
+            while SUBPROCESS_PATH.get().is_none() {
+                assert!(
+                    Instant::now() < settle_deadline,
+                    "{mode:?}: background retry never populated SUBPROCESS_PATH"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            // 4) Subsequent commands find `gh` from the login shell and keep
+            //    that success cached permanently (no further probes).
+            let expected_gh = PathBuf::from(&login_bin).join(gh_bin);
+            let mut after_grouped = grouped(gh_bin).await?;
+            assert_eq!(
+                Path::new(after_grouped.as_std_mut().get_program()),
+                expected_gh.as_path()
+            );
+            let out = after_grouped.output(None, Leftovers::Kill).await?;
+            assert!(out.status.success());
+            assert_eq!(out.stdout, b"login-shell-gh");
+
+            let mut after_cmd = command(gh_bin).await?;
+            assert_eq!(
+                Path::new(after_cmd.as_std().get_program()),
+                expected_gh.as_path()
+            );
+            let out = after_cmd.output().await?;
+            assert!(out.status.success());
+            assert_eq!(out.stdout, b"login-shell-gh");
+
+            assert!(
+                subprocess_path_with(Duration::from_secs(2), Duration::ZERO)
+                    .await
+                    .is_some()
+            );
+            assert_eq!(
+                fs_err::read_to_string(&counter)?.lines().count(),
+                2,
+                "{mode:?}: expected exactly 1 failed attempt + 1 cached-success retry"
+            );
+            return Ok(());
+        }
+
+        let system_sleep = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file())
+            .context("neither /bin/sleep nor /usr/bin/sleep exists")?;
+
+        for mode in ["fail-then-succeed", "hang-then-succeed"] {
+            let root = tempfile::tempdir()?;
+            let fallback_bin = root.path().join("fallback-bin");
+            let login_bin = root.path().join("login-bin");
+            fs_err::create_dir(&fallback_bin)?;
+            fs_err::create_dir(&login_bin)?;
+            let gh_bin = "gh";
+            script(&fallback_bin.join(gh_bin), "printf inherited-gh")?;
+            script(&login_bin.join(gh_bin), "printf login-shell-gh")?;
+
+            let counter = root.path().join("calls");
+            let started_gate = root.path().join("retry.started");
+            let release_gate = root.path().join("retry.release");
+            let shell = root.path().join("flaky-shell");
+            let first_failure = if mode == "hang-then-succeed" {
+                format!("exec '{}' 30", system_sleep.display())
+            } else {
+                "exit 7".to_owned()
+            };
+            // On call #2+, signal `started_gate` and wait for `release_gate` so
+            // the test deterministically verifies non-blocking single-flight
+            // execution with zero timing assumptions.
+            script(
+                &shell,
+                &format!(
+                    "if [ ! -f '{c}' ]; then\n\
+                       echo 1 > '{c}'\n\
+                       {first_failure}\n\
+                     fi\n\
+                     echo 2 >> '{c}'\n\
+                     echo started > '{sg}'\n\
+                     while [ ! -f '{rg}' ]; do '{sleep}' 0.01; done\n\
+                     printf '\\0RIVER_PILOT_PATH\\0%s\\0' '{login}:/usr/bin:/bin'",
+                    c = counter.display(),
+                    sg = started_gate.display(),
+                    rg = release_gate.display(),
+                    sleep = system_sleep.display(),
+                    login = login_bin.display(),
+                ),
+            )?;
+
+            let output = timeout(
+                Duration::from_secs(15),
+                Command::new(std::env::current_exe()?)
+                    .args(["--exact", CASE, "--nocapture"])
+                    .env("HOME", root.path())
+                    .env("PATH", &fallback_bin)
+                    .env("SHELL", &shell)
+                    .env(MODE, mode)
+                    .env(COUNTER, &counter)
+                    .env(LOGIN_BIN, &login_bin)
+                    .env(STARTED_GATE, &started_gate)
+                    .env(RELEASE_GATE, &release_gate)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await??;
+            assert!(
+                output.status.success(),
+                "{mode}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs_err::read_to_string(&counter)?.lines().count(),
+                2,
+                "{mode}: expected 2 total probes"
+            );
+        }
         Ok(())
     }
 

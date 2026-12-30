@@ -1,7 +1,7 @@
 # LM Studio's local server: local models with no key.
 id = "lmstudio"
 name = "LM Studio"
-description = "Models served locally by LM Studio. No key needed."
+description = "LM Studio's locally served models. No key needed."
 connect = "local"
 order = 210
 # Its logo in Settings, from Simple Icons (https://simpleicons.org).

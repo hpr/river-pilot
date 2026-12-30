@@ -212,9 +212,11 @@ fn page_for(conn: &Connection, host: &str, query: &Query, client: bool) -> Resul
             })
         })
         .flatten();
+    let resolved = facts_batch(conn, &candidates)?;
     let mut events = candidates
         .iter()
-        .map(|row| render(row, &facts(conn, row)?))
+        .zip(resolved.iter())
+        .map(|(row, facts)| render(row, facts))
         .collect::<Result<Vec<_>>>()?;
     if query.hosts && !query.local {
         for event in &mut events {
@@ -259,10 +261,10 @@ fn visible_page_sql(source: u8, client: bool) -> String {
     let eligible = match (client, source) {
         (false, _) => "",
         (true, 0) => {
-            " AND thread_id IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted') IS NOT 1 AND (json_extract(body,'$.host')=?5 OR journal.kind IN ('pr','merged','merge')))"
+            " AND EXISTS (SELECT 1 FROM threads WHERE threads.id=journal.thread_id AND json_extract(threads.body,'$.deleted') IS NOT 1 AND (json_extract(threads.body,'$.host')=?5 OR journal.kind IN ('pr','merged','merge')))"
         }
         (true, _) => {
-            " AND thread_id IN (SELECT id FROM threads WHERE json_extract(body,'$.host')=?5 AND json_extract(body,'$.deleted') IS NOT 1)"
+            " AND EXISTS (SELECT 1 FROM threads WHERE threads.id=items.thread_id AND json_extract(threads.body,'$.host')=?5 AND json_extract(threads.body,'$.deleted') IS NOT 1)"
         }
     };
     match source {
@@ -328,15 +330,121 @@ struct Facts {
 static WHITESPACE: LazyLock<String> =
     LazyLock::new(|| ('\0'..=char::MAX).filter(|c| c.is_whitespace()).collect());
 
+#[cfg(test)]
 static FACTS: LazyLock<String> =
     LazyLock::new(|| format!("SELECT {}", facts_sql(["?1", "?2", "?3", "?4", "?5", "?6"])));
 
+#[cfg(test)]
 fn facts(conn: &Connection, row: &Record) -> Result<Facts> {
     let facts: String = conn.prepare_cached(&FACTS)?.query_row(
         params![row.thread, row.kind, row.data, row.at, row.id, row.source],
         |row| row.get(0),
     )?;
     serde_json::from_str(&facts).context("Decoding activity facts")
+}
+
+static FACTS_BATCH: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH rows AS (
+            SELECT
+                r.key AS idx,
+                json_extract(r.value,'$[0]') AS thread,
+                json_extract(r.value,'$[1]') AS kind,
+                json_extract(r.value,'$[2]') AS data,
+                json_extract(r.value,'$[3]') AS at,
+                json_extract(r.value,'$[4]') AS id,
+                json_extract(r.value,'$[5]') AS source
+            FROM json_each(?1) AS r
+        )
+        SELECT {} FROM rows ORDER BY rows.idx",
+        facts_sql([
+            "rows.thread",
+            "rows.kind",
+            "rows.data",
+            "rows.at",
+            "rows.id",
+            "rows.source",
+        ])
+    )
+});
+
+fn facts_batch(conn: &Connection, candidates: &[Record]) -> Result<Vec<Facts>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows_json = serde_json::to_string(
+        &candidates
+            .iter()
+            .map(|row| {
+                (
+                    &row.thread,
+                    row.kind.as_str(),
+                    row.data.as_str(),
+                    row.at.as_str(),
+                    row.id,
+                    row.source,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+    .context("Encoding activity batch parameters")?;
+    let mut statement = conn.prepare_cached(&FACTS_BATCH)?;
+    let mut resolved = Vec::with_capacity(candidates.len());
+    for row in statement.query_map([rows_json], |row| row.get::<_, String>(0))? {
+        let json = row?;
+        resolved.push(serde_json::from_str(&json).context("Decoding activity facts")?);
+    }
+    ensure!(
+        resolved.len() == candidates.len(),
+        "Batched activity facts returned {} rows for {} candidates",
+        resolved.len(),
+        candidates.len()
+    );
+    Ok(resolved)
+}
+
+#[cfg(test)]
+pub(crate) fn compare_single_vs_batched(
+    conn: &Connection,
+    host: &str,
+    limit: usize,
+    client: bool,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let mut candidates = Vec::with_capacity((limit + 1) * 2);
+    for source_kind in [0, 1] {
+        let sql = visible_page_sql(source_kind, client);
+        let mut statement = conn.prepare_cached(&sql)?;
+        let owner = client.then_some(host);
+        let found = statement.query_map(
+            &params![
+                "9999-12-31T23:59:59.999Z",
+                1_i64,
+                i64::MAX,
+                (limit + 1) as i64,
+                owner,
+                host
+            ][..5 + usize::from(source_kind == 0)],
+            |row| raw(row, source_kind),
+        )?;
+        candidates.extend(found.collect::<rusqlite::Result<Vec<_>>>()?);
+    }
+    candidates.sort_by(|a, b| (&b.at, b.source, b.id).cmp(&(&a.at, a.source, a.id)));
+    candidates.truncate(limit);
+    let single = candidates
+        .iter()
+        .map(|row| render(row, &facts(conn, row)?))
+        .collect::<Result<Vec<_>>>()?;
+    let batched = candidates
+        .iter()
+        .zip(facts_batch(conn, &candidates)?.iter())
+        .map(|(row, facts)| render(row, facts))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((single, batched))
+}
+
+#[cfg(test)]
+pub(crate) fn client_page_sql_for_test(source: u8) -> String {
+    visible_page_sql(source, true)
 }
 
 /// One SQL expression for everything a history row's sentence reads beyond
@@ -616,6 +724,11 @@ pub(crate) fn facts_query() -> &'static str {
 }
 
 #[cfg(test)]
+pub(crate) fn facts_batch_query() -> &'static str {
+    &FACTS_BATCH
+}
+
+#[cfg(test)]
 pub(crate) fn warp_sql() -> String {
     warp_lookup("?1", "?2", "?3", "?4")
 }
@@ -831,16 +944,28 @@ fn stats_filtered(
     Ok(stats)
 }
 
+pub(crate) const SETTLED_FOR_URLS_SQL: &str = "SELECT json_array(json_extract(body,'$.url'),json_extract(body,'$.lastCheckedAt')) \
+ FROM prs \
+ WHERE lower(json_extract(body,'$.url')) IN (SELECT lower(value) FROM json_each(?1)) \
+   AND json_extract(body,'$.url') IN (SELECT value FROM json_each(?1)) \
+   AND json_extract(body,'$.state')!='OPEN'";
+
 /// `[url, lastCheckedAt]` of each PR here that left the open state, however
 /// long ago; with `urls`, only those. An open copy of the same URL checked
 /// before that time, on any host, is stale: `merge_stats` drops it.
 pub(crate) fn settled(conn: &Connection, urls: Option<&[String]>) -> Result<Vec<Value>> {
-    let urls = urls.map(|urls| json!(urls).to_string());
-    rows(
-        conn,
-        "SELECT json_array(json_extract(body,'$.url'),json_extract(body,'$.lastCheckedAt')) FROM prs WHERE json_extract(body,'$.state')!='OPEN' AND (?1 IS NULL OR json_extract(body,'$.url') IN (SELECT value FROM json_each(?1)))",
-        [urls],
-    )
+    let Some(urls) = urls else {
+        return rows(
+            conn,
+            "SELECT json_array(json_extract(body,'$.url'),json_extract(body,'$.lastCheckedAt')) FROM prs WHERE json_extract(body,'$.state')!='OPEN'",
+            [],
+        );
+    };
+    if urls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let urls = json!(urls).to_string();
+    rows(conn, SETTLED_FOR_URLS_SQL, [urls])
 }
 
 /// Whether a PR row's refresh failed on a GitHub rate limit, so its last

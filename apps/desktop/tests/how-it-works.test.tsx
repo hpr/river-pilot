@@ -114,7 +114,7 @@ it('adds a slide for the account this build offers or any provider, showing the 
   expect(live.hasAttribute('inert')).toBe(true);
   expect(
     [...live.querySelectorAll('.add-provider-section')].map((each) => each.textContent),
-  ).toEqual(['Sign in with an account', 'Use an API key', 'Run on this computer']);
+  ).toEqual(['Sign in with an account', 'Use an API key', 'Run your own']);
   expect(
     [...live.querySelectorAll('.add-provider-option-name')].map((each) => each.textContent),
   ).toEqual(['Hosted', 'Alpha', 'Beta', 'Gamma', 'Delta', 'Local']);

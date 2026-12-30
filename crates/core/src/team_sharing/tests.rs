@@ -190,8 +190,8 @@ async fn sidecar_db_crud_constraints_monotonic_versions_and_lifecycle_hooks() ->
             permission: SharePermission::Read,
             writes_paused: false,
             acl: vec![AclRecipient {
-                kind: RecipientKind::Peer,
-                id: "peer-1".into(),
+                kind: RecipientKind::Email,
+                id: "peer@example.com".into(),
             }],
         })
         .is_err()
@@ -229,12 +229,12 @@ async fn sidecar_db_crud_constraints_monotonic_versions_and_lifecycle_hooks() ->
         target_kind: ShareTargetKind::Thread,
         target_id: "thread-1".into(),
         host_ids: vec![host_a.into(), format!(" {host_a} "), host_b.into()],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Write,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer-xyz".into(),
+            kind: RecipientKind::Email,
+            id: "peer-xyz@example.com".into(),
         }],
     })?;
     assert_eq!(s1_updated.id, s1.id);
@@ -242,7 +242,7 @@ async fn sidecar_db_crud_constraints_monotonic_versions_and_lifecycle_hooks() ->
     assert_eq!(s1_updated.version, 2);
     assert_eq!(s1_updated.host_ids, vec![host_a, host_b]);
     assert_eq!(s1_updated.acl.len(), 1);
-    assert_eq!(s1_updated.acl[0].kind, RecipientKind::Peer);
+    assert_eq!(s1_updated.acl[0].kind, RecipientKind::Email);
 
     // Pause writes advances share_set_version.
     let paused = db.set_writes_paused(&s1.id, true)?.unwrap();
@@ -715,6 +715,7 @@ async fn local_only_revert_fail_on_search_peer_sync_briefs_and_sharing() -> Resu
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::from([LOCAL_ONLY_FLAG.to_owned(), "private".to_owned()]),
+        peer_supports_warp_orders: false,
     };
     let peer = Actor::Peer("claiming-peer".into());
 
@@ -1825,6 +1826,7 @@ credential = "none"
         shared,
         os: None,
         home: None,
+        iroh: None,
     };
     assert!(
         filter_hello_capabilities(make_hello(false), false)
@@ -2426,12 +2428,12 @@ async fn property_no_external_work_runs_after_revocation_under_any_op_order() ->
                         target_kind,
                         target_id,
                         host_ids: vec![core.state.host.clone()],
-                        audience_kind: AudienceKind::Peers,
+                        audience_kind: AudienceKind::Emails,
                         permission: SharePermission::Write,
                         writes_paused: false,
                         acl: vec![AclRecipient {
-                            kind: RecipientKind::Peer,
-                            id: "peer-allowed".into(),
+                            kind: RecipientKind::Email,
+                            id: "peer-allowed@example.com".into(),
                         }],
                     })?
                 };
@@ -2446,7 +2448,7 @@ async fn property_no_external_work_runs_after_revocation_under_any_op_order() ->
                             peer_id: "peer-allowed".into(),
                             share_id: share.id.clone(),
                             request_id: format!("prop-{cases_checked}"),
-                            email: None,
+                            email: Some("peer-allowed@example.com".into()),
                             company_domain: None,
                             verified_org: false,
                         },
@@ -2506,8 +2508,8 @@ async fn property_no_external_work_runs_after_revocation_under_any_op_order() ->
                                 permission: s.permission,
                                 writes_paused: false,
                                 acl: vec![AclRecipient {
-                                    kind: RecipientKind::Peer,
-                                    id: "peer-other".into(),
+                                    kind: RecipientKind::Email,
+                                    id: "peer-other@example.com".into(),
                                 }],
                             })?;
                         }

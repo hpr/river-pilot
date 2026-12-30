@@ -8,6 +8,10 @@ publish = false
 [lib]
 name = "river_pilot_harness"
 
+[[bin]]
+name = "river-pilot-code-mode-worker"
+path = "src/bin/code_mode_worker.rs"
+
 [features]
 # What only a test may name: `isolation::ToolIsolation::none`, a daemon whose
 # tool commands run in its own cgroup. Enabled by dev-dependencies alone, so
@@ -20,6 +24,7 @@ desktop-test = []
 [dependencies]
 anyhow = "1"
 base64 = "0.23"
+bytes = "1"
 fs-err = { version = "3", features = ["tokio"] }
 futures-util = "0.3"
 httpdate = "1"
@@ -27,6 +32,7 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 parking_lot = "0.12"
 reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "rustls", "stream"] }
 river-pilot-process = { path = "../process", features = ["tokio"] }
+rquickjs = "0.15.0"
 rustls-provider = { path = "../rustls-provider" }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
@@ -35,6 +41,7 @@ serde_yaml = "0.9.34"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
+zstd = "0.14"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["fs", "process", "signal", "user"] }

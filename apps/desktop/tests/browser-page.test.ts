@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
+import { listen, type EventCallback } from '@tauri-apps/api/event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { address, browserCall, BrowserPage, covered } from '../src/BrowserPage';
+import { deliverFrameKey } from '../src/frameKeys';
+import { send } from '../src/keys';
+import { attachNavigationInputs, keyboardNavigationDirection } from '../src/navigationInputs';
+import { defaultConfig } from '../src/types';
 import { browserTab, emptyWorkspace, isDocumentTab, openTab } from '../src/workspace';
 
 const host = vi.hoisted(() => ({
@@ -321,6 +326,163 @@ it('still occludes and restores the browser frame on menu, modal, popover, and l
     expect(host.invoke.mock.calls.at(-1)?.[0]).toBe('browser_show');
 
     expect(rectSpy).toHaveBeenCalled();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it('gives Back to the page first, and to the window once the page has none', async () => {
+  const { pane, root, tab } = mountActiveBrowser();
+  const go = vi.fn(() => true);
+  const detach = attachNavigationInputs(window, go, defaultConfig);
+  let went = true;
+  host.invoke.mockImplementation((command) =>
+    Promise.resolve(
+      command === 'browser_step'
+        ? went
+        : command === 'browser_show'
+          ? { url: tab.url, steps: { back: true, forward: false } }
+          : null,
+    ),
+  );
+  // As the host hears it from the page's own window, once the pane has the tab on screen.
+  pane.className = 'workspace-panel';
+  const back = () =>
+    act(async () => {
+      deliverFrameKey(
+        {
+          key: '[',
+          code: '',
+          metaKey: false,
+          ctrlKey: true,
+          shiftKey: false,
+          altKey: false,
+          repeat: false,
+          fromBrowser: true,
+        },
+        (event) => keyboardNavigationDirection(event, defaultConfig) !== undefined,
+      );
+    });
+  try {
+    await act(async () =>
+      root.render(
+        createElement(BrowserPage, { tab, active: true, update: () => {}, fail: () => {} }),
+      ),
+    );
+    const bar = (name: string) =>
+      pane.querySelector<HTMLButtonElement>(`.browser-bar [aria-label="${name}"]`)!;
+    expect([bar('Back').disabled, bar('Forward').disabled]).toEqual([false, true]);
+
+    await back();
+    expect(host.invoke).toHaveBeenLastCalledWith(
+      'browser_step',
+      expect.objectContaining({ id: 'tab-1', steps: -1 }),
+    );
+    expect(go).not.toHaveBeenCalled();
+
+    // The address bar gives way to the page's own address.
+    const address = pane.querySelector<HTMLInputElement>('[aria-label="Address"]')!;
+    address.focus();
+    await back();
+    expect(document.activeElement).not.toBe(address);
+
+    went = false;
+    await back();
+    expect(go).toHaveBeenCalledExactlyOnceWith('back');
+
+    // From the address bar on, key after key is the page's while it has a place to go to: each
+    // is pressed where the focus really is.
+    went = true;
+    go.mockClear();
+    const press = () =>
+      act(async () => {
+        document.activeElement!.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: '[',
+            ctrlKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+    const steps = () => host.invoke.mock.calls.filter(([command]) => command === 'browser_step');
+    for (const leave of [
+      press,
+      () => act(async () => pane.querySelector<HTMLFormElement>('.browser-bar')!.requestSubmit()),
+    ]) {
+      address.focus();
+      await leave();
+      expect(document.activeElement).not.toBe(address);
+      host.invoke.mockClear();
+      await press();
+      await press();
+      expect(steps()).toHaveLength(2);
+    }
+    expect(go).not.toHaveBeenCalled();
+
+    // The menu's Back is the window's, wherever the cursor is.
+    host.invoke.mockClear();
+    address.focus();
+    await act(async () => void send('navigate_back'));
+    expect(host.invoke).not.toHaveBeenCalledWith('browser_step', expect.anything());
+    expect(go).toHaveBeenCalledOnce();
+  } finally {
+    detach();
+    await act(async () => root.unmount());
+  }
+});
+
+it('keeps what the page says of its steps over an answer that comes late', async () => {
+  const { app, pane, root, tab, runFrame } = mountActiveBrowser();
+  const answers: ((seen: unknown) => void)[] = [];
+  host.invoke.mockImplementation((command) =>
+    command === 'browser_show'
+      ? new Promise((resolve) => answers.push(resolve))
+      : Promise.resolve(null),
+  );
+  vi.mocked(listen).mockClear();
+  const at = (back: boolean, forward: boolean) => ({ url: tab.url, steps: { back, forward } });
+  /** A dialog over the page comes and goes, so the window asks for the page again. */
+  const reopen = async () => {
+    const dialog = document.createElement('dialog');
+    dialog.setAttribute('open', '');
+    app.append(dialog);
+    await flushMutationsAndFrame(runFrame);
+    dialog.remove();
+    await flushMutationsAndFrame(runFrame);
+  };
+  const disabled = () =>
+    ['Back', 'Forward'].map(
+      (name) =>
+        pane.querySelector<HTMLButtonElement>(`.browser-bar [aria-label="${name}"]`)!.disabled,
+    );
+  try {
+    await act(async () =>
+      root.render(
+        createElement(BrowserPage, { tab, active: true, update: () => {}, fail: () => {} }),
+      ),
+    );
+    // A page still without an address says nothing of its steps; the next answer does.
+    await act(async () => answers.shift()!(null));
+    expect(disabled()).toEqual([false, false]);
+    await reopen();
+    await act(async () => answers.shift()!(at(true, false)));
+    expect(disabled()).toEqual([false, true]);
+
+    await reopen();
+    expect(answers).toHaveLength(1);
+
+    const says = vi.mocked(listen).mock.calls[0][1] as EventCallback<unknown>;
+    await act(async () =>
+      says({
+        event: 'river-pilot-browser-page',
+        id: 1,
+        payload: { id: tab.id, steps: { back: false, forward: true } },
+      }),
+    );
+    expect(disabled()).toEqual([true, false]);
+    await act(async () => answers.shift()!(at(true, false)));
+    expect(disabled()).toEqual([true, false]);
   } finally {
     await act(async () => root.unmount());
   }

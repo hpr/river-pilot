@@ -4,6 +4,11 @@ name = "OpenAI"
 description = "OpenAI's models through its API, with your API key."
 connect = "key"
 keyUrl = "https://platform.openai.com/api-keys"
+# How its project and service-account keys start, as OpenAI's own Codex CLI
+# lists them (`OPENAI_API_KEY_PREFIXES`, at cfbdbdc):
+# https://github.com/openai/codex/blob/main/codex-rs/network-proxy/src/credential_broker/providers/openai.rs
+# Not a bare `sk-`, which its older keys share with other vendors' keys.
+keyPrefixes = ["sk-proj-", "sk-svcacct-"]
 default = true
 order = 20
 # Its logo in Settings: OpenAI's Blossom, as Lobe Icons draws it

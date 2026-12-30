@@ -1,7 +1,7 @@
 # Ollama on this machine: local models with no key.
 id = "ollama"
 name = "Ollama"
-description = "Models running locally in Ollama. No key needed."
+description = "Ollama's locally running models. No key needed."
 connect = "local"
 order = 200
 # Its logo in Settings, from Simple Icons (https://simpleicons.org).

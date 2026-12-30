@@ -1,9 +1,12 @@
 # Fireworks AI's OpenAI-compatible Chat Completions API.
 id = "fireworks"
 name = "Fireworks AI"
-description = "Open models on Fireworks AI, with your API key."
+description = "Fireworks AI's open models, with your API key."
 connect = "key"
 keyUrl = "https://fireworks.ai/account/api-keys"
+# How its keys start: "a standard Fireworks key (`fw_...`)":
+# https://docs.fireworks.ai/firepass
+keyPrefixes = ["fw_"]
 order = 110
 # Its logo in Settings: the mark in fireworks.ai's header, its three paths
 # as one, scaled onto the 24-unit grid. Fireworks AI's trademark, shown only

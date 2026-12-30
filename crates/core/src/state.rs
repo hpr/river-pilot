@@ -752,7 +752,11 @@ fn last_messages_by_thread(store: &Store, ids: &[&str]) -> Result<HashMap<String
     })? {
         let (tid, body) = row?;
         if let Some(body) = body {
-            let item: Item = serde_json::from_str(&body).context("decoding last message")?;
+            let mut value: Value = serde_json::from_str(&body).context("decoding last message")?;
+            store
+                .live_running
+                .resolve(Some(&tid), std::slice::from_mut(&mut value));
+            let item: Item = serde_json::from_value(value).context("decoding last message")?;
             out.insert(tid, item);
         }
     }

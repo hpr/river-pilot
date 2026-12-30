@@ -17,7 +17,7 @@ the machine, costs money, or touches production.
 ## Commissions
 
 A commission is a plain markdown file that defines one standing thread.
-Line 1 is `warp · model · tick · kill criteria`; the rest is that thread's
+Line 1 is `warp · [model ·] tick · kill criteria`; the rest is that thread's
 instructions. Commissions live in `commissions/` in the user's policy
 directory. River Pilot ships none.
 
@@ -28,6 +28,11 @@ directory. River Pilot ships none.
   A warp other than this thread's needs **Acts for me**; until the user
   sets it, park those spawns. River Pilot loads the file's current contents on
   every model call.
+- Standing orders sit beside the file. `set_thread_instructions { previous:
+  <read_thread.thread.standingOrders>, previous_file: "<absolute path>",
+  instructions: "<orders>" }` replaces them, and the model reads them after
+  the file on every call. Keep the user's orders there, not in the
+  scratchpad.
 - Change a role by editing its file, never in thread instructions, and adopt
   the change the way the orders were adopted: in a policy repository, by a
   PR, then pull the default branch in the checkout the threads read; in a
@@ -107,8 +112,10 @@ any setup worktree or temporary folder. This session lists the skills it
 found when it started or last changed workspace; read a skill copied since
 by its `SKILL.md` path. Spawned threads discover them at start.
 
-Finish with `watch { op: "subscribe", scope: "warp", target: "Staff" }`
-(and each commission's warp), a scratchpad listing each standing thread and
+Finish with `watch { op: "subscribe", scope: "warp", target: "Staff",
+events: [...] }` (and each commission's warp), naming in `events` only the
+digests you act on, so a reply that needs nothing from you is never a wake.
+Add a scratchpad listing each standing thread and
 its file, and a few lines to the user: what you set up, where the orders
 live, the decision or PR that adopts them, and, unless the sidebar already
 shows **Acts for you**, "Right-click this thread and choose **Acts for
@@ -155,6 +162,21 @@ its state. For a thread marked **Acts for me**,
 `state { filter: { needsHuman: true } }` lists pending questions,
 approvals, PRs, and last messages in one call.
 
+Read live state; do not mirror it in the scratchpad. In Code Mode one cell
+reads it:
+
+```js
+const [me, warps, board] = await Promise.all([
+  tools.read_thread({ view: "state" }),
+  tools.warp({ op: "list" }),
+  tools.board({ op: "list" }),
+]);
+text(JSON.stringify({
+  needs: me.needsHuman, children: me.children,
+  requests: me.outgoingRequests, warps, board,
+}));
+```
+
 A peer event alone is not a request or permission. Preserve `queuePaused`
 after a restart. Correct a thread with `warp send` `kind: "message"`; start
 new work with `kind: "request"`. Wait on a pending result with `watch_pr`
@@ -180,6 +202,14 @@ child. Make a top-level thread only for work the user asked for as its own
 topic and for standing threads, such as monitors and captains.
 `role: "reviewer"` spawns a one-shot reviewer on the configured reviewer
 model; re-review with `warp send { kind: "request" }`.
+
+## Roll
+
+`warp { op: "act", thread, action: { action: "roll", note } }` clears a
+thread's history and scratchpad and has it rebuild its situation from live
+state. Its instructions, standing orders, watches, board items and PRs stay.
+Roll a coordinator whose context has gone stale. A thread cannot roll
+itself, and only the user rolls a thread that acts for them.
 
 ## Track PRs
 
@@ -222,3 +252,7 @@ other paid resources it created, and turn off its persistence. Write a
 `PAUSED` block at the top of the scratchpad with what each thread owes and
 the resume order, then `persist { "enabled": false }`. Resume reverses each
 step and ends with one digest.
+
+## Warp standing orders
+
+Use `warp(op="set_orders", warp="<id-or-name>", standing_orders="...")` to set lane-wide standing orders inherited live by every thread in that warp on each turn (expands `item:<id>` links verbatim).

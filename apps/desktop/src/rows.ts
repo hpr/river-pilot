@@ -755,6 +755,27 @@ function deferred(entry: Entry): boolean {
   return true;
 }
 
+/** Floor change emitted when `rowsStore` trims, reloads, or releases a thread's `turns` rows. */
+export type TurnsFloorChange =
+  | { kind: 'trim'; threadId: string; floor: number; keepIds: ReadonlySet<string> }
+  | { kind: 'floor'; threadId: string; floor: number }
+  | { kind: 'release'; threadId: string };
+
+/** Question ID answered by `entry`, if any. */
+export function answeredQuestionId(entry: TurnEntry): string | undefined {
+  if (entry.kind !== 'user' && entry.kind !== 'peer') return undefined;
+  if (entry.answerTo) return entry.answerTo;
+  if (entry.message?.type === 'answer') return entry.message.question;
+  if (entry.id.startsWith('answer-')) return entry.id.slice('answer-'.length);
+  return undefined;
+}
+
+const turnsFloorListeners = new Set<(change: TurnsFloorChange) => void>();
+
+function emitTurnsFloor(change: TurnsFloorChange) {
+  turnsFloorListeners.forEach((listener) => listener(change));
+}
+
 /** The app's one row store, fed by `river-pilot-rows`. */
 export const rowsStore = {
   get: () => current,
@@ -786,6 +807,27 @@ export const rowsStore = {
       floors,
     );
     current = rows;
+    if (floors.size) {
+      const lowered = new Map<string, number>();
+      for (const entry of entries) {
+        if (entry.tbl !== 'turns' || !entry.row) continue;
+        const { threadId, seq } = turnKey(entry.key);
+        const floor = floors.get(threadId);
+        if (
+          floor !== undefined &&
+          Number.isFinite(floor) &&
+          seq < floor &&
+          rows.turns.get(threadId)?.has(seq)
+        ) {
+          const prev = lowered.get(threadId);
+          if (prev === undefined || seq < prev) lowered.set(threadId, seq);
+        }
+      }
+      for (const [threadId, seq] of lowered) {
+        floors.set(threadId, seq);
+        emitTurnsFloor({ kind: 'floor', threadId, floor: seq });
+      }
+    }
     subscribers.forEach((subscriber) => subscriber());
     changeListeners.forEach((listener) => listener(changes));
     return changes;
@@ -806,6 +848,11 @@ export const rowsStore = {
    */
   floorTurns(threadId: string, floor: number) {
     floors.set(threadId, floor);
+    if (floor !== Infinity) emitTurnsFloor({ kind: 'floor', threadId, floor });
+  },
+  /** Current `turns` row floor for `threadId`, if any. */
+  turnsFloor(threadId: string): number | undefined {
+    return floors.get(threadId);
   },
   /** A page of `threadId`'s rows is being read: tail rows below its floor wait for it. */
   readingTurns(threadId: string) {
@@ -822,6 +869,7 @@ export const rowsStore = {
     const waited = reading.get(threadId) ?? [];
     reading.delete(threadId);
     floors.set(threadId, floor);
+    if (floor !== Infinity) emitTurnsFloor({ kind: 'floor', threadId, floor });
     // A page read at the seq a row already holds may still be newer: a
     // running reply's text moves no log seq. It replaces that row; a row the
     // tail holds at a later seq stays.
@@ -857,17 +905,71 @@ export const rowsStore = {
     const newer = waited.filter((entry) => entry.seq > asOf);
     if (newer.length) this.apply({ entries: newer, through: 0 });
   },
+  /**
+   * Trims `threadId`'s held `turns` rows down to the newest `maxRows`, dropping
+   * older rows and their `held` seq entries so a later `loadOlder` read brings
+   * them back, and raises the thread's floor to the oldest kept row seq.
+   * Returns the new floor (`before` cursor) and dropped rows' entries when rows
+   * were dropped, else `undefined`.
+   */
+  trimTurns(
+    threadId: string,
+    maxRows: number,
+  ): { floor: number; dropped: TurnEntry[][]; keepIds: ReadonlySet<string> } | undefined {
+    const rows = current.turns.get(threadId);
+    if (!rows || maxRows <= 0 || rows.size <= maxRows) return undefined;
+    const seqs = [...rows.keys()].sort((a, b) => a - b);
+    let dropCount = seqs.length - maxRows;
+    // Never trim a turn row that still holds a live streaming entry.
+    for (let i = 0; i < dropCount; i++) {
+      const entries = rows.get(seqs[i]);
+      if (entries?.some((entry) => entry.kind !== 'work' && entry.state === 'running')) {
+        dropCount = i;
+        break;
+      }
+    }
+    if (dropCount <= 0) return undefined;
+    const next = new Map(rows);
+    const dropped: TurnEntry[][] = [];
+    for (let i = 0; i < dropCount; i++) {
+      const seq = seqs[i];
+      const entries = rows.get(seq);
+      if (entries) dropped.push(entries);
+      next.delete(seq);
+      held.delete(`turns\0${JSON.stringify([threadId, seq])}`);
+    }
+    const floor = seqs[dropCount];
+    floors.set(threadId, floor);
+    const keepIds = new Set<string>();
+    for (const entries of next.values()) {
+      for (const entry of entries) {
+        const questionId = answeredQuestionId(entry);
+        if (questionId) keepIds.add(questionId);
+      }
+    }
+    for (const queued of current.queued.values()) {
+      if (queued.threadId === threadId && queued.answerTo) keepIds.add(queued.answerTo);
+    }
+    current = { ...current, turns: new Map(current.turns).set(threadId, next) };
+    subscribers.forEach((subscriber) => subscriber());
+    emitTurnsFloor({ kind: 'trim', threadId, floor, keepIds });
+    return { floor, dropped, keepIds };
+  },
   /** Stops holding `threadId`'s `turns` rows and drops them, with the seqs they were held at. */
   releaseTurns(threadId: string) {
     floors.delete(threadId);
     reading.delete(threadId);
-    if (!current.turns.has(threadId)) return;
+    if (!current.turns.has(threadId)) {
+      emitTurnsFloor({ kind: 'release', threadId });
+      return;
+    }
     for (const at of [...held.keys()])
       if (at.startsWith('turns\0') && turnKey(at.slice(6)).threadId === threadId) held.delete(at);
     const turns = new Map(current.turns);
     turns.delete(threadId);
     current = { ...current, turns };
     subscribers.forEach((subscriber) => subscriber());
+    emitTurnsFloor({ kind: 'release', threadId });
   },
   /** Tells views about a peer's change; a peer's threads are not rows here. */
   peer({ threadId, changed, event }: PeerChange) {
@@ -939,6 +1041,10 @@ export const rowsStore = {
   onChanges(listener: Listener) {
     changeListeners.add(listener);
     return () => void changeListeners.delete(listener);
+  },
+  onTurnsFloor(listener: (change: TurnsFloorChange) => void) {
+    turnsFloorListeners.add(listener);
+    return () => void turnsFloorListeners.delete(listener);
   },
 };
 

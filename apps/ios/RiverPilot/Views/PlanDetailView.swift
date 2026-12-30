@@ -108,16 +108,7 @@ struct PlanDetailView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Tasks").font(.headline)
                     ForEach(todos) { task in
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: DocStep.symbol(task.status))
-                                .font(.footnote)
-                                .foregroundStyle(DocStep.color(task.status))
-                                .frame(width: 16)
-                            Text(task.content)
-                                .font(.subheadline)
-                                .strikethrough(task.status == "cancelled")
-                                .foregroundStyle(task.status == "cancelled" ? .secondary : .primary)
-                        }
+                        PlanTodoRow(task: task)
                     }
                 }
             }
@@ -215,6 +206,38 @@ struct PlanDetailView: View {
             // A plan that already shows stays, rather than an error in its place.
             self.error = "Could not load plan: \(error.localizedDescription)"
         }
+    }
+}
+
+/// One task in a plan's checklist, sharing `TaskMark` with Markdown task lists.
+private struct PlanTodoRow: View {
+    let task: PlanTask
+
+    @Environment(\.readingFontSize) private var readingFontSize
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var em: CGFloat { ReadingSize.scaledValue(readingFontSize, for: dynamicTypeSize) }
+    private var gap: CGFloat { max(7, em * 0.5) }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: gap) {
+            if let state = MarkdownTaskState(planStatus: task.status) {
+                TaskMark(state: state)
+                    .frame(minWidth: em, alignment: .center)
+            } else {
+                Image(systemName: "xmark.circle")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.Palette.muted)
+                    .frame(minWidth: em, alignment: .center)
+                    .accessibilityLabel("Cancelled")
+            }
+            Text(task.content)
+                .font(.subheadline)
+                .strikethrough(task.status == "cancelled")
+                .foregroundStyle(task.status == "cancelled" ? .secondary : .primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 

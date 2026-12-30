@@ -210,12 +210,18 @@ impl From<client::Lookup> for Lookup {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DaemonAddress {
     pub endpoint_id: String,
     pub relays: Vec<String>,
     pub lookup: Lookup,
     pub addrs: Vec<String>,
+}
+
+impl fmt::Debug for DaemonAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        client::DaemonAddress::from(self.clone()).fmt(f)
+    }
 }
 
 impl From<DaemonAddress> for client::DaemonAddress {

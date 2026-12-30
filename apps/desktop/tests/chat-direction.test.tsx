@@ -96,11 +96,30 @@ it.each(['ltr', 'auto', 'rtl'] as const satisfies readonly ChatDirectionMode[])(
     expect(user.querySelector('.user-text')?.getAttribute('dir')).toBe(expectedDir);
 
     const textarea = container.querySelector<HTMLTextAreaElement>('.mention-input textarea')!;
-    const overlay = container.querySelector<HTMLElement>('.mention-overlay')!;
+    // Without mentions/chips, `.mention-overlay` is omitted to avoid redundant DOM work on plain typing.
+    expect(container.querySelector('.mention-overlay')).toBeNull();
     expect(textarea.getAttribute('dir')).toBe(expectedDir);
-    expect(overlay.getAttribute('dir')).toBe(expectedDir);
     if (direction === 'auto') {
       expect(getComputedStyle(textarea).getPropertyValue('unicode-bidi')).toBe('plaintext');
+    }
+
+    // With a mention present, `.mention-overlay` mounts with the same direction and bidi mode.
+    await act(async () =>
+      root.render(
+        <ChatTextDirection value={direction}>
+          <UserMessage item={item} fail={fail} />
+          <MentionTextarea
+            aria-label="Message"
+            value={`${mixed} ${mentionToken({ id: 'chief', title: 'Chief' })}`}
+            onChange={() => {}}
+          />
+        </ChatTextDirection>,
+      ),
+    );
+    const overlay = container.querySelector<HTMLElement>('.mention-overlay')!;
+    expect(overlay).not.toBeNull();
+    expect(overlay.getAttribute('dir')).toBe(expectedDir);
+    if (direction === 'auto') {
       expect(getComputedStyle(overlay).getPropertyValue('unicode-bidi')).toBe('plaintext');
     }
 
@@ -121,11 +140,12 @@ it.each(['ltr', 'auto', 'rtl'] as const satisfies readonly ChatDirectionMode[])(
 );
 
 it('switches existing prose live without reversing application chrome', async () => {
+  const mixedWithMention = `${mixed} ${mentionToken({ id: 'chief', title: 'Chief' })}`;
   await act(async () =>
     root.render(
       <ChatTextDirection value="ltr">
         <UserMessage item={item} fail={fail} />
-        <MentionTextarea aria-label="Message" value={mixed} onChange={() => {}} />
+        <MentionTextarea aria-label="Message" value={mixedWithMention} onChange={() => {}} />
       </ChatTextDirection>,
     ),
   );
@@ -135,7 +155,7 @@ it('switches existing prose live without reversing application chrome', async ()
     root.render(
       <ChatTextDirection value="rtl">
         <UserMessage item={item} fail={fail} />
-        <MentionTextarea aria-label="Message" value={mixed} onChange={() => {}} />
+        <MentionTextarea aria-label="Message" value={mixedWithMention} onChange={() => {}} />
       </ChatTextDirection>,
     ),
   );

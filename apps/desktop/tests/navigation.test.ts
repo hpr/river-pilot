@@ -5,9 +5,11 @@ import {
   NAVIGATION_LIMIT,
   savedThreadLocation,
   type Location,
+  type NavigationEntry,
+  type NavigationView,
 } from '../src/navigation';
 import { destinationName } from '../src/destinations';
-import { closeTab, savedWorkspace } from '../src/workspace';
+import { closeTab, savedWorkspace, type WorkspaceTab } from '../src/workspace';
 
 function setup(initial: Location = { thread: 'a' }) {
   const values = new Map<string, string>();
@@ -17,7 +19,7 @@ function setup(initial: Location = { thread: 'a' }) {
       values.set(key, value);
     },
   };
-  const capture = vi.fn(() => ({
+  const capture = vi.fn((): NavigationView => ({
     status: { id: 'event', offset: -8, top: 320, height: 480, needsTop: 20 },
   }));
   return { storage, capture, history: createNavigation(initial, storage, capture) };
@@ -41,7 +43,10 @@ describe('thread workspace navigation', () => {
         JSON.stringify({ active: scratchpad.id, tabs: [document, scratchpad] }),
       );
       expect(savedThreadLocation('b')).toEqual({ thread: 'b', document: scratchpad });
-      storage.setItem('river-pilot-workspace-b', JSON.stringify({ active: kind, tabs: [document] }));
+      storage.setItem(
+        'river-pilot-workspace-b',
+        JSON.stringify({ active: kind, tabs: [document] }),
+      );
       expect(savedThreadLocation('b')).toEqual({ thread: 'b', document });
     },
   );
@@ -365,6 +370,146 @@ describe('navigation history', () => {
     reloaded.navigate(destination);
     expect(reloaded.getState().current.location).toEqual(destination);
     expect(reloaded.getState().back).toHaveLength(1);
+  });
+
+  it('counts every step of a quick run of them', () => {
+    const { history } = setup();
+    for (const thread of ['b', 'c', 'd']) history.navigate({ thread });
+    expect([history.go('back'), history.go('back')]).toEqual([true, true]);
+    expect(history.getState().current.location.thread).toBe('b');
+    expect(history.go('forward')).toBe(true);
+    expect(history.getState().current.location.thread).toBe('c');
+  });
+
+  it('passes over a place it is told to skip, both ways, and keeps it in its order', () => {
+    const { history } = setup();
+    for (const thread of ['gone', 'b', 'gone', 'c']) history.navigate({ thread });
+    const threads = (entries: readonly NavigationEntry[]) =>
+      entries.map((entry) => entry.location.thread);
+    const skip = ({ thread }: Location) => thread === 'gone';
+    expect(history.next('back', skip)?.location.thread).toBe('b');
+    history.go('back', skip);
+    expect(history.getState().current.location.thread).toBe('b');
+    expect(threads(history.getState().forward)).toEqual(['c', 'gone']);
+    history.go('back', skip);
+    expect(history.getState().current.location.thread).toBe('a');
+    expect(history.next('back', skip)).toBeUndefined();
+    expect(history.go('back', skip)).toBe(false);
+    history.go('forward', skip);
+    history.go('forward', skip);
+    expect(history.getState().current.location.thread).toBe('c');
+    expect(threads(history.getState().back)).toEqual(['a', 'gone', 'b', 'gone']);
+    expect(history.next('forward', skip)).toBeUndefined();
+  });
+
+  it('lists the places to go to, each once at its nearest, and goes straight to one', () => {
+    const { history } = setup();
+    for (const thread of ['b', 'gone', 'a', 'b', 'c']) history.navigate({ thread });
+    const threads = (entries: NavigationEntry[]) => entries.map(({ location }) => location.thread);
+    const skip = ({ thread }: Location) => thread === 'gone';
+    const places = history.places('back', skip);
+    expect(threads(places)).toEqual(['b', 'a']);
+    expect(history.places('forward', skip)).toEqual([]);
+
+    expect(history.go('back', skip, places[1])).toBe(true);
+    expect(history.getState().current.location.thread).toBe('a');
+    expect(threads(history.getState().back)).toEqual(['a', 'b', 'gone']);
+    expect(threads(history.places('forward', skip))).toEqual(['b', 'c']);
+    // One chosen from a list made before the step is no longer there to go to.
+    expect(history.go('back', skip, places[0])).toBe(false);
+    // Nor is one that is gone since the list was made.
+    const [next] = history.places('forward', skip);
+    expect(history.go('forward', ({ thread }) => thread === 'b', next)).toBe(false);
+  });
+
+  it('keeps what was saved of the places a step passes over', () => {
+    const { history, capture } = setup();
+    const shown = (top: number) =>
+      capture.mockReturnValue({
+        status: { id: 'event', offset: 0, top, height: 480, needsTop: 0 },
+      });
+    shown(1);
+    history.navigate({ thread: 'gone' });
+    shown(2);
+    history.navigate({ thread: 'c' });
+    shown(3);
+    history.go('back', ({ thread }) => thread === 'gone');
+    expect(history.getState().current.view?.status?.top).toBe(1);
+    expect(history.getState().forward.map((entry) => entry.view?.status?.top)).toEqual([3, 2]);
+  });
+
+  it('knows a document the user opened from one that came along', () => {
+    const { history } = setup();
+    const file: WorkspaceTab = {
+      id: 'file',
+      kind: 'file',
+      path: '/notes.txt',
+      cwd: '/',
+      host: null,
+    };
+    expect(history.opened()).toBe(false);
+    history.navigate({ thread: 'a', document: file }, { opened: true });
+    expect(history.opened()).toBe(true);
+    history.navigate({ thread: 'b' });
+    history.go('back');
+    expect(history.opened()).toBe(false);
+    // Opened again where it is already in front, such as by a link to a line of it.
+    history.navigate({ thread: 'a', document: file }, { opened: true });
+    expect(history.opened()).toBe(true);
+    history.navigate({ thread: 'a', document: file, destination: 'prs' });
+    history.navigate({ thread: 'a', document: file });
+    expect(history.opened()).toBe(false);
+  });
+
+  it('keeps with each place where its conversation was being read, also from behind a page', () => {
+    const { history, capture } = setup();
+    const at = (id: string) => ({ id, offset: 0 });
+    capture.mockReturnValue({ chat: at('early') });
+    history.navigate({ thread: 'a', item: 'later' });
+    capture.mockReturnValue({ chat: null, chatFront: true });
+    history.navigate({ thread: 'a', item: 'later', destination: 'prs' });
+    // A page covers the conversation: there is nothing to read its place from.
+    capture.mockReturnValue({});
+    history.go('back');
+    expect(history.getState().current.view).toEqual({ chat: null, chatFront: true });
+    history.navigate({ thread: 'b' });
+    history.go('back');
+    expect(history.getState().current.view).toEqual({ chat: null, chatFront: true });
+    history.go('back');
+    expect(history.getState().current.view?.chat).toEqual(at('early'));
+  });
+
+  it('restores a session saved while places had browser history indices', () => {
+    const { storage } = setup();
+    storage.setItem(
+      NAVIGATION_KEY,
+      JSON.stringify({
+        base: 7,
+        back: [{ location: { thread: 'a' } }],
+        current: { location: { thread: 'b' } },
+        forward: [{ location: { thread: 'c' } }],
+      }),
+    );
+    const history = createNavigation({}, storage);
+    expect(history.getState()).toEqual({
+      back: [{ location: { thread: 'a' } }],
+      current: { location: { thread: 'b' } },
+      forward: [{ location: { thread: 'c' } }],
+    });
+    history.go('back');
+    expect(history.getState().current.location.thread).toBe('a');
+  });
+
+  it('never steps to the place already on screen', () => {
+    const { history } = setup();
+    history.navigate({ thread: 'b' });
+    history.navigate({ thread: 'a' }, { replace: true });
+    expect(history.next('back')).toBeUndefined();
+    expect(history.go('back')).toBe(false);
+    history.navigate({ thread: 'c' });
+    history.go('back');
+    expect(history.getState().current.location.thread).toBe('a');
+    expect(history.next('back')).toBeUndefined();
   });
 
   it('unsubscribes listeners', () => {

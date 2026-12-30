@@ -25,6 +25,7 @@ export const SETTINGS_INDEX = [
       'Web search',
       'Serper',
       'Memory',
+      'Code Mode',
       'Sidebar',
       'Briefs',
       'HTML previews',

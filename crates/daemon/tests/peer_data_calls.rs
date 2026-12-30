@@ -71,6 +71,7 @@ impl Connection {
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         };
         let line = match role {
             Role::Control => serde_json::to_string(&Line::<ControlMsg>::Hello(hello))?,

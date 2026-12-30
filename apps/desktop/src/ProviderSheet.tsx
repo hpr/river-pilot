@@ -1,6 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { claimEscape } from './hooks';
-import { imeKey } from './keys';
 import { showInfoDialog } from './inputModality';
 
 const paths = {
@@ -14,6 +13,12 @@ const paths = {
   models: 'm12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5',
   order: 'M7 4v16m-4-4 4 4 4-4M17 20V4m-4 4 4-4 4 4',
   key: 'M15 14a6 6 0 1 0-5-5l-7 7v5h5v-3h3v-3zM16.5 7.5h.01',
+  more: 'M5 12h.01M12 12h.01M19 12h.01',
+  star: 'm12 3.5 2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 16.9l-5.2 2.8 1-5.9L3.5 9.7l5.9-.8z',
+  refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 4.5V11h-6.5',
+  search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4',
+  thread: 'M4 5h16v11H9l-5 4z',
+  back: 'm15 5-7 7 7 7',
 };
 
 export function ProviderGlyph({ name }: { name: keyof typeof paths }) {
@@ -26,7 +31,7 @@ export function ProviderGlyph({ name }: { name: keyof typeof paths }) {
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.8"
+      strokeWidth={name === 'more' ? 2.6 : 1.8}
       strokeLinecap="round"
       strokeLinejoin="round"
     >
@@ -59,7 +64,7 @@ export function ProviderSheet({
       className="modal provider-sheet"
       onKeyDown={(event) => {
         event.stopPropagation();
-        if (!imeKey(event.nativeEvent) && claimEscape(event.nativeEvent)) close();
+        if (claimEscape(event.nativeEvent)) close();
       }}
       onCancel={(event) => {
         event.preventDefault();
@@ -120,10 +125,10 @@ export function ProviderGuide() {
           <div className="provider-topic">
             <ProviderGlyph name="order" />
             <div>
-              <h3>Set provider order</h3>
+              <h3>Provider order</h3>
               <p>
                 Without a provider prefix, Pilot uses the first provider in this list that offers
-                the model. Use the arrows next to Name to change the order.
+                the model.
               </p>
             </div>
           </div>

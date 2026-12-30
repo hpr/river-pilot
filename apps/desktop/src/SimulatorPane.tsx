@@ -8,6 +8,7 @@ import {
   type SimulatorActivityEntry,
 } from './simulatorActivity';
 import { SIMULATORS_CHANGED_EVENT } from './ThreadSimulators';
+import { escapeKey } from './keys';
 import type { Thread, Warp } from './types';
 import './simulator.css';
 
@@ -372,7 +373,7 @@ function SimulatorViewport({
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setFoldMenuOpen(false);
+      if (escapeKey(event)) setFoldMenuOpen(false);
     };
     document.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);

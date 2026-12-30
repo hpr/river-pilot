@@ -921,12 +921,23 @@ fn note(log: &Path, line: &str) {
 /// yet let run (`crate::unstarted`).
 #[cfg(windows)]
 fn end_unstarted_children(gone: &std::process::Child, log: &Path) {
-    let line = match crate::unstarted::end_unstarted_children(gone) {
-        Ok(0) => return,
-        Ok(ended) => format!("ended programs the daemon never started: {ended}"),
-        Err(error) => format!("ending programs the daemon never started: {error}"),
-    };
-    note(log, &line);
+    match crate::unstarted::end_unstarted_children(gone) {
+        Ok(sweep) => {
+            if sweep.ended > 0 {
+                note(
+                    log,
+                    &format!("ended programs the daemon never started: {}", sweep.ended),
+                );
+            }
+            for detail in sweep.left_alone {
+                note(log, &detail);
+            }
+        }
+        Err(error) => note(
+            log,
+            &format!("ending programs the daemon never started: {error}"),
+        ),
+    }
 }
 
 /// Parses a Windows `daemon.pid` entry (`"<pid> <creation_time_100ns>"` or legacy `"<pid>"`).

@@ -2719,6 +2719,7 @@ async fn a_change_before_the_request_goes_sends_nothing() -> Result<()> {
         provider,
         model: "gpt-test-mini".into(),
         owned_by: None,
+        listing_prefers_search_tool: false,
     };
     let checks = AtomicUsize::new(0);
     let pinned = Pinned {
@@ -3554,4 +3555,41 @@ fn resumed_human_turn_after_interruption_uses_original_request_and_stays_eligibl
     )?;
     assert!(exchange(&store.conn, &store.host, CHAT, resumed_seq)?.is_none());
     Ok(())
+}
+
+#[test]
+fn same_service_rejects_custom_providers_with_different_routing_headers() {
+    use std::collections::BTreeMap;
+
+    use crate::provider::{Api, CustomHeaders, Provider};
+    use river_pilot_harness::Credential;
+
+    let mut tenant_a = Provider::new(
+        "gw-a",
+        Api::Responses,
+        "https://gateway.example.com/v1",
+        Credential::Session("shared-acct".into()),
+    );
+    tenant_a.preset = "custom".into();
+    tenant_a.headers =
+        CustomHeaders::from_map(BTreeMap::from([("x-tenant".into(), "alpha".into())]));
+
+    let mut tenant_b = Provider::new(
+        "gw-b",
+        Api::Responses,
+        "https://gateway.example.com/v1",
+        Credential::Session("shared-acct".into()),
+    );
+    tenant_b.preset = "custom".into();
+    tenant_b.headers =
+        CustomHeaders::from_map(BTreeMap::from([("x-tenant".into(), "beta".into())]));
+
+    assert!(
+        !same_service(&tenant_a, &tenant_b),
+        "providers with different routing headers must not share Tab-suggestion context"
+    );
+
+    let mut tenant_a_sibling = tenant_b.clone();
+    tenant_a_sibling.headers = tenant_a.headers.clone();
+    assert!(same_service(&tenant_a, &tenant_a_sibling));
 }

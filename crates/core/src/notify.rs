@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::{borrow::Cow, path::Path, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, params};
@@ -119,6 +119,7 @@ pub fn publish(
     };
     let priority = input.priority;
     let item = input.into_item(thread_id)?;
+    let alert_text = Some(crate::notification_text::plain(&item.text));
     let id = item.id.clone();
     crate::agent::try_emit(
         core,
@@ -127,6 +128,7 @@ pub fn publish(
             item: Box::new(item),
             input_id: input_id.to_owned(),
             priority,
+            alert_text,
         },
     )?;
     core.state
@@ -327,6 +329,11 @@ impl Store {
     }
 }
 
+enum AlertMessage<'a> {
+    Clean(&'a str),
+    Markdown(&'a str),
+}
+
 pub fn runtime_event(
     core: &Core,
     thread_id: &str,
@@ -340,11 +347,21 @@ pub fn runtime_event(
         return;
     };
     let (message, item, priority) = match event {
-        RuntimeEvent::Notification { item, priority, .. } => {
-            (Some(item.text.as_str()), Some(item.id.as_str()), *priority)
-        }
+        RuntimeEvent::Notification {
+            item,
+            priority,
+            alert_text,
+            ..
+        } => (
+            Some(match alert_text.as_deref() {
+                Some(clean) => AlertMessage::Clean(clean),
+                None => AlertMessage::Markdown(item.text.as_str()),
+            }),
+            Some(item.id.as_str()),
+            *priority,
+        ),
         _ => (
-            completion.map(|item| item.text.as_str()),
+            completion.map(|item| AlertMessage::Markdown(item.text.as_str())),
             completion.map(|item| item.id.as_str()),
             Priority::Normal,
         ),
@@ -381,7 +398,7 @@ fn notify(
     core: &Core,
     thread_id: &str,
     status: Status,
-    message: Option<&str>,
+    message: Option<AlertMessage<'_>>,
     item: Option<&str>,
     priority: Priority,
 ) {
@@ -421,6 +438,11 @@ fn notify(
     if !alert(priority, enabled, shown(core, thread_id)) {
         return;
     }
+    let clean: Option<Cow<'_, str>> = message.map(|message| match message {
+        AlertMessage::Clean(text) => Cow::Borrowed(text),
+        AlertMessage::Markdown(text) => Cow::Owned(crate::notification_text::plain(text)),
+    });
+    let message = clean.as_deref();
     crate::modules::on_user_alert(
         core,
         &crate::modules::UserAlert {
@@ -538,10 +560,12 @@ pub fn reminder(core: &Core, thread_id: &str, body: &str) {
     if shown(core, thread_id) {
         return;
     }
-    match notification_title(&state.store.lock(), thread_id) {
+    let body = crate::notification_text::plain(body);
+    let title = notification_title(&state.store.lock(), thread_id);
+    match title {
         Ok(Some(title)) => core.platform.show_notification(
             &title,
-            body,
+            &body,
             &sound,
             Some(&NotificationTarget {
                 thread_id: thread_id.to_owned(),
@@ -685,6 +709,7 @@ mod tests {
         let notification = RuntimeEvent::Notification {
             input_id: "input".into(),
             priority: Priority::Normal,
+            alert_text: None,
             item: Box::new(
                 NotifyUser {
                     message: "PR ready".into(),
@@ -1143,6 +1168,7 @@ mod tests {
             item: Box::new(item),
             input_id: input.into(),
             priority: Priority::Normal,
+            alert_text: None,
         })?;
         event["threadId"] = json!(thread);
         Ok(event)
@@ -1304,6 +1330,7 @@ mod tests {
                 ),
                 input_id: String::new(),
                 priority: Priority::Urgent,
+                alert_text: None,
             })
         };
         let waiting = RuntimeEvent::Status {
@@ -1515,6 +1542,7 @@ mod tests {
                 ),
                 input_id: String::new(),
                 priority: Priority::Urgent,
+                alert_text: None,
             })
         };
         let waiting = RuntimeEvent::Status {
@@ -1542,5 +1570,285 @@ mod tests {
         for sound in ["../Glass", "/tmp/Glass", "not-a-system-alert-sound"] {
             assert!(preview(sound).await.is_err());
         }
+    }
+
+    #[test]
+    fn notification_runtime_event_alert_text_is_additive_and_backward_compatible() -> Result<()> {
+        // Older payloads without `alertText` still deserialize cleanly.
+        let legacy = json!({
+            "kind": "notification",
+            "inputId": "u1",
+            "priority": "urgent",
+            "item": {
+                "id": "n1",
+                "threadId": "t1",
+                "kind": "assistant",
+                "state": "complete",
+                "text": "**Done**",
+                "notification": true
+            }
+        });
+        let parsed: RuntimeEvent = serde_json::from_value(legacy)?;
+        match parsed {
+            RuntimeEvent::Notification {
+                ref item,
+                ref input_id,
+                priority,
+                ref alert_text,
+            } => {
+                assert_eq!(item.text, "**Done**");
+                assert_eq!(input_id, "u1");
+                assert_eq!(priority, Priority::Urgent);
+                assert_eq!(*alert_text, None);
+            }
+            other => panic!("expected Notification, got {other:?}"),
+        }
+        // `alert_text: None` is omitted from serialized JSON.
+        let encoded_none = serde_json::to_value(&parsed)?;
+        assert!(
+            encoded_none.get("alertText").is_none(),
+            "alert_text: None must be skipped: {encoded_none}"
+        );
+
+        // `alert_text: Some(...)` serializes as camelCase `alertText` and round-trips.
+        let with_alert = RuntimeEvent::Notification {
+            item: Box::new(
+                NotifyUser {
+                    message: "**Done**".into(),
+                    priority: Priority::Normal,
+                    needs: Vec::new(),
+                }
+                .into_item("t1")?,
+            ),
+            input_id: "u1".into(),
+            priority: Priority::Normal,
+            alert_text: Some("Done".into()),
+        };
+        let encoded_some = serde_json::to_value(&with_alert)?;
+        assert_eq!(encoded_some["alertText"], "Done");
+        assert_eq!(encoded_some["item"]["text"], "**Done**");
+        let decoded: RuntimeEvent = serde_json::from_value(encoded_some)?;
+        match decoded {
+            RuntimeEvent::Notification { alert_text, .. } => {
+                assert_eq!(alert_text.as_deref(), Some("Done"));
+            }
+            other => panic!("expected Notification, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn notifications_clean_markdown_for_alerts_while_keeping_transcript_titles_fixed_lines_and_relays()
+    -> Result<()> {
+        struct AlertRecorder {
+            alerts: parking_lot::Mutex<Vec<(Status, Option<String>)>>,
+        }
+        impl crate::modules::ExtensionModule for AlertRecorder {
+            fn id(&self) -> &'static str {
+                "test-notify-alert-recorder"
+            }
+            fn on_user_alert(&self, _core: &Core, alert: &crate::modules::UserAlert<'_>) {
+                self.alerts
+                    .lock()
+                    .push((alert.status, alert.message.map(str::to_owned)));
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let (thread_id, input_id) = active_request(&mut store)?;
+        // Put Markdown-like tokens in the warp and thread title to confirm titles stay untouched.
+        let warp = store.create_warp("**Warp**")?;
+        store.assign_warp(&thread_id, Some(&warp.id))?;
+        store.patch(json!({"id": thread_id, "title": "`Title` _raw_"}))?;
+
+        let reporter = Uuid::new_v4().to_string();
+        let boss = Uuid::new_v4().to_string();
+        for (id, title) in [(&reporter, "Reporter"), (&boss, "Boss")] {
+            store.create(
+                id,
+                title,
+                Workspace {
+                    cwd: root.path().to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    observed_at: String::new(),
+                    remote: None,
+                },
+            )?;
+        }
+        store.set_reports_to(&reporter, Some(boss.clone()))?;
+
+        let mut config = Config::default();
+        config.notifications.on_idle = true;
+        config.notifications.on_waiting = true;
+        config.notifications.on_failed = true;
+        let state = State::new(
+            Install {
+                root: root.path().to_path_buf(),
+                resource_dir: root.path().to_path_buf(),
+                system_config_dir: root.path().to_path_buf(),
+                version: "test".into(),
+            },
+            store,
+            config,
+            None,
+        )?;
+        let recorder = Arc::new(AlertRecorder {
+            alerts: parking_lot::Mutex::new(Vec::new()),
+        });
+        let _guard = crate::modules::register_for_hosts(&[&state.host], recorder.clone());
+        let window = Arc::new(Broadcast::default());
+        let core = Core::new(Arc::new(state), window.clone(), window.clone());
+        let mut frames = window.subscribe();
+
+        let take_frames = |frames: &mut tokio::sync::broadcast::Receiver<Arc<str>>| {
+            std::iter::from_fn(|| frames.try_recv().ok())
+                .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+                .collect::<Vec<_>>()
+        };
+
+        // 1. `notify::publish` cleans alertText, show_notification, and UserAlert.message,
+        //    never double-cleans inline-code Markdown (`**bold**`), and keeps Markdown in transcript.
+        let raw_markdown = "**Done.** Check `**literal**` and [the report](https://example.com/r).";
+        let expected_clean = "Done. Check **literal** and the report.";
+        let published = super::publish(
+            &core,
+            &thread_id,
+            Some(&input_id),
+            json!({"message": raw_markdown}),
+        )?;
+        let item_id = published["id"].as_str().unwrap();
+        let stored = core.state.store.lock().item(&thread_id, item_id)?.unwrap();
+        assert_eq!(stored["text"], raw_markdown, "transcript keeps Markdown");
+
+        let emitted = take_frames(&mut frames);
+        let runtime_notif = emitted
+            .iter()
+            .find(|f| f["event"] == "river-pilot-event" && f["payload"]["kind"] == "notification")
+            .expect("notification runtime event emitted");
+        assert_eq!(runtime_notif["payload"]["alertText"], expected_clean);
+        assert_eq!(runtime_notif["payload"]["item"]["text"], raw_markdown);
+
+        let desktop_notif = emitted
+            .iter()
+            .find(|f| f["platform"] == "notification")
+            .expect("desktop notification shown");
+        assert_eq!(desktop_notif["title"], "**Warp** · `Title` _raw_");
+        assert_eq!(desktop_notif["body"], expected_clean);
+        assert_eq!(
+            std::mem::take(&mut *recorder.alerts.lock()),
+            vec![(Status::Idle, Some(expected_clean.to_owned()))]
+        );
+
+        // 2. Relayed notification to another thread stays raw Markdown.
+        super::publish(&core, &reporter, None, json!({"message": raw_markdown}))?;
+        let (peer_events, _) = core.state.store.lock().take_peers(&boss, None)?;
+        assert_eq!(peer_events.len(), 1);
+        assert_eq!(peer_events[0].text, raw_markdown);
+
+        // 3. Final reply (`Status::Idle` with completion item) cleans Markdown for both
+        //    show_notification and UserAlert.message.
+        let completion_item = NotifyUser {
+            message: "## Ready\n\nSee [PR](https://github.com/acme/app/pull/7)".into(),
+            priority: Priority::Normal,
+            needs: Vec::new(),
+        }
+        .into_item(&thread_id)?;
+        runtime_event(
+            &core,
+            &thread_id,
+            &RuntimeEvent::Status {
+                status: Status::Idle,
+                turn: false,
+                failed_on: None,
+            },
+            Some(&completion_item),
+        );
+        let emitted = take_frames(&mut frames);
+        let desktop_reply = emitted
+            .iter()
+            .find(|f| f["platform"] == "notification")
+            .expect("completion notification shown");
+        assert_eq!(desktop_reply["body"], "Ready. See PR");
+        assert_eq!(
+            std::mem::take(&mut *recorder.alerts.lock()),
+            vec![(Status::Idle, Some("Ready. See PR".to_owned()))]
+        );
+
+        // 4. Legacy RuntimeEvent::Notification with `alert_text: None` still cleans item.text.
+        runtime_event(
+            &core,
+            &thread_id,
+            &RuntimeEvent::Notification {
+                item: Box::new(
+                    NotifyUser {
+                        message: "Legacy *event*".into(),
+                        priority: Priority::Normal,
+                        needs: Vec::new(),
+                    }
+                    .into_item(&thread_id)?,
+                ),
+                input_id: String::new(),
+                priority: Priority::Normal,
+                alert_text: None,
+            },
+            None,
+        );
+        let emitted = take_frames(&mut frames);
+        let desktop_legacy = emitted
+            .iter()
+            .find(|f| f["platform"] == "notification")
+            .expect("legacy notification shown");
+        assert_eq!(desktop_legacy["body"], "Legacy event");
+        assert_eq!(
+            std::mem::take(&mut *recorder.alerts.lock()),
+            vec![(Status::Idle, Some("Legacy event".to_owned()))]
+        );
+
+        // 5. Fixed status lines stay untouched and carry no UserAlert.message.
+        for (status, expected_body) in [
+            (Status::Waiting, "Needs your input"),
+            (Status::Failed, "Turn failed"),
+            (Status::Disconnected, "Agent disconnected"),
+        ] {
+            runtime_event(
+                &core,
+                &thread_id,
+                &RuntimeEvent::Status {
+                    status,
+                    turn: false,
+                    failed_on: None,
+                },
+                None,
+            );
+            let emitted = take_frames(&mut frames);
+            let desktop = emitted
+                .iter()
+                .find(|f| f["platform"] == "notification")
+                .expect("status notification shown");
+            assert_eq!(desktop["body"], expected_body);
+            assert_eq!(
+                std::mem::take(&mut *recorder.alerts.lock()),
+                vec![(status, None)]
+            );
+        }
+
+        // 6. `reminder()` cleans Markdown while keeping title untouched.
+        super::reminder(
+            &core,
+            &thread_id,
+            "Check **release** at [PR](https://github.com/acme/app/pull/12)",
+        );
+        let emitted = take_frames(&mut frames);
+        let desktop_reminder = emitted
+            .iter()
+            .find(|f| f["platform"] == "notification")
+            .expect("reminder notification shown");
+        assert_eq!(desktop_reminder["title"], "**Warp** · `Title` _raw_");
+        assert_eq!(desktop_reminder["body"], "Check release at PR");
+        Ok(())
     }
 }

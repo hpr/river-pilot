@@ -65,6 +65,7 @@ fn far_end() -> Result<tempfile::TempDir> {
         shared: false,
         os: None,
         home: None,
+        iroh: None,
     }));
     fs_err::write(dir.path().join("hello"), format!("{hello}\n"))?;
     river_pilot_harness::fixture::executable(

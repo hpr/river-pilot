@@ -14,6 +14,7 @@ import {
   type UpdateChannel,
   type UpdateStatus,
 } from './updateInstall';
+import { listenHere } from './windowEvents';
 
 export function useUpdates() {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
@@ -152,7 +153,7 @@ export function useUpdates() {
         checkRunning.current = running;
         setStatus(payload);
       }),
-      listen('river-pilot-check-update', () => void check()),
+      listenHere('river-pilot-check-update', () => void check()),
       listen<{ received: number; total: number | null }>(
         'river-pilot-update-progress',
         ({ payload }) => {

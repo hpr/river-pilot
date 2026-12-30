@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { copyText } from './clipboard';
 import { DestinationHeader } from './DestinationHeader';
 import { historySummary } from './destinations';
+import { useKeptScroll } from './keptScroll';
+import { useKeptChoice, useKeptText } from './keptState';
 import { openWebUrl, safeWebUrl } from './openLink';
 import { workflow } from './api';
 import { watchRows } from './rows';
@@ -82,8 +84,13 @@ export function Activity({
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(active);
   const [copied, setCopied] = useState(false);
-  const [query, setQuery] = useState('');
-  const [kind, setKind] = useState<WorkKind>();
+  const [query, setQuery] = useKeptText(page ? 'river-pilot-history-query' : undefined);
+  const [kind, setKind] = useKeptChoice<WorkKind>(page ? 'river-pilot-history-kind' : undefined);
+  const pageRef = useKeptScroll(
+    useRef<HTMLElement>(null),
+    'river-pilot-history-scroll',
+    'sessionStorage',
+  );
   const sessionRef = useRef<{ active: boolean; inFlightKey: string }>({
     active: true,
     inFlightKey: '',
@@ -179,7 +186,7 @@ export function Activity({
   const threads = new Map(report?.threads.map((thread) => [thread.id, thread]));
   const warps = new Map(report?.warps.map((warp) => [warp.id, warp.name]));
   return (
-    <section className="work-log" aria-label="Work log">
+    <section ref={page ? pageRef : undefined} className="work-log" aria-label="Work log">
       {page && (
         <DestinationHeader name="History" counts={report && historySummary(count, plannedCount)} />
       )}

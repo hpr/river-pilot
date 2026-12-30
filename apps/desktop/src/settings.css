@@ -133,6 +133,29 @@
   color: var(--text);
 }
 
+/* A narrow window has no room beside the page: the search and the pages go above it. */
+@media (max-width: 640px) {
+  .settings-window {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .settings-side {
+    /* Zoomed in, the list scrolls before it takes the page's room, or Done's. */
+    max-height: 38vh;
+    overflow-y: auto;
+    padding: 14px 14px 10px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .settings-side h2 {
+    padding: 0 4px;
+  }
+  .settings-nav {
+    display: flex;
+    flex-wrap: wrap;
+  }
+}
+
 /* One page: its name, its settings, and the foot. */
 .settings-main {
   display: grid;
@@ -144,7 +167,34 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 14px 10px 24px;
+  /* The cross is drawn where the page under it ends; the square it lights up in reaches
+     past that, as the back arrow's does on the other side. */
+  padding: 14px 14px 18px 24px;
+}
+/* The header's icons are one size and one quiet look: lit, in the same square, when pointed
+   at. Refresh on a provider's page is the other. */
+.modal .settings-head button.settings-close {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.modal .settings-head button.settings-close:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.settings-close svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
 }
 .settings-head h3 {
   margin: 0;
@@ -262,6 +312,17 @@
   min-width: 160px;
   max-width: 320px;
 }
+/* In a narrow window a menu as wide as its longest choice would cover its own question. */
+@media (max-width: 640px) {
+  .modal .settings-body label:has(> select) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+  }
+  .settings-body label > select {
+    width: 100%;
+    max-width: none;
+  }
+}
 .completion-model {
   position: relative;
   grid-template-columns: minmax(0, 1fr) fit-content(55%);
@@ -346,6 +407,8 @@
   max-width: 64ch;
   font-size: 12px;
   line-height: 1.45;
+  /* A long path breaks, and does not widen the page. */
+  overflow-wrap: anywhere;
 }
 .settings-body p.key-error {
   color: var(--error);
@@ -577,7 +640,8 @@
 }
 .provider-tools {
   margin-left: auto;
-  margin-right: 10px;
+  /* As far from the cross as Refresh's arrows are from Add provider. */
+  margin-right: 2px;
 }
 .settings-head:has(.provider-tools) {
   flex-wrap: wrap;
@@ -595,13 +659,19 @@
 .provider-glyph {
   flex: none;
 }
+/* Reading again is an aside, as in the model picker: quiet until pointed at, in no frame. */
 .modal .provider-intro button[aria-label] {
   width: 28px;
   min-height: 28px;
   padding: 0;
   justify-content: center;
-  background: var(--canvas);
-  border-color: var(--border);
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.modal .provider-intro button[aria-label]:hover:enabled {
+  background: var(--hover);
+  color: var(--text);
 }
 .provider-refresh[aria-busy='true'] svg {
   animation: delivery-spin 1s linear infinite;
@@ -646,7 +716,6 @@
   color: var(--muted);
 }
 .settings-body .provider-details details.settings-more > summary,
-.provider-details .provider-models > button,
 .provider-details .saved-resets .reset-link {
   display: flex;
   align-items: center;
@@ -663,10 +732,10 @@
   list-style: none;
   text-align: left;
 }
-.provider-details > details > summary::-webkit-details-marker {
+.provider-account > details > summary::-webkit-details-marker {
   display: none;
 }
-.provider-details > details > summary::after {
+.provider-account > details > summary::after {
   content: '';
   border: solid var(--muted);
   border-width: 1.5px 1.5px 0 0;
@@ -676,26 +745,23 @@
   transform: rotate(45deg);
   flex: none;
 }
-.provider-details > details[open] > summary::after {
+.provider-account > details[open] > summary::after {
   transform: rotate(135deg);
 }
-.provider-details > details > summary:has(.muted)::after {
+.provider-account > details > summary:has(.muted)::after {
   margin-left: 4px;
 }
-.provider-details .provider-models > button .provider-glyph {
-  margin-left: auto;
-}
-.provider-details > details > summary .muted {
+.provider-account > details > summary .muted {
   margin-left: auto;
   text-align: right;
   font-weight: 400;
   font-size: 12px;
   overflow-wrap: anywhere;
 }
-.provider-details > details[open] {
+.provider-account > details[open] {
   padding-bottom: 12px;
 }
-.provider-details > details > summary:hover,
+.provider-account > details > summary:hover,
 .provider-details .reset-link:hover {
   color: var(--unread);
 }
@@ -709,20 +775,119 @@
   .provider-row .settings-group.provider-details {
     padding-inline: 10px;
   }
-  .provider-edit-row .provider-actions {
-    margin-left: auto;
-  }
-  .modal .settings-body .provider-edit-row label.provider-name-field {
-    flex-basis: 100%;
-  }
 }
+/* No provider yet: the parts of setup's Connect step, at the size of a settings page. */
 .provider-empty {
   display: grid;
-  justify-items: start;
-  gap: 10px;
-  padding: 16px;
-  border: 1px dashed var(--border);
-  border-radius: 12px;
+  gap: 12px;
+  padding-top: 2px;
+}
+.provider-empty h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.provider-empty > p {
+  margin: -8px 0 2px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.modal .provider-empty .setup-offer {
+  gap: 4px;
+  padding: 14px 16px 16px;
+  border-radius: 10px;
+}
+.modal .provider-empty .setup-offer-head {
+  margin-bottom: 8px;
+}
+.modal .provider-empty .how-promo-brand svg {
+  height: 16px;
+}
+.modal .provider-empty .setup-offer-badge {
+  padding: 2px 7px;
+  font-size: 10px;
+}
+.modal .provider-empty .setup-offer-free {
+  gap: 5px;
+  margin-bottom: 2px;
+}
+.modal .provider-empty .setup-offer-free li {
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.modal .provider-empty .setup-offer-free svg {
+  width: 13px;
+  height: 13px;
+}
+.modal .provider-empty .setup-offer-title {
+  font-size: 16px;
+}
+.modal .provider-empty .setup-offer-text {
+  font-size: 12px;
+}
+.modal .provider-empty .setup-offer-action {
+  margin-top: 8px;
+}
+.modal .provider-empty .setup-providers {
+  gap: 8px;
+}
+.modal .provider-empty .setup-providers > .setup-or {
+  margin: 2px 0 4px;
+}
+.modal .provider-empty .setup-tiles {
+  grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+  gap: 8px;
+}
+.modal .provider-empty .setup-tiles button.setup-tile {
+  gap: 7px;
+  min-height: 40px;
+  padding: 6px 7px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+.modal .provider-empty .setup-tile .provider-icon,
+.modal .provider-empty .setup-tile-plus {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+}
+.modal .provider-empty .setup-tile .provider-icon svg {
+  width: 14px;
+  height: 14px;
+}
+.modal .provider-empty .setup-tile-more > span {
+  white-space: normal;
+  overflow: visible;
+}
+.provider-kicker {
+  margin: 0;
+  color: var(--subtle);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+.provider-listhead {
+  display: flex;
+  justify-content: flex-end;
+  margin: 4px 2px -4px;
+}
+.provider-liststate {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--warning);
+  font-size: 12px;
+  font-weight: 500;
+}
+.provider-liststate::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
 }
 .provider-list {
   display: grid;
@@ -737,29 +902,42 @@
   grid-template-columns: minmax(0, 1fr);
   gap: 0;
 }
-.provider-row + .provider-row {
+.provider-row + .provider-row,
+.provider-cols + .provider-row {
   border-top: 1px solid var(--border);
 }
+/* One grid for the heading and every row: provider, models, usage, chevron. */
+.provider-cols,
 .provider-line {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 96px 156px 14px;
   align-items: center;
-  gap: 8px;
+  column-gap: 9px;
   padding-right: 12px;
+}
+.provider-cols {
+  height: 26px;
+  /* The first heading starts at the row's own left edge, over the logos. */
+  padding-left: 10px;
+  background: var(--panel);
+  color: var(--subtle);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.provider-line {
+  position: relative;
+  cursor: pointer;
 }
 .provider-details .error-details {
   padding: 0;
 }
-.provider-line > button:not(.provider-summary) {
-  flex: none;
-}
 .modal .settings-body button.provider-summary {
   display: flex;
-  flex: 1;
   align-items: center;
   gap: 10px;
   min-width: 0;
-  min-height: 48px;
-  padding: 8px 10px;
+  min-height: 52px;
+  padding: 8px 0 8px 10px;
   border: 0;
   border-radius: 0;
   background: none;
@@ -774,6 +952,61 @@
 .provider-row[data-open] {
   background: color-mix(in srgb, var(--text) 3%, transparent);
 }
+/* Rows that need attention highlight the problem beside the provider. */
+.provider-row[data-tone='warn'] > .provider-line {
+  background: color-mix(in srgb, var(--warning) 7%, transparent);
+  box-shadow: inset 2px 0 var(--warning);
+}
+.provider-row[data-tone='error'] > .provider-line {
+  background: color-mix(in srgb, var(--error) 8%, transparent);
+  box-shadow: inset 2px 0 var(--error);
+}
+.provider-row[data-added] > .provider-line {
+  animation: provider-added 1.8s ease-out;
+}
+@keyframes provider-added {
+  from {
+    background: color-mix(in srgb, var(--success) 26%, transparent);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .provider-row[data-added] > .provider-line {
+    animation: none;
+  }
+}
+.provider-usage {
+  grid-column: 3;
+  grid-row: 1 / span 2;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.provider-count {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.provider-fix {
+  grid-column: 1;
+  grid-row: 2;
+  /* Align with the name after the inset, logo and gap. */
+  padding: 0 0 10px 50px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+@container (max-width: 520px) {
+  .provider-cols,
+  .provider-line {
+    grid-template-columns: minmax(0, 1fr) 80px 0 14px;
+  }
+  .provider-cols > :nth-child(3),
+  .provider-usage {
+    visibility: hidden;
+  }
+}
 .provider-title {
   display: grid;
   flex: 1;
@@ -781,8 +1014,15 @@
   gap: 1px;
 }
 .provider-name {
+  margin: 0;
   font-size: 13px;
   font-weight: 500;
+  white-space: nowrap;
+}
+.settings-badge.provider-leads {
+  border-color: color-mix(in srgb, var(--unread) 45%, var(--border));
+  background: color-mix(in srgb, var(--unread) 10%, transparent);
+  color: var(--unread);
 }
 .provider-status {
   overflow: hidden;
@@ -816,6 +1056,8 @@
   background: var(--error);
 }
 .provider-chevron {
+  grid-column: 4;
+  grid-row: 1 / span 2;
   flex: none;
   width: 14px;
   height: 14px;
@@ -828,6 +1070,102 @@
 }
 .provider-row[data-open] .provider-chevron {
   transform: rotate(90deg);
+}
+/* The way back from a provider's page, in Settings' own heading. */
+.settings-head h3.settings-back-title {
+  display: flex;
+  min-width: 0;
+}
+/* The arrow and where it goes back to are one button, lit as one when pointed at. Its words
+   stand where a page's title does, the arrow in the square before them. */
+.modal .settings-head button.settings-back {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  /* The arrow's own left edge, not its square's, stands on the page's. */
+  margin-left: -6px;
+  padding: 0 10px 0 6px;
+  border: 0;
+  background: none;
+  /* A way back, not the page's title: smaller and quieter than one. */
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+.modal .settings-head button.settings-back:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.settings-back svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* One provider's page: what it is and how it stands, then each thing about it in a card. */
+.settings-group .settings-group.provider-page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  padding-top: 4px;
+}
+.provider-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.provider-hero > .provider-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 11px;
+}
+.provider-hero > .provider-icon svg {
+  width: 24px;
+  height: 24px;
+}
+.provider-hero .provider-title {
+  gap: 4px;
+}
+.provider-hero .provider-name {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.provider-hero .provider-limits-inline {
+  flex: 0 0 170px;
+}
+.provider-section {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.provider-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 26px;
+}
+.modal .settings-body .provider-section-head input {
+  width: 200px;
+  min-height: 26px;
+  margin: 0;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.provider-card {
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--canvas);
+  list-style: none;
+  overflow: hidden;
 }
 @media (prefers-reduced-motion: reduce) {
   .provider-chevron {
@@ -842,29 +1180,191 @@
   border-top: 1px solid var(--border);
   background: var(--panel);
 }
-.provider-details > :not(details, .saved-resets, .provider-models) {
+.provider-details > :not(details, .saved-resets) {
   padding-block: 8px;
 }
 .provider-details > * + * {
   border-top: 1px solid var(--border);
 }
-/* Keep the provider editor from showing through the model names on glass. */
-.provider-models .provider-sheet-body {
-  background: var(--surface);
-}
-.provider-models ul {
-  list-style: none;
-  margin: 0;
+.provider-page .settings-group.provider-details {
+  gap: 14px;
   padding: 0;
-  max-height: min(440px, 60vh);
-  overflow: auto;
-  user-select: text;
+  border-top: 0;
+  background: none;
+}
+.provider-page .provider-details > * {
+  padding-block: 0;
+  border-top: 0;
+}
+/* An account's own blocks: who is signed in, what is left, its credit and plan. */
+.provider-account {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+.provider-account > :not(details, .saved-resets) {
+  padding-block: 8px;
+}
+.provider-account > * + * {
+  border-top: 1px solid var(--border);
+}
+.provider-page .provider-account {
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--canvas);
+}
+.provider-account > .provider-wallet-card {
+  margin-block: 10px;
+  border-top: 1px solid var(--border);
+}
+/* Its key, name and address, a line each. */
+.settings-group .settings-group.provider-fields {
+  display: grid;
+  gap: 0;
+}
+.modal .settings-body .provider-fields > label {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  margin: 0;
+  padding: 6px 12px 6px 14px;
+}
+.provider-fields > * + * {
+  border-top: 1px solid var(--border);
+}
+.provider-fields > label > span:first-child {
+  color: var(--muted);
+  font-size: 12px;
+}
+.modal .settings-body .provider-fields input {
+  margin: 0;
+}
+.settings-body .provider-fields > p {
+  max-width: none;
+  margin: 0;
+  padding: 10px 12px 10px 14px;
+  font-size: 12px;
+}
+/* Its models, and the threads on it: a line each. */
+.provider-models li,
+.provider-threads li {
+  display: grid;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 0 8px 0 14px;
+  font-size: 12.5px;
 }
 .provider-models li {
-  padding: 10px 0;
+  grid-template-columns: minmax(0, 1fr) auto 66px 26px;
+  user-select: text;
 }
-.provider-models li + li {
+.provider-threads li {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  padding-right: 14px;
+}
+.provider-models li + li,
+.provider-threads li + li {
   border-top: 1px solid var(--border);
+}
+.provider-models li:hover {
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+}
+.provider-models li > code,
+.provider-threads li > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.provider-models li.muted {
+  display: block;
+  padding-block: 9px;
+}
+.provider-threads li > code {
+  color: var(--muted);
+}
+.provider-caps {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.provider-caps > span:not(.settings-badge) {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.provider-caps .settings-badge {
+  margin: 0 3px 0 0;
+}
+.provider-model-threads {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+.modal .settings-body button.provider-start {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-color: transparent;
+  background: none;
+  color: var(--subtle);
+  opacity: 0.45;
+}
+.provider-models li:hover button.provider-start,
+.modal .settings-body button.provider-start:focus-visible {
+  opacity: 1;
+}
+.modal .settings-body button.provider-start[aria-pressed='true'] {
+  color: var(--unread);
+  opacity: 1;
+}
+.provider-start[aria-pressed='true'] svg {
+  fill: currentColor;
+}
+.modal .settings-body button.provider-all {
+  justify-self: start;
+  min-height: 0;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.modal .settings-body button.provider-all:hover {
+  color: var(--text);
+}
+/* Removing it, under everything else about it. */
+.provider-danger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+}
+.provider-row > .provider-danger {
+  padding: 8px 12px 10px 50px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+}
+.modal .settings-body .provider-danger button.danger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--error);
+  border-color: color-mix(in srgb, var(--error) 38%, var(--border));
 }
 .provider-details section[aria-label$=' account'] > .row:empty {
   display: none;
@@ -880,46 +1380,66 @@
   overflow-wrap: anywhere;
 }
 .provider-limits-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex: none;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  display: grid;
+  gap: 4px;
+  min-width: 0;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
+}
+/* One line a window: its name, what is left as a bar, and as a number. */
+.provider-limits-inline-windows {
+  display: grid;
+  gap: 4px;
+}
+.provider-limits-inline-window {
+  display: grid;
+  grid-template-columns: minmax(34px, auto) minmax(24px, 1fr) 34px;
+  align-items: center;
+  gap: 7px;
   white-space: nowrap;
 }
-.provider-line .provider-limits-inline {
-  max-width: 48%;
-  white-space: normal;
-  overflow-wrap: anywhere;
+.provider-limits-inline-window > :last-child {
+  color: var(--text);
+  font-weight: 500;
+  text-align: right;
 }
-.provider-limits-inline[data-tone='warn'] {
-  border-color: color-mix(in srgb, var(--warning) 40%, transparent);
-  background: var(--warning-bg);
-  color: var(--warning);
+.provider-limits-inline-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+  overflow: hidden;
 }
-.provider-limits-inline[data-tone='exhausted'] {
-  border-color: color-mix(in srgb, var(--error) 40%, transparent);
-  background: var(--error-bg);
-  color: var(--error);
-}
-.provider-limits-inline-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
+.provider-limits-inline-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
   background: var(--accent);
-  flex: none;
 }
-.provider-limits-inline[data-tone='warn'] .provider-limits-inline-dot {
+.provider-limits-inline-window[data-tone='warn'] .provider-limits-inline-bar > span {
   background: var(--warning);
 }
-.provider-limits-inline[data-tone='exhausted'] .provider-limits-inline-dot {
+.provider-limits-inline-window[data-tone='warn'] > :last-child {
+  color: var(--warning);
+}
+.provider-limits-inline-window[data-tone='exhausted'] .provider-limits-inline-bar {
+  background: color-mix(in srgb, var(--error) 22%, transparent);
+}
+.provider-limits-inline-window[data-tone='exhausted'] .provider-limits-inline-bar > span {
   background: var(--error);
+}
+.provider-limits-inline-window[data-tone='exhausted'] > :last-child {
+  color: var(--error);
+}
+/* The text between two windows is for readers of the line, not the eye. */
+.provider-limits-inline-sep,
+.provider-limits-inline-dot {
+  display: none;
+}
+.provider-wallet-inline {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
 }
 .provider-wallet-card {
   padding: 10px 12px;
@@ -941,6 +1461,155 @@
 }
 .provider-billing-card .provider-limits-card-head .billing-meta {
   flex: 1 1 200px;
+}
+.billing-control {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+/* The words keep a readable width, and what does not fit beside them goes under. */
+.billing-control > .billing-row {
+  flex-wrap: wrap;
+}
+.billing-control > .billing-row > .billing-meta {
+  flex: 1 1 180px;
+}
+.billing-control > .billing-row > .billing-sub {
+  flex: 1 1 140px;
+}
+.billing-control-title {
+  font-weight: 500;
+}
+.billing-control .billing-sub {
+  font-size: 12px;
+  line-height: 1.45;
+}
+.billing-balance {
+  font-size: 18px;
+  font-weight: 600;
+}
+.billing-amount {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.billing-control .billing-confirm-actions {
+  flex-wrap: wrap;
+}
+.billing-panel {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+.billing-panel p {
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.billing-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.modal .settings-body .billing-field {
+  display: grid;
+  gap: 4px;
+}
+.modal .settings-body .billing-field > label {
+  color: var(--muted);
+  font-size: 12px;
+}
+.modal .settings-body .billing-field .wallet-custom-amount {
+  justify-self: start;
+  height: 28px;
+  font-size: 13px;
+}
+.modal .settings-body .billing-field .wallet-custom-amount input {
+  width: 58px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.modal .settings-body .billing-field textarea {
+  margin: 0;
+  resize: vertical;
+}
+/* Under the balance, in small type: the balance is what the row is for. */
+.billing-refund {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: 4px;
+  margin-top: -4px;
+}
+.billing-refund > p {
+  max-width: 64ch;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.billing-refund > .billing-panel {
+  justify-self: stretch;
+  margin-top: 6px;
+}
+.modal .settings-body .billing-refund > button.link {
+  min-height: 0;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.modal .settings-body .billing-refund > button.link:hover {
+  color: var(--text);
+}
+.billing-consent {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.billing-now {
+  display: grid;
+  gap: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.modal .settings-body .billing-now > label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+.billing-now input {
+  width: 15px;
+  height: 15px;
+}
+.provider-billing-card a {
+  color: inherit;
+}
+.billing-attention {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+}
+.billing-attention p {
+  margin-top: 3px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+@container (max-width: 420px) {
+  .billing-attention {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .provider-limits-card-head {
   display: flex;
@@ -1054,11 +1723,16 @@
   align-items: center;
   gap: 4px;
   padding: 0 8px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--control);
   border-radius: 6px;
   background: var(--canvas);
   font-size: 12px;
   color: var(--muted);
+}
+/* The box is the field, so its edge shows the focus. The edge a field gets by itself is
+   hardly told from this one. */
+.wallet-custom-amount:has(input:focus-visible) {
+  border-color: var(--text);
 }
 .wallet-custom-amount input {
   width: 72px;
@@ -1067,9 +1741,6 @@
   padding: 4px 0;
   color: var(--text);
   font-variant-numeric: tabular-nums;
-}
-.wallet-custom-amount input:focus {
-  outline: none;
 }
 .wallet-topup-actions {
   display: flex;
@@ -1088,49 +1759,6 @@
   padding-top: 8px;
   border-top: 1px solid var(--border);
 }
-.provider-advanced {
-  display: grid;
-  gap: 10px;
-}
-.provider-edit-row,
-.provider-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.modal .settings-body label.provider-name-field {
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  gap: 16px;
-  flex: 1 1 178px;
-  min-width: 0;
-}
-.provider-actions {
-  gap: 3px;
-}
-.modal .provider-actions button {
-  justify-content: center;
-  padding: 0;
-  border: 0;
-  background: none;
-  width: 28px;
-  min-height: 28px;
-  color: var(--muted);
-}
-.modal .provider-actions button.danger,
-.provider-actions .danger .provider-glyph {
-  color: var(--error);
-}
-.modal .provider-actions button:hover:not(:disabled) {
-  background: var(--hover);
-}
-.modal .provider-actions button.danger:hover:not(:disabled) {
-  background: var(--error-bg);
-}
-.provider-actions button.danger {
-  margin-left: 6px;
-}
 .provider-help-link {
   font-size: 12px;
   background: none;
@@ -1139,8 +1767,7 @@
   color: var(--text);
   font-weight: 500;
 }
-.provider-help-link:hover,
-.provider-details .provider-models > button:hover {
+.provider-help-link:hover {
   background: var(--hover);
   color: var(--text);
 }
@@ -1247,15 +1874,42 @@
 }
 .provider-confirm {
   display: grid;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
-  border-radius: 6px;
-  background: var(--error-bg);
+  gap: 12px;
+}
+.modal .provider-sheet-body .provider-confirm p {
+  margin: 0;
 }
 .provider-confirm .row {
   justify-content: flex-end;
   gap: 8px;
+}
+.provider-moves {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  list-style: none;
+}
+.provider-moves li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 220px);
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 12px;
+}
+.provider-moves li + li {
+  border-top: 1px solid var(--border);
+}
+.provider-moves li > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.modal .provider-moves select {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
 }
 .credential-shown {
   align-items: center;
@@ -1300,12 +1954,23 @@
 
 /* Add provider: a sheet over Settings that picks a preset, then connects it. */
 .modal.add-provider {
-  width: 520px;
+  width: 540px;
   max-width: calc(100vw - 48px);
-  max-height: min(640px, calc(100vh - 64px));
+  max-height: min(720px, calc(100vh - 64px));
   padding: 0;
   overflow: hidden;
   color: var(--text);
+}
+/* The picker is the wider step: keys and servers sit three abreast in it. */
+.modal.add-provider[data-step='pick'] {
+  width: 600px;
+}
+/* A step asks for little, and is no wider than that takes; a choice of two, narrower still. */
+.modal.add-provider[data-step='connect'] {
+  width: 440px;
+}
+.modal.add-provider[data-step='ways'] {
+  width: 380px;
 }
 .add-provider::backdrop {
   background: var(--overlay);
@@ -1315,16 +1980,19 @@
   flex-direction: column;
   max-height: inherit;
 }
-.add-provider-body > *:not(.add-provider-list) {
+.add-provider-body > *:not(.add-provider-pick, .add-provider-form) {
   flex: none;
 }
-.add-provider-body > :is(p, label, details, a, .error-details, form) {
+.add-provider-body > :is(p, label, details, a, .error-details) {
   margin: 0 20px 12px;
 }
+/* A step's form scrolls when it outgrows the sheet, under its own header and over its footer. */
 .add-provider-form {
   display: grid;
+  flex: 0 1 auto;
   gap: 12px;
-  padding: 0 20px 0;
+  min-height: 0;
+  padding: 0 20px;
   overflow: auto;
 }
 .add-provider-form > .add-provider-head {
@@ -1344,6 +2012,9 @@
 .add-provider-form label.check input {
   order: 1;
 }
+.add-provider-form input[aria-invalid='true'] {
+  border-color: var(--error);
+}
 .add-provider-form p {
   margin: 0;
   line-height: 1.45;
@@ -1352,11 +2023,15 @@
 .add-provider-body > p.muted {
   font-size: 12px;
 }
+.add-provider code {
+  font-family: var(--mono);
+  font-size: 0.92em;
+}
 .add-provider-head {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 16px 14px 12px 20px;
+  padding: 18px 14px 14px 20px;
 }
 .add-provider-head h2 {
   flex: 1;
@@ -1394,64 +2069,324 @@
 .modal input.add-provider-search {
   flex: none;
   width: auto;
-  margin: 0 20px 8px;
+  margin: 0 20px 16px;
 }
 .add-provider-note {
   margin: 0 20px 8px;
   font-size: 12px;
 }
-.add-provider-list {
+/* The picker under its search: what was found, then every preset by how one connects. */
+.add-provider-pick {
+  display: grid;
   flex: 1;
+  align-content: start;
+  gap: 24px;
   min-height: 0;
+  padding: 2px 20px 24px;
   overflow: auto;
-  padding: 0 10px 12px;
+}
+/* Each section stands apart from the last, and close under its own heading. */
+.add-provider-list,
+.add-provider-group {
+  display: grid;
+  gap: 8px;
+}
+.add-provider-list {
+  gap: 24px;
+}
+.add-provider-list:empty {
+  display: none;
 }
 .add-provider-section {
-  margin: 10px 10px 4px;
+  margin: 0;
   color: var(--subtle);
   font-size: 11px;
   font-weight: 600;
+  line-height: 1.2;
   letter-spacing: 0.02em;
   text-transform: uppercase;
+}
+/* One vendor's ways to connect: a button each, "or" on a line between them. The sheet is a
+   dialog of its own, in Settings or over the setup wizard: its rules name it so. */
+.add-provider-ways {
+  display: grid;
+  gap: 14px;
+  margin: 6px 20px 22px;
+}
+.add-provider-ways > p {
+  margin: -4px 0 2px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+/* The same button in a step's form, for the key the environment holds. */
+.add-provider-form > .add-provider-way code {
+  font-size: 0.9em;
+}
+.modal.add-provider button.add-provider-way {
+  width: 100%;
+  min-height: 46px;
+  padding: 10px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: none;
+  font-size: 14px;
+  font-weight: 500;
+  text-align: center;
+}
+.modal.add-provider button.add-provider-way:hover {
+  background: var(--hover);
+}
+.add-provider-or {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--subtle);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.add-provider-or::before,
+.add-provider-or::after {
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+  content: '';
+}
+/* Rows in one frame, a line between them: accounts, what was found, a choice of two. */
+.add-provider-rows {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.add-provider-rows > * + * {
+  border-top: 1px solid var(--border);
+}
+/* Tiles three abreast: a key or a server, known by its mark and its name. */
+.add-provider-tiles {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+/* A window too narrow for three keeps their names whole in two. */
+@media (max-width: 560px) {
+  .add-provider-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 .add-provider-option {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 7px 10px;
-  border-radius: 8px;
+  gap: 12px;
+  padding: 11px 14px;
   cursor: default;
 }
 .add-provider-option[aria-selected='true'] {
   background: var(--selected);
 }
-.add-provider-option-text {
-  display: grid;
-  min-width: 0;
-  gap: 1px;
+/* One height for every tile: a name that takes two lines fits in it. */
+.add-provider-tiles > .add-provider-option {
+  gap: 10px;
+  height: 48px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--canvas);
 }
-.add-provider-option-name {
+.add-provider-tiles > .add-provider-option[aria-selected='true'] {
+  border-color: color-mix(in srgb, var(--text) 45%, var(--border));
+  background: color-mix(in srgb, var(--text) 6%, var(--canvas));
+}
+/* The pointer marks only what it is over: an option it has moved off shows as any other. */
+.add-provider-pick[data-pointing] .add-provider-option[aria-selected='true']:not(:hover) {
+  background: none;
+}
+.add-provider-pick[data-pointing]
+  .add-provider-tiles
+  > .add-provider-option[aria-selected='true']:not(:hover) {
+  border-color: var(--border);
+  background: var(--canvas);
+}
+.add-provider-tiles .provider-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  font-size: 11px;
+}
+.add-provider-tiles .provider-icon svg {
+  width: 14px;
+  height: 14px;
+}
+.add-provider-tiles .add-provider-option-name {
+  line-height: 1.2;
+}
+.add-provider-option-text,
+.add-provider-found-text,
+.add-provider-hint-text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 2px;
+}
+.add-provider-option-name,
+.add-provider-found-text strong,
+.add-provider-hint-text strong {
   font-size: 13px;
   font-weight: 500;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
 }
-.add-provider-option-text .muted {
+.add-provider-option-text .muted,
+.add-provider-found-text .muted,
+.add-provider-hint-text .muted {
   font-size: 12px;
   line-height: 1.4;
   white-space: normal;
+}
+.add-provider-found-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px 8px 12px;
 }
 .add-provider-empty {
   display: grid;
   justify-items: start;
   gap: 10px;
-  padding: 12px 10px;
+  padding: 4px 0;
 }
 .add-provider-empty p {
   margin: 0;
   color: var(--muted);
 }
+/* Something River Pilot noticed, with the one thing to do about it: a key it knows, a key sent to the wrong provider. */
+.add-provider-hint {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--unread) 40%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--unread) 8%, transparent);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.add-provider-hint button {
+  flex: none;
+}
 .add-provider-link {
   width: fit-content;
   font-size: 12px;
+}
+/* Where to get a key: said quietly, in the text's own colour, an arrow for where it goes. */
+/* The key field belongs to the line over it, which says what it is for, and its hint to it:
+   the three sit closer than a form's fields do. A field under no label has no gap to keep. */
+.add-provider-form > label.add-provider-key > input {
+  margin-top: 0;
+}
+.add-provider-form > p.muted + label.add-provider-key,
+.add-provider-form > label.add-provider-key + .add-provider-key-help {
+  margin-top: -4px;
+}
+.add-provider-key-help .add-provider-link {
+  color: var(--text);
+  font-weight: 500;
+  text-decoration: none;
+}
+.add-provider-key-help .add-provider-link::after {
+  content: ' ↗';
+  color: var(--subtle);
+}
+.add-provider-key-help .add-provider-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+/* "Advanced" folds away under a chevron of its own, not the platform's triangle. */
+.add-provider details.settings-more > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  list-style: none;
+}
+.add-provider details.settings-more > summary::-webkit-details-marker {
+  display: none;
+}
+.add-provider details.settings-more > summary::before {
+  width: 5px;
+  height: 5px;
+  margin-left: 1px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+  transition: transform 0.12s;
+  content: '';
+}
+.add-provider details.settings-more[open] > summary::before {
+  transform: rotate(45deg);
+}
+/* A choice said in a sentence: a button that reads as its words. */
+.modal.add-provider button.add-provider-inline {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font-size: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.modal.add-provider button.add-provider-inline:disabled {
+  opacity: 0.5;
+}
+/* A check, step by step: what passed, what is being asked, and what stopped it. */
+.add-provider-steps {
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  list-style: none;
+}
+.add-provider-steps > li {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 8px 12px;
+}
+.add-provider-steps > li + li {
+  border-top: 1px solid var(--border);
+}
+.add-provider-steps > li[data-state='waiting'] {
+  color: var(--subtle);
+}
+.add-provider-step-mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  border-radius: 50%;
+}
+.add-provider-step-mark svg {
+  width: 10px;
+  height: 10px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+[data-state='waiting'] > .add-provider-step-mark {
+  border: 1.5px solid var(--border);
+}
+[data-state='passed'] > .add-provider-step-mark {
+  background: color-mix(in srgb, var(--success) 20%, transparent);
+  color: var(--success);
+}
+[data-state='failed'] > .add-provider-step-mark {
+  background: color-mix(in srgb, var(--error) 20%, transparent);
+  color: var(--error);
 }
 .add-provider-advanced {
   display: grid;
@@ -1463,6 +2398,8 @@
   font-size: 12px;
 }
 .add-provider .error-details {
+  flex: 1;
+  min-width: 0;
   padding: 0;
 }
 .add-provider .error-details details {
@@ -1488,6 +2425,12 @@
   margin: 4px -20px 0;
   padding: 12px 20px 16px;
   border-top: 1px solid var(--border);
+}
+/* A long form scrolls under its footer, which stays in reach. */
+.add-provider-form > .add-provider-foot {
+  position: sticky;
+  bottom: 0;
+  background: var(--surface);
 }
 .add-provider-body > .add-provider-foot {
   margin: 4px 0 0;
@@ -1518,13 +2461,14 @@
 }
 .add-provider-done {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
   gap: 12px;
-  margin: 4px 20px 20px;
-  padding: 14px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  margin: 4px 20px 14px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--success) 40%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--success) 8%, transparent);
 }
 .add-provider-done strong {
   font-size: 13px;
@@ -1532,6 +2476,38 @@
 }
 .add-provider-done p {
   margin: 2px 0 0;
+  font-size: 12px;
+}
+/* After a provider is added: whether new threads go on as they are or start on its model. */
+.add-provider-choice {
+  display: grid;
+  gap: 7px;
+  margin: 0 20px 14px;
+}
+.add-provider-choice-title {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.modal .add-provider label.add-provider-radio {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 2px 10px;
+  margin: 0;
+  padding: 10px 12px;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.modal .add-provider-radio input {
+  width: auto;
+  margin: 3px 0 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+.add-provider-radio .muted {
+  grid-column: 2;
   font-size: 12px;
 }
 
@@ -1988,6 +2964,13 @@ dialog.modal.phone-pairing .phone-pairing-icon-btn[aria-pressed='true'] {
 }
 .phone-once {
   font-size: 13px;
+}
+.phone-pairing-note {
+  text-wrap: balance;
+}
+/* Always there for screen readers, but no gap of its own while it says nothing. */
+.phone-pairing-note:empty {
+  position: absolute;
 }
 dialog.modal.phone-pairing p.phone-pairing-hint {
   max-width: 38ch;

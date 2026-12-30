@@ -333,6 +333,41 @@ it('supersedes an expired full listing when a fresher resolve_workspace_basename
   ).toEqual(['new/Target.tsx']);
 });
 
+it('fast-paths plain inline code spans without invoking workspace basename resolution', async () => {
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === 'resolve_workspace_basenames') {
+      return { 'Markdown.tsx': 'apps/desktop/src/Markdown.tsx' };
+    }
+    throw new Error(`unexpected ${command}`);
+  });
+
+  await act(async () => {
+    root.render(
+      <DaemonCapabilities value={[RESOLVE_WORKSPACE_BASENAMES]}>
+        <Markdown
+          text="Plain `true`, `rows`, `cutIds`, `git status --porcelain=v2`, `4096`, explicit `src/main.rs`, and bare `Markdown.tsx`."
+          cwd="/repo-fast"
+        />
+      </DaemonCapabilities>,
+    );
+  });
+
+  expect(vi.mocked(invoke)).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(invoke)).toHaveBeenCalledWith('resolve_workspace_basenames', {
+    cwd: '/repo-fast',
+    names: ['Markdown.tsx'],
+  });
+  expect(
+    [...container.querySelectorAll<HTMLAnchorElement>('a.file-reference')].map((a) => [
+      a.textContent,
+      a.getAttribute('href'),
+    ]),
+  ).toEqual([
+    ['src/main.rs', 'src/main.rs'],
+    ['Markdown.tsx', 'apps/desktop/src/Markdown.tsx'],
+  ]);
+});
+
 it('splits basename batches at the 1,000-name daemon limit so tail names resolve instead of caching as missing', async () => {
   const names = Array.from({ length: 1_005 }, (_, i) => `File${i}.ts`);
   const tailName = names[1_004];

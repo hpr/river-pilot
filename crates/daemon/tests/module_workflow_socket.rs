@@ -659,6 +659,7 @@ async fn control_socket_extension_cancellation_pipelined_drain_race_and_shared_c
         shared: false,
         os: None,
         home: None,
+        iroh: None,
     };
     link_writer
         .write_all(

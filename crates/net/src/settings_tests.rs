@@ -617,3 +617,31 @@ fn seeded_fuzz_settings_parser_and_env_resolution_never_panic() {
         );
     }
 }
+
+/// People see such an error, and logs keep it. A relay's address in a pairing
+/// link holds a pass, and one that is written wrong can have it anywhere.
+#[test]
+fn an_error_does_not_say_which_relay_cannot_be_used() {
+    let must = "a relay must be an https URL, such as https://relay.example.com";
+    for text in [
+        "http://r.example.com/pass/0123abcd/",
+        "http:///0123abcd",
+        "http:0123abcd",
+        "blob:https:0123abcd",
+        "data:,0123abcd",
+        "r.example.com/pass/0123abcd/",
+        "https://r.example.com:0123abcd/",
+        "https://0123abcd@/",
+        "http://0123abcd:0123abcd@r.example.com/",
+    ] {
+        let error = Relays::custom(&[text]).unwrap_err().to_string();
+        assert!(error.starts_with(must), "{text}: {error}");
+        assert!(!error.contains("0123abcd"), "{text}: {error}");
+    }
+    let twice = [
+        "https://r.example.com/pass/0123abcd",
+        "https://r.example.com/pass/0123abcd/",
+    ];
+    let error = Relays::custom(&twice).unwrap_err().to_string();
+    assert_eq!(error, "a relay is listed twice");
+}

@@ -628,10 +628,16 @@ that does not know about the file still reads the latest instructions. While a
 file is set, updates pass it as `previous_file` beside `previous`; a stale pair
 is refused. A missing or
 unreadable file fails the turn with an error naming the path; it never runs
-with empty instructions. Text updates are refused while a file is set;
-`file: ""`, or **Use text instructions** in the Instructions tab, returns the
-thread to its saved text. The tab shows the resolved path and the loaded
+with empty instructions. The tab shows the resolved path and the loaded
 contents read-only.
+
+While a file is set, the thread also has standing orders: text the model reads
+after the file, under a `# Standing orders` heading. Edit them in the
+Instructions tab below the file, or with
+`set_thread_instructions({previous, previous_file, instructions})`, where
+`previous` is `thread.standingOrders`. `file: ""`, or **Use text instructions**
+in the tab, returns the thread to its saved text with the standing orders
+appended.
 
 ## Scratchpad
 
@@ -696,6 +702,13 @@ messages stay intact. Very short histories may have nothing eligible to compact.
   content can be trimmed to stay within the budget. Saved history remains intact.
 
 Compaction is lossy: re-read files and reload skills when exact details matter.
+
+**Roll** in a thread's menu clears its history and scratchpad at once, ending a
+turn under way. Its instructions, standing orders, watches, board items and
+pull requests stay. The thread then gets one request to rebuild its situation
+from live state. A thread with authority over another rolls it with
+`warp { op: "act", action: { action: "roll", note } }`; a thread cannot roll
+itself, and only you roll a thread that acts for you.
 
 Claude's HTTP `prompt is too long` error triggers one compact-and-retry attempt.
 A thread that failed on an oversized tool result in an older build needs to

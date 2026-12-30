@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::request_body::ZstdRequests;
+
 /// Serialization flags for one provider, or for the models a provider lists
 /// under one owner.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -123,9 +125,10 @@ pub struct Dialect {
     /// search while a request lists both, for a service that does not run the
     /// hosted one for every account.
     ///
-    /// Never read from or written to a provider's configuration: the preset
-    /// that made the provider sets it (`Provider::dialect_for` in
-    /// river-pilot-core), as it does `inline_developer_as_user`.
+    /// Never read from or written to a provider's configuration: set either by
+    /// the preset (`Provider::dialect_for` in river-pilot-core) or by a
+    /// model's `prefers_search_tool: true` flag in `GET /models`
+    /// (`Catalog::route`).
     #[serde(skip)]
     pub prefers_search_tool: bool,
     /// The most bytes a request's body may have, where the service says so.
@@ -136,6 +139,13 @@ pub struct Dialect {
     /// sets it (`Catalog::max_request_bytes` in river-pilot-core).
     #[serde(skip)]
     pub max_request_bytes: Option<u64>,
+    /// Set for a service whose model list said it takes request bodies
+    /// compressed with zstd, on every wire API but Chat Completions.
+    ///
+    /// Never read from or written to a provider's configuration: the route
+    /// sets it (`Catalog::zstd_requests` in river-pilot-core).
+    #[serde(skip)]
+    pub zstd_requests: Option<ZstdRequests>,
 }
 
 /// Where a late tool result goes.

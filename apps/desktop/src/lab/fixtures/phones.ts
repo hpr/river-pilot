@@ -1,4 +1,4 @@
-import type { ConnectionsConfig, PhoneOfferState, PhoneStatus } from '../../types';
+import type { ConnectionsConfig, PhoneOfferState, PhonePairing, PhoneStatus } from '../../types';
 
 /**
  * Settings → Phones on a computer the update moved to Iroh:
@@ -62,10 +62,34 @@ export const phonesStatus: PhoneStatus = {
   ],
 };
 
+const hosted = ['https://relay-a.example./', 'https://relay-b.example./'];
+
+/** A build that offers River Pilot's relays, on a computer that chose them and uses them. */
+export const hostedStatus: PhoneStatus = {
+  ...phonesStatus,
+  notice: null,
+  hosted: { relays: hosted, chosen: true, without: null },
+};
+
+/** The same computer with too many devices for them, so on a public relay. */
+export const fullStatus: PhoneStatus = {
+  ...hostedStatus,
+  endpoint: {
+    ...(phonesStatus.endpoint as Extract<PhoneStatus['endpoint'], { state: 'ready' }>),
+    homeRelay: 'https://relay-p.example./',
+    relays: [{ url: 'https://relay-p.example./', state: 'connected' }],
+  },
+  hosted: { relays: hosted, chosen: true, without: 'devices' },
+};
+
 const OPENED = Date.now();
 
-/** What Phones reads, with the code's state `offer`. */
-export function phonesBackend(offer: PhoneOfferState, status: PhoneStatus = phonesStatus) {
+/** What Phones reads, with the code's state `offer`, and what else its code says. */
+export function phonesBackend(
+  offer: PhoneOfferState,
+  status: PhoneStatus = phonesStatus,
+  code?: Partial<PhonePairing>,
+) {
   return {
     phones: status,
     phone_addresses: {
@@ -81,6 +105,7 @@ export function phonesBackend(offer: PhoneOfferState, status: PhoneStatus = phon
       text: '',
       // Ten minutes from when the lab opened.
       expiresAt: OPENED + 10 * 60_000,
+      ...code,
     },
     phone_pair_state: offer,
     phone_pair_cancel: {},

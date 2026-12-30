@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
+import { listen } from '@tauri-apps/api/event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { backend } from '../src/api';
 import { NoticeCards } from '../src/NoticeCards';
 import { OfferChip, Palette } from '../src/Palette';
 import { report } from '../src/report';
 import { refreshSharing } from '../src/sharingOffers';
-import { defaultConfig, type Config, type SharingOffer } from '../src/types';
+import { defaultConfig, type Config, type ModelOffer, type SharingOffer } from '../src/types';
 
 vi.mock('../src/api', () => ({ act: vi.fn(), backend: vi.fn() }));
 vi.mock('../src/report', () => ({ report: vi.fn(async () => {}) }));
@@ -83,9 +84,19 @@ const offer = (overrides: Partial<SharingOffer> = {}): SharingOffer => ({
 });
 
 /** Answers the host: `offers` to `provider_sharing`, `answer` to `provider_sharing_set`. */
-function host(offers: SharingOffer[], answer: unknown = { offer: null, changed: false }) {
+function host(
+  offers: SharingOffer[],
+  answer: unknown = { offer: null, changed: false },
+  own?: ModelOffer | null,
+) {
   vi.mocked(backend).mockImplementation(async (method: string) => {
-    if (method === 'models') return MODELS;
+    if (method === 'models')
+      return {
+        ...MODELS,
+        models: MODELS.models.map((model) =>
+          own !== undefined && model.id === 'hosted/kimi' ? { ...model, offer: own } : model,
+        ),
+      };
     if (method === 'provider_presets') return PRESETS;
     if (method === 'provider_sharing')
       return { accounts: offers.map((shown) => shown.account), offers };
@@ -113,12 +124,12 @@ async function settle() {
   });
 }
 
-async function openMenu(anchor?: DOMRect) {
+async function openMenu(anchor?: DOMRect, shown = config) {
   await act(async () => {
     root.render(
       <Palette
         anchor={anchor}
-        config={config}
+        config={shown}
         current="gpt-5.5"
         currentEffort="high"
         currentWindow={null}
@@ -290,6 +301,80 @@ it('marks the models a sign-in’s offer is for as free, shared or not', async (
   expect(free('gpt-5.5')).toBeUndefined();
 });
 
+/** A model's own offer, as its service lists it. */
+const terms = (own: Partial<ModelOffer>): ModelOffer => ({
+  requiresTraceSharing: true,
+  billingMode: 'included_with_payg',
+  isFree: false,
+  isPromo: false,
+  ...own,
+});
+
+it('goes by a model’s own offer, where it has one, over the sharing offer’s “Free”', async () => {
+  const badges = async (own: ModelOffer | null) => {
+    host([offer({ enabled: true, asked: true })], undefined, own);
+    await act(async () => refreshSharing());
+    // Each case lists its own models: a list is kept by the providers it is for.
+    const [hosted] = config.providers.slice(-1);
+    await openMenu(undefined, {
+      ...config,
+      providers: [...config.providers.slice(0, -1), { ...hosted, name: JSON.stringify(own) }],
+    });
+    await settle();
+    return [...container.querySelectorAll('.model-free')].map((badge) => badge.textContent);
+  };
+  expect(await badges(terms({ badge: 'Free' }))).toEqual(['Free']);
+  expect(await badges(terms({ isPromo: true }))).toEqual(['Promo']);
+  expect(await badges(terms({}))).toEqual([]);
+  const ended = terms({ isPromo: true, promoEndsAtMs: Date.now() - 60_000 });
+  expect(await badges(ended)).toEqual([]);
+  // One the host could not read, as with a newer way of billing.
+  expect(await badges(null)).toEqual([]);
+});
+
+it('says nothing of a model’s terms once they may have changed, until it lists them again', async () => {
+  host([offer({ enabled: true, asked: true })], undefined, terms({ badge: 'Free' }));
+  await act(async () => refreshSharing());
+  const [hosted] = config.providers.slice(-1);
+  await openMenu(undefined, { ...config, providers: [{ ...hosted, name: 'Terms' }] });
+  const kimi = () =>
+    [...container.querySelectorAll<HTMLElement>('[role="option"]')].find((option) =>
+      option.textContent?.includes('hosted/kimi'),
+    )!;
+  const badge = () => kimi().querySelector('.model-free')?.textContent;
+  expect(badge()).toBe('Free');
+  // The host says so whoever changed it: another window, a command, a linked host's own.
+  const change = () =>
+    act(async () => {
+      for (const [event, heard] of vi.mocked(listen).mock.calls)
+        if (event === 'river-pilot-sign-in')
+          heard({ event, id: 0, payload: { account: 'hosted-account', signIn: 1, ready: true } });
+    });
+  let answer!: { resolve(list: unknown): void; reject(error: Error): void };
+  const answered = vi.mocked(backend).getMockImplementation()!;
+  vi.mocked(backend).mockImplementation((method, params) =>
+    method === 'models'
+      ? new Promise((resolve, reject) => (answer = { resolve, reject }))
+      : answered(method, params),
+  );
+  await change();
+  expect(badge()).toBeUndefined();
+  expect(kimi().title).toBe('');
+  await act(async () => answer.reject(new Error('offline')));
+  await settle();
+  expect(badge()).toBeUndefined();
+  await change();
+  await act(async () =>
+    answer.resolve({
+      ...MODELS,
+      models: MODELS.models.map((model) => ({ ...model, offer: terms({ billingMode: 'payg' }) })),
+    }),
+  );
+  await settle();
+  expect(badge()).toBeUndefined();
+  expect(kimi().textContent).toContain('Pay as you go');
+});
+
 it('lists the free models in the order the offer names them, not alphabetically', async () => {
   host([offer({ promotion: { ...offer().promotion!, models: ['other', 'kimi'] } })]);
   await act(async () => refreshSharing());
@@ -368,6 +453,48 @@ it('shows no offer, tag or ask while the service promotes nothing', async () => 
   expect(container.querySelector('.model-offer-pill')).toBeNull();
   expect(container.querySelector('.model-free')).toBeNull();
   expect(apply().disabled).toBe(false);
+});
+
+it('shows no chip, tag or ask on a plan that offers no sharing, though it says so', async () => {
+  const none = {
+    offered: false,
+    required: false,
+    title: '',
+    disclosure: '',
+    policyUrl: undefined,
+    notice: 'Example doesn’t record your conversations on this plan.',
+  };
+  // The service promotes nothing with it; were it to, there would still be nothing to turn on.
+  for (const promotion of [undefined, offer().promotion]) {
+    base += 1;
+    host([offer({ ...none, promotion })]);
+    await act(async () => refreshSharing());
+    await composer(vi.fn(), false);
+    await settle();
+    expect(chip()).toBeNull();
+    await openMenu();
+    await pick('kimi');
+    expect(ask()).toBeNull();
+    expect(container.querySelector('.model-offer-pill, .model-free')).toBeNull();
+    expect(container.textContent).not.toContain(none.notice);
+    expect(container.textContent).not.toMatch(/data sharing/i);
+    expect(apply().disabled).toBe(false);
+    await act(async () => apply().click());
+    await settle();
+    expect(choose).toHaveBeenLastCalledWith(
+      'hosted/kimi',
+      expect.anything(),
+      null,
+      expect.anything(),
+    );
+    // The composer's own list chooses at once, without opening the menu to ask.
+    choose.mockClear();
+    await act(async () => root.render(null));
+    await openMenu(new DOMRect());
+    await pick('kimi');
+    expect(choose).toHaveBeenCalledTimes(1);
+  }
+  expect(calls('provider_sharing_set')).toEqual([]);
 });
 
 it('asks nothing once the account shares', async () => {

@@ -1,6 +1,7 @@
 import { memo, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { raise } from './topLayer';
 import { watchWindow } from './windowWatch';
 
 function findTopOpenDialog(): HTMLDialogElement | null {
@@ -98,6 +99,7 @@ export const WindowControls = memo(function WindowControls({
     <div
       className={modal ? 'window-controls window-controls-modal' : 'window-controls'}
       data-tauri-drag-region="false"
+      ref={modal ? raise : undefined}
       onClick={modal ? (event) => event.stopPropagation() : undefined}
     >
       <button

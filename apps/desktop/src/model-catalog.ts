@@ -225,26 +225,32 @@ function watchSignIns() {
 }
 
 /**
- * `account`'s sign-in on this computer changed: every model list of this
- * computer's daemon asks it again, and marks the providers that waited for
- * it as loading when it is now signed in. A linked host's lists are its own.
+ * `account`'s sign-in on this computer changed, or what its service offers
+ * it did: every model list of this computer's daemon asks it again, and marks
+ * the providers that waited for it as loading when it is now signed in. A
+ * linked host's lists are its own.
  */
 async function signInChanged(account: string) {
-  const status = await (
+  const ready = (
     account === 'chatgpt'
       ? invoke<{ ready?: boolean }>('chatgpt_status')
       : invoke<{ ready?: boolean }>('sign_in_status', { account })
-  ).catch((error: unknown) => {
-    // Listed again all the same; only the loading note waits on it.
-    void report(error);
-    return undefined;
-  });
-  changed('');
-  await Promise.all(
+  ).then(
+    (status) => !!status?.ready,
+    (error: unknown) => {
+      // Listed again all the same; only the loading note waits on it.
+      void report(error);
+      return false;
+    },
+  );
+  const listed = Promise.all(
     [...catalogs]
       .filter(([key]) => !key.startsWith(hostKey('')))
-      .map(([, catalog]) => catalog.signedIn(account, !!status?.ready)),
+      .map(([, catalog]) => catalog.signedIn(account, ready)),
   );
+  await ready;
+  changed('');
+  await listed;
 }
 
 /**
@@ -253,7 +259,7 @@ async function signInChanged(account: string) {
  */
 async function hostModelsChanged(host: string) {
   changed(host);
-  await catalogs.get(hostKey(host))?.signedIn('', false);
+  await catalogs.get(hostKey(host))?.signedIn('', Promise.resolve(false));
 }
 
 /**
@@ -274,6 +280,15 @@ function keepFailed(previous: ModelList | undefined, list: ModelList): ModelList
   return {
     ...list,
     models: [...list.models, ...kept].sort((a, b) => a.id.localeCompare(b.id)),
+  };
+}
+
+/** `list` with its models' offers unknown: they are the account's as it was when asked. */
+function withoutOffers(list: ModelList): ModelList {
+  if (!list.models.some((model) => model.offer)) return list;
+  return {
+    ...list,
+    models: list.models.map((model) => (model.offer ? { ...model, offer: null } : model)),
   };
 }
 
@@ -328,10 +343,11 @@ function createCatalog(providers: readonly ProviderConfig[], host?: string) {
       entry.asked = changes;
       publish({ ...state, refreshing: true, error: '' });
       try {
-        const list = await backend<ModelList>('models', {
+        const answer = await backend<ModelList>('models', {
           ...(fresh ? { refresh: true } : {}),
           ...(host ? { host } : {}),
         });
+        const list = entry.asked === changes ? answer : withoutOffers(answer);
         remember(list.models);
         loadedAt = Date.now();
         loadedAfter = entry.asked;
@@ -372,14 +388,17 @@ function createCatalog(providers: readonly ProviderConfig[], host?: string) {
     refetch: () => load(true),
     /**
      * `account`'s sign-in changed: lists again now while anything shows
-     * this list and it was asked for, else at the next look. While it
-     * does, the account's providers read as loading when it is `ready`.
+     * this list and it was asked for, else at the next look. Until it
+     * has, no model shows an offer, and the account's providers read as
+     * loading when it is `ready`.
      */
-    signedIn: async (account: string, ready: boolean) => {
+    signedIn: async (account: string, ready: Promise<boolean>) => {
       changes++;
+      const kept = state.list && withoutOffers(state.list);
+      if (kept !== state.list) publish({ ...state, list: kept });
       if (listeners.size === 0 || !requested) return;
       // A list read before the sign-in completed may still show them waiting.
-      const waiting = ready
+      const waiting = (await ready)
         ? providers.filter((provider) => accountOf(provider) === account).map(({ id }) => id)
         : [];
       if (waiting.length > 0) markLoading(waiting, 1);

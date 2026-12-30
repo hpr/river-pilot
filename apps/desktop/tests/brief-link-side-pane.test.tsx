@@ -289,11 +289,7 @@ async function click(selector: string) {
 }
 
 async function navigateBack() {
-  await act(async () => {
-    const popped = new Promise((done) => window.addEventListener('popstate', done, { once: true }));
-    runAction('navigate_back');
-    await popped;
-  });
+  await act(async () => void runAction('navigate_back'));
 }
 
 async function startApp(

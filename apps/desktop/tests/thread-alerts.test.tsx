@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { act, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { createPortal } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Actions, localActions } from '../src/hooks';
+import { Actions, localActions, OpenThread, ThreadTitles } from '../src/hooks';
 import { applyIntent } from '../src/state';
 import {
   alertSummary,
@@ -16,6 +17,7 @@ import { ThreadIndicator } from '../src/ThreadIndicator';
 import { ThreadAlertBanner } from '../src/ThreadAlertBanner';
 import { ThreadPanes } from '../src/ThreadPanes';
 import { createTranscriptCache, type TranscriptPage } from '../src/transcripts';
+import { OPEN_WORKSPACE_DOCUMENT } from '../src/workspace';
 import { defaultConfig, type Action, type Item, type Snapshot, type Thread } from '../src/types';
 
 vi.mock('../src/compose', () => ({
@@ -224,12 +226,97 @@ describe('threadAlerts pure helpers', () => {
   });
 
   it('collapses whitespace for alert summaries and falls back for blank text', () => {
-    expect(alertSummary('  Line one\n\nLine two  ')).toBe('Line one Line two');
+    // Paragraphs follow each other as sentences, as in a system notification.
+    expect(alertSummary('  Line one\n\nLine two  ')).toBe('Line one. Line two');
+    expect(alertSummary('Check the **release build** in `main`')).toBe(
+      'Check the release build in main',
+    );
+    expect(alertSummary('![](shots/checkout.png)')).toBe('Undismissed alert');
     expect(alertSummary('   ')).toBe('Undismissed alert');
   });
 });
 
 describe('ThreadAlertBanner in ThreadChat', () => {
+  it('shows an alert with its formatting, and names its button without the marks', async () => {
+    const thread = makeThread('formatted-alert-thread');
+    const alert = systemAlert(
+      thread.id,
+      5,
+      'sys-formatted',
+      'Check the **release build** and the [crash report](https://test.example.com/crashes/118) before `main` is frozen',
+    );
+    const jump = vi.fn();
+    await act(async () =>
+      root.render(<ThreadAlertBanner alerts={[alert]} onJump={jump} fail={fail} />),
+    );
+    const banner = container.querySelector<HTMLElement>('.thread-alert-banner')!;
+    const said = banner.querySelector<HTMLElement>('.thread-alert-text')!;
+    const words = 'Check the release build and the crash report before main is frozen';
+    expect(said.textContent).toBe(words);
+    expect(said.querySelector('strong')?.textContent).toBe('release build');
+    expect(said.querySelector('code')?.textContent).toBe('main');
+    const link = said.querySelector('a')!;
+    expect(link.textContent).toBe('crash report');
+    expect(link.getAttribute('href')).toBe('https://test.example.com/crashes/118');
+    expect(said.querySelector('p')).toBeNull();
+    expect(banner.querySelector('.thread-alert-dismiss')?.getAttribute('aria-label')).toBe(
+      `Dismiss alert: ${words}`,
+    );
+  });
+
+  it('opens the threads and files an alert links, as the transcript does', async () => {
+    const thread = makeThread('linking-alert-thread');
+    const other = '5b0e9c1a-7a41-4f0e-9a3d-2c1f6f0f7e55';
+    const alert = systemAlert(
+      thread.id,
+      5,
+      'sys-links',
+      `Ask [@Release notes](thread:${other}) about [the format](src/format.js#L2)`,
+    );
+    const transcripts = createTranscriptCache(async (threadId) => ({
+      threadId,
+      items: [message(threadId, 100)],
+      before: 100,
+    }));
+    // The file chip asks the host about the path before it opens it.
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === 'classify_path' ? { kind: 'file', path: '/tmp/src/format.js' } : true,
+    );
+    const openThread = vi.fn();
+    const opened: unknown[] = [];
+    const listen = (event: Event) => opened.push((event as CustomEvent).detail);
+    window.addEventListener(OPEN_WORKSPACE_DOCUMENT, listen);
+    await act(async () =>
+      root.render(
+        <OpenThread value={openThread}>
+          <ThreadTitles value={{ [other]: 'Release notes' }}>
+            <ThreadChat
+              thread={thread}
+              transcripts={transcripts}
+              controlItems={[alert]}
+              queued={[]}
+              detailsError=""
+              save={save}
+              fail={fail}
+              config={defaultConfig}
+              openPalette={openPalette}
+            />
+          </ThreadTitles>
+        </OpenThread>,
+      ),
+    );
+    const said = container.querySelector<HTMLElement>('.thread-alert-text')!;
+    expect(said.textContent).toContain('Ask @Release notes about');
+    await act(async () => said.querySelector<HTMLElement>('button.thread-mention')!.click());
+    expect(openThread).toHaveBeenCalledWith(other);
+    await act(async () => said.querySelector<HTMLElement>('a.file-reference')!.click());
+    await vi.waitFor(() =>
+      expect(opened).toEqual([expect.objectContaining({ threadId: thread.id })]),
+    );
+    window.removeEventListener(OPEN_WORKSPACE_DOCUMENT, listen);
+    expect(JSON.stringify(opened)).toContain('src/format.js');
+  });
+
   it('surfaces an alert buried > 150 messages earlier, jumps to it, and clears state.alerts and the amber diamond immediately on host confirmation', async () => {
     const thread = makeThread('buried-alert-thread');
     const buried = systemAlert(

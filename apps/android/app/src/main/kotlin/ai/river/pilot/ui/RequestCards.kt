@@ -308,6 +308,7 @@ fun QuestionCard(
         draft,
         online = connection == ConnectionState.Open && host?.hasCurrentSnapshot == true,
         allowSkip = host?.questionBatches == true,
+        canExplain = !switchingModel(store, key),
         placement = if (docked) QuestionPlacement.Docked else QuestionPlacement.Inline,
         dictatingAnswer = dictatingAnswer,
         onChange = { id, change ->
@@ -371,6 +372,7 @@ internal fun QuestionContent(
     explanation: @Composable (String) -> Unit,
     history: @Composable () -> Unit,
     onSnooze: ((SnoozePreset) -> Unit)? = null,
+    canExplain: Boolean = true,
     stepState: MutableIntState = rememberSaveable(item.id) { mutableIntStateOf(0) },
     initiallyReading: Boolean = false,
     scrollActions: Boolean = false,
@@ -409,6 +411,7 @@ internal fun QuestionContent(
                         explanation,
                         history,
                         onSnooze = onSnooze,
+                        canExplain = canExplain,
                         stepState = stepState,
                         // On short screens the wrapped actions can otherwise take the entire
                         // viewport.
@@ -665,7 +668,7 @@ internal fun QuestionContent(
             }
             TextButton(
                 onClick = { onExplain(question.id, prompt) },
-                enabled = online && !sending && question.id !in draft.explanations,
+                enabled = online && canExplain && !sending && question.id !in draft.explanations,
                 modifier = actionSize.testTag("explain"),
                 contentPadding = actionPadding,
                 colors = actionColors,

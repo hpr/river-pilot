@@ -16,6 +16,7 @@ import ai.river.pilot.kit.EndpointFate
 import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.HostedPR
 import ai.river.pilot.kit.ImportantThreads
+import ai.river.pilot.kit.PinnedModels
 import ai.river.pilot.kit.MergeMethod
 import ai.river.pilot.kit.PlanBuild
 import ai.river.pilot.kit.PlanDetail
@@ -444,6 +445,8 @@ class AppModel(
 
     val drafts: QuestionDrafts
     private val paths = mutableStateMapOf<AppTab, List<AppRoute>>()
+    internal var pendingAlertReset by mutableStateOf(false)
+        private set
     var selectedTab by mutableStateOf(AppTab.Threads)
         private set
     val currentRoute: AppRoute? get() = paths[selectedTab]?.lastOrNull()
@@ -634,6 +637,19 @@ class AppModel(
         preferences.edit {
             if (importantThreads.isEmpty()) remove(IMPORTANT_THREADS)
             else putString(IMPORTANT_THREADS, ImportantThreads.encode(importantThreads))
+        }
+    }
+
+    var pinnedModels by mutableStateOf(PinnedModels.decode(preferences.getString(PINNED_MODELS, null)))
+        private set
+
+    fun togglePinnedModel(id: String) {
+        val next = PinnedModels.toggle(pinnedModels, id)
+        if (next == pinnedModels) return
+        pinnedModels = next
+        preferences.edit {
+            if (next.isEmpty()) remove(PINNED_MODELS)
+            else putString(PINNED_MODELS, PinnedModels.encode(next))
         }
     }
 
@@ -1615,6 +1631,20 @@ class AppModel(
         openRoute(AppRoute.Thread(key))
     }
 
+    /** Open a tapped notification's thread on top of the Threads list, not whatever was open. */
+    internal fun openFromNotification(key: ThreadKey) {
+        selectedTab = AppTab.Threads
+        paths[AppTab.Threads] = listOf(AppRoute.Thread(key))
+        selectedPR = null
+        showSettings = false
+        closeAddComputer()
+        pendingAlertReset = true
+    }
+
+    internal fun consumeAlertReset() {
+        pendingAlertReset = false
+    }
+
     fun openPlan(hostId: String, id: String, owner: String = hostId) {
         openRoute(AppRoute.Plan(hostId, id, owner))
     }
@@ -1637,12 +1667,23 @@ class AppModel(
         closeAddComputer()
     }
 
+    private fun isDeletedThread(route: AppRoute): Boolean {
+        val key = (route as? AppRoute.Thread)?.key ?: return false
+        if (store.isDeleted(key.thread)) return true
+        val owner = store.host(key.host) ?: return false
+        return owner.hasCurrentSnapshot && owner.thread(key.thread) == null && !store.isPendingStart(key)
+    }
+
     fun back() {
-        paths[selectedTab] = paths[selectedTab].orEmpty().dropLast(1)
+        paths[selectedTab] = paths[selectedTab].orEmpty().dropLast(1).dropLastWhile(::isDeletedThread)
     }
 
     fun select(tab: AppTab) {
         if (selectedTab == tab) paths.remove(tab)
+        else paths[tab]?.let { stack ->
+            val kept = stack.dropLastWhile(::isDeletedThread)
+            if (kept != stack) paths[tab] = kept
+        }
         selectedTab = tab
     }
 
@@ -1693,6 +1734,7 @@ class AppModel(
         const val ORDERING_HOST = "sidebarOrderingHost"
         const val FOLD_IDLE_THREADS = "foldIdleThreads"
         const val IMPORTANT_THREADS = "importantThreads"
+        const val PINNED_MODELS = "pinnedModels"
         const val DIRECT_PAIR_OPT_OUT = "directPairOptOut"
         const val STALE_AFTER_MILLIS = 5_000L
         const val REPLACED_RECENTLY_MILLIS = 30_000L

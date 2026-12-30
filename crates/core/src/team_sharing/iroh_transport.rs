@@ -1,16 +1,16 @@
 //! Outbound `river-pilot/team/1` client (`IrohTeamTransport`): 60-second idle-TTL
 //! QUIC pool with atomic authorization/generation registration, sanitized transport
-//! errors, `HelloAck` capability negotiation, deadline-bounded `ListGrants` share
-//! listing, on-demand single-share `ListWarpThreads` member inspection, per-owner
-//! `oss:<peer_id>` route isolation, brief-route caching, and [`ExternalTeamTransport`].
+//! errors, `HelloAck` capability negotiation, on-demand single-share `ListWarpThreads`
+//! member inspection, brief-route caching, and [`ExternalTeamTransport`].
 
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::{
         Arc, LazyLock, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -31,14 +31,12 @@ use tokio::{
 use tracing::warn;
 
 use super::{
-    AudienceKind, DirectoryShare, ExternalAccessMode, ExternalBrief, ExternalCallerIdentity,
-    ExternalContextKind, ExternalReadThreadResponse, ExternalTeamTransport, ExternalThreadSummary,
-    PAIR_OFFER_TTL, RemoteRequestRoute, RemoteRoute, ShareAccessRequest, TEAM_ALPN,
-    TEAM_WIRE_VERSION, TeamPeerRecord, TeamPeersConfig, TeamReplyOutboxEntry, TeamRequest,
-    TeamResponse, TeamSharingDb, evaluate_share_access,
+    DirectoryShare, ExternalAccessMode, ExternalBrief, ExternalCallerIdentity, ExternalContextKind,
+    ExternalReadThreadResponse, ExternalTeamTransport, ExternalThreadSummary, RemoteRequestRoute,
+    RemoteRoute, ShareAccessRequest, TEAM_ALPN, TEAM_WIRE_VERSION, TeamReplyOutboxEntry,
+    TeamRequest, TeamResponse, TeamSharingDb, evaluate_share_access,
     iroh_protocol::{external_reply_peer_event, read_frame_with_header_timeout, sharing_enabled},
     metrics::{TeamMetrics, inc, shared_metrics},
-    peers_config::{is_known_peer_in_memory, validate_hints},
     routing::ExtFut,
     write_frame,
 };
@@ -102,9 +100,7 @@ pub(super) fn next_hosted_probe_delay(root: &Path) -> Duration {
 pub(super) fn emit_hosted_waits_changed(c: &Core) {
     let _ = c.emit(super::EVENT, json!({"hostedWaitsChanged": true}));
 }
-const MAX_GRANT_FANS: usize = 32;
-const PEER_LIST_GRANTS_TIMEOUT: Duration = Duration::from_secs(4);
-const LIST_GRANTS_DEADLINE: Duration = Duration::from_secs(20);
+const MAX_HINTS: usize = 16;
 const OUTBOX_ATTEST_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_REPLY_TEXT_CHARS: usize = 12 * 1024;
 const MAX_REPLY_FRAMED_BYTES: usize = crate::delegation::MAX_EVENT_BYTES - 2048;
@@ -115,7 +111,6 @@ const OLD_PEER_MEMBERS_ERR: &str =
 
 type DialHook = Arc<dyn Fn() -> Option<Dialer> + Send + Sync>;
 type LeaseHook = Arc<dyn Fn() -> Option<TeamDialLease> + Send + Sync>;
-type AuthHook = Arc<dyn Fn(&EndpointId) -> bool + Send + Sync>;
 type TransportMap = HashMap<(PathBuf, String), Arc<IrohTeamTransport>>;
 pub(super) static TRANSPORTS: LazyLock<Mutex<TransportMap>> = LazyLock::new(Default::default);
 #[derive(Default)]
@@ -146,14 +141,6 @@ type DeliverGate = (Arc<Notify>, Arc<Notify>);
 static BEFORE_DELIVER_SEND_GATE: LazyLock<Mutex<HashMap<String, DeliverGate>>> =
     LazyLock::new(Default::default);
 #[cfg(test)]
-type ReconcileGate = (
-    std::sync::mpsc::SyncSender<()>,
-    std::sync::mpsc::Receiver<()>,
-);
-#[cfg(test)]
-static BEFORE_RECONCILE_FINISH_GATE: LazyLock<Mutex<HashMap<PathBuf, ReconcileGate>>> =
-    LazyLock::new(Default::default);
-#[cfg(test)]
 pub(crate) fn arm_before_deliver_send_gate(host: &str) -> DeliverGate {
     let pair = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     BEFORE_DELIVER_SEND_GATE
@@ -162,84 +149,78 @@ pub(crate) fn arm_before_deliver_send_gate(host: &str) -> DeliverGate {
     pair
 }
 #[cfg(test)]
-pub(crate) fn arm_before_reconcile_finish_gate(
-    root: &Path,
-) -> (
-    std::sync::mpsc::Receiver<()>,
-    std::sync::mpsc::SyncSender<()>,
-) {
-    let (hit_tx, hit_rx) = std::sync::mpsc::sync_channel(1);
-    let (go_tx, go_rx) = std::sync::mpsc::sync_channel(1);
-    BEFORE_RECONCILE_FINISH_GATE
+static DISCOVERY_HOST_TIMEOUT_GATE: LazyLock<Mutex<HashMap<String, Arc<Notify>>>> =
+    LazyLock::new(Default::default);
+#[cfg(test)]
+pub(crate) fn arm_discovery_host_timeout(host: &str) -> Arc<Notify> {
+    let notify = Arc::new(Notify::new());
+    DISCOVERY_HOST_TIMEOUT_GATE
         .lock()
-        .insert(root.to_path_buf(), (hit_tx, go_rx));
-    (hit_rx, go_tx)
+        .insert(host.to_owned(), Arc::clone(&notify));
+    notify
 }
 #[cfg(test)]
-pub(crate) fn request_outbox_reconcile(root: &Path) {
-    invalidate_reconcile(root);
-}
-
-pub fn build_pair_uri(ep: &EndpointId, code: &str, relays: &[String], addrs: &[String]) -> String {
-    let mut parts = vec![
-        format!("endpoint={}", urlencoding::encode(&ep.to_string())),
-        format!("code={}", urlencoding::encode(code)),
-    ];
-    for (k, vals) in [("relay", relays), ("addr", addrs)] {
-        parts.extend(
-            vals.iter()
-                .map(|v| format!("{k}={}", urlencoding::encode(v))),
-        );
-    }
-    format!("river-pilot://team-pair?{}", parts.join("&"))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParsedPairUri {
-    pub endpoint_id: EndpointId,
-    pub code: String,
-    pub relays: Vec<String>,
-    pub addrs: Vec<String>,
-}
-
-pub fn parse_pair_uri(raw: &str) -> Result<ParsedPairUri> {
-    let rest = raw
-        .trim()
-        .strip_prefix("river-pilot://team-pair?")
-        .context("Invalid pairing URI")?;
-    let (mut ep, mut code, mut relays, mut addrs) = (None, None, Vec::new(), Vec::new());
-    for (k, v) in rest.split('&').filter_map(|p| p.split_once('=')) {
-        let val = urlencoding::decode(v)
-            .context("Invalid URL encoding")?
-            .into_owned();
-        match k {
-            "endpoint" => ep = Some(val.parse().context("Invalid endpoint ID")?),
-            "code" => code = Some(val),
-            "relay" => relays.push(val),
-            "addr" => addrs.push(val),
-            _ => {}
+async fn timeout_at_or_hook<T>(
+    deadline: tokio::time::Instant,
+    hid: &str,
+    fut: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, tokio::time::error::Elapsed> {
+    let Some(trigger) = DISCOVERY_HOST_TIMEOUT_GATE.lock().remove(hid) else {
+        return tokio::time::timeout_at(deadline, fut).await;
+    };
+    tokio::select! {
+        res = tokio::time::timeout_at(deadline, fut) => res,
+        () = trigger.notified() => {
+            Err(tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+                .await
+                .unwrap_err())
         }
     }
-    let (endpoint_id, code) = (
-        ep.context("Missing endpoint")?,
-        code.context("Missing code")?,
-    );
-    ensure!(
-        code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
-        "Pairing code must be 6 digits"
-    );
-    let (relays, addrs) = validate_hints(relays, addrs)?;
-    Ok(ParsedPairUri {
-        endpoint_id,
-        code,
-        relays,
-        addrs,
-    })
 }
 
-/// Per-owner OSS route namespace isolating each teammate's cached routes.
-pub fn oss_namespace(peer_id: &str) -> String {
-    format!("oss:{peer_id}")
+/// Resolved hosted teammate dial target (in-memory only).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamPeerRecord {
+    pub peer_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addrs: Vec<String>,
+    #[serde(default)]
+    pub added_at_ms: i64,
+}
+
+fn clean_hint_list<T: FromStr + ToString>(items: Vec<String>, label: &str) -> Result<Vec<String>>
+where
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    ensure!(
+        items.len() <= MAX_HINTS,
+        "Too many {label} entries (max {MAX_HINTS})"
+    );
+    let mut out = Vec::new();
+    for raw in items {
+        let t = raw.trim();
+        if !t.is_empty() {
+            let s = t
+                .parse::<T>()
+                .with_context(|| format!("Invalid {label}"))?
+                .to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn validate_hints(r: Vec<String>, a: Vec<String>) -> Result<(Vec<String>, Vec<String>)> {
+    Ok((
+        clean_hint_list::<RelayUrl>(r, "relay URL")?,
+        clean_hint_list::<SocketAddr>(a, "socket addr")?,
+    ))
 }
 
 /// Maps remote wire error codes strictly to fixed local strings so untrusted
@@ -253,36 +234,10 @@ pub fn map_remote_error(code: &str) -> &'static str {
         "team_off" => "Team sharing is off on teammate's host",
         "revoked" => "Teammate access revoked",
         "attestation_expired" => "Team attestation expired",
-        "pair_denied" => "Pairing denied",
         "bad_request" | "bad_hello" | "unsupported_version" => "Invalid team protocol request",
         "busy" => "Teammate host is busy",
         _ => "Teammate request failed",
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UnreachablePeer {
-    pub peer_id: String,
-    pub name: String,
-    pub error: String,
-}
-
-impl UnreachablePeer {
-    fn from_peer(peer: &TeamPeerRecord, error: impl Into<String>) -> Self {
-        Self {
-            peer_id: peer.peer_id.clone(),
-            name: peer.name.clone(),
-            error: error.into(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PeerGrantsReport {
-    pub grants: Vec<DirectoryShare>,
-    pub unreachable: Vec<UnreachablePeer>,
-    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -475,12 +430,10 @@ pub struct IrohTeamTransport {
     host_id: String,
     core: Option<Core>,
     lease_fn: LeaseHook,
-    auth_check: AuthHook,
     pool: Mutex<PoolState>,
     dialing: Mutex<HashMap<PoolKey, Arc<tokio::sync::Mutex<()>>>>,
     idle_ttl: Duration,
     metrics: Arc<TeamMetrics>,
-    discovery_cursor: AtomicUsize,
     reaper_wake: Arc<Notify>,
     reaper_started: AtomicBool,
 }
@@ -579,13 +532,9 @@ async fn exchange_with_lease(
     exchange_with_lease_timeout(conn, req, STEP_DEADLINE, lease).await
 }
 
-fn default_auth_check(root: PathBuf, host_id: String) -> AuthHook {
-    Arc::new(move |id| is_known_peer_in_memory(&root, &host_id, id))
-}
-
 fn hosted_peer_from_dir_host(core: &Core, h: super::DirectoryHost) -> Option<TeamPeerRecord> {
     let ep: EndpointId = h.endpoint_id.trim().to_ascii_lowercase().parse().ok()?;
-    let (relays, addrs) = super::peers_config::validate_hints(h.relays, h.addrs).ok()?;
+    let (relays, addrs) = validate_hints(h.relays, h.addrs).ok()?;
     Some(TeamPeerRecord {
         peer_id: ep.to_string(),
         name: h.host_name,
@@ -606,9 +555,8 @@ impl IrohTeamTransport {
         dialer_fn: DialHook,
         idle_ttl: Duration,
     ) -> Arc<Self> {
-        let auth = default_auth_check(root.clone(), host_id.clone());
         let lease_fn: LeaseHook = Arc::new(move || dialer_fn().map(TeamDialLease::standalone));
-        Self::with_lease_options(root, host_id, None, lease_fn, auth, idle_ttl)
+        Self::with_lease_options(root, host_id, None, lease_fn, idle_ttl)
     }
 
     pub(super) fn with_lease_options(
@@ -616,7 +564,6 @@ impl IrohTeamTransport {
         host_id: String,
         core: Option<Core>,
         lease_fn: LeaseHook,
-        auth_check: AuthHook,
         idle_ttl: Duration,
     ) -> Arc<Self> {
         let metrics = shared_metrics(&root);
@@ -626,29 +573,21 @@ impl IrohTeamTransport {
             host_id,
             core,
             lease_fn,
-            auth_check,
             pool: Mutex::default(),
             dialing: Mutex::default(),
             idle_ttl,
             metrics,
-            discovery_cursor: AtomicUsize::new(0),
             reaper_wake: Arc::new(Notify::new()),
             reaper_started: AtomicBool::new(false),
         })
     }
 
     pub fn for_daemon(c: &Core) -> Arc<Self> {
-        let core = c.clone();
-        let auth: AuthHook = Arc::new(move |id| {
-            sharing_enabled(&core)
-                && is_known_peer_in_memory(&core.state.root, &core.state.host, id)
-        });
         Self::with_lease_options(
             c.state.root.clone(),
             c.state.host.clone(),
             Some(c.clone()),
             Arc::new(crate::phone_endpoint::dialer_for_team),
-            auth,
             OUTBOUND_IDLE_TTL,
         )
     }
@@ -832,15 +771,14 @@ impl IrohTeamTransport {
             .parse()
             .map_err(|_| anyhow!("Invalid peer endpoint ID"))?;
         let key = (id, hosted);
-        let target_ok = || match hosted_session.as_ref() {
-            Some(s) => {
+        let target_ok = || {
+            hosted_session.as_ref().is_some_and(|s| {
                 s.is_live()
                     && self.core.as_ref().is_some_and(|c| {
                         sharing_enabled(c)
                             && c.state.config.lock().team_sharing.hosted_directory_enabled
                     })
-            }
-            None => (self.auth_check)(&id),
+            })
         };
         ensure!(target_ok(), "Teammate access revoked");
         if let Some(hit) = self
@@ -921,12 +859,8 @@ impl IrohTeamTransport {
         Ok((conn, false, supports_reply_delivery))
     }
 
-    pub async fn rpc(&self, peer: &TeamPeerRecord, req: &TeamRequest) -> Result<TeamResponse> {
-        Ok(self.rpc_checked(peer, None, req, false).await?.0)
-    }
-
-    fn retry_allowed(&self, id: &EndpointId, hs: Option<&Arc<super::HostedSession>>) -> bool {
-        hs.map_or_else(|| (self.auth_check)(id), |s| s.is_live())
+    fn retry_allowed(&self, hs: Option<&Arc<super::HostedSession>>) -> bool {
+        hs.is_some_and(|s| s.is_live())
     }
 
     pub(super) async fn rpc_checked(
@@ -949,7 +883,7 @@ impl IrohTeamTransport {
             !require_reply_delivery || supports_replies,
             "{NO_REPLY_ERR}"
         );
-        let retry_allowed = self.retry_allowed(&id, lease.1.as_ref());
+        let retry_allowed = self.retry_allowed(lease.1.as_ref());
         match exchange_with_lease(&conn, req, &mut lease).await {
             Ok(resp) => {
                 if matches!(&resp, TeamResponse::Error { code, .. } if code == "attestation_expired")
@@ -981,57 +915,6 @@ impl IrohTeamTransport {
                 Err(e)
             }
         }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one outbound pairing dial request"
-    )]
-    pub async fn dial_pair(
-        &self,
-        ep: EndpointId,
-        relays: Vec<String>,
-        addrs: Vec<String>,
-        code: String,
-        my_name: String,
-        my_relays: Vec<String>,
-        my_addrs: Vec<String>,
-    ) -> Result<TeamPeerRecord> {
-        let ((relays, addrs), (my_relays, my_addrs)) = (
-            validate_hints(relays, addrs)?,
-            validate_hints(my_relays, my_addrs)?,
-        );
-        let mut lease = self.acquire_lease(None)?;
-        let conn = self
-            .dial(build_addr(ep, &relays, &addrs), &mut lease)
-            .await?;
-        let req = TeamRequest::Pair {
-            code,
-            name: my_name,
-            relays: my_relays,
-            addrs: my_addrs,
-        };
-        let resp = exchange_with_lease_timeout(&conn, &req, PAIR_OFFER_TTL, &mut lease).await?;
-        Close::new(CloseCode::CANCELLED, "Pairing complete").apply(&conn);
-        let TeamResponse::PairOk { name, .. } = resp else {
-            return Err(resp_err(resp, "Pair"));
-        };
-        let (root, host) = (self.root.clone(), self.host_id.clone());
-        tokio::task::spawn_blocking(move || {
-            let _g = super::rpcs::lock_share_mutations();
-            let mut cfg = TeamPeersConfig::load_for_host(&root, &host)?;
-            let rec = cfg.upsert(
-                ep,
-                &name,
-                relays,
-                addrs,
-                chrono::Utc::now().timestamp_millis(),
-            )?;
-            cfg.save(&root, &host)?;
-            Ok(rec)
-        })
-        .await
-        .context("joining peer save")?
     }
 
     async fn deliver_result_outcome(
@@ -1133,298 +1016,26 @@ impl IrohTeamTransport {
         TransientError
     }
 
-    /// Queries `ListGrants` (share-level metadata only; zero `ListWarpThreads` fanout)
-    /// across paired teammates under [`LIST_GRANTS_DEADLINE`].
-    pub async fn list_grants_across_peers(&self) -> Result<PeerGrantsReport> {
-        self.list_grants_across_peers_with_budget(LIST_GRANTS_DEADLINE)
-            .await
-    }
-
-    /// Queries `ListGrants` (share-level metadata only) across paired teammates under `budget`.
-    /// Up to `MAX_GRANT_FANS` (32) peers run concurrently, each bounded by a fixed sane
-    /// `PEER_LIST_GRANTS_TIMEOUT` (4 s, capped at `budget / 2`) so responsive peers are never
-    /// starved by stalled peers or shrunk below normal latency on large peer lists.
-    /// When `peers.len() > MAX_GRANT_FANS`, `discovery_cursor` rotates across batches so every
-    /// peer gets a full timeout window across calls. Active shares preserve their cached member
-    /// thread and brief routes while revoked shares are immediately pruned.
-    pub(crate) async fn list_grants_across_peers_with_budget(
-        &self,
-        budget: Duration,
-    ) -> Result<PeerGrantsReport> {
-        let mut peers = TeamPeersConfig::load_for_host(&self.root, &self.host_id)?.peers;
-        if peers.is_empty() {
-            return Ok(PeerGrantsReport::default());
-        }
-        peers.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
-        if peers.len() > MAX_GRANT_FANS {
-            let start = self
-                .discovery_cursor
-                .fetch_add(MAX_GRANT_FANS, Ordering::Relaxed)
-                % peers.len();
-            peers.rotate_left(start);
-        }
-        let all_peers = peers.clone();
-        let per_peer = if peers.len() <= MAX_GRANT_FANS {
-            budget
-        } else {
-            PEER_LIST_GRANTS_TIMEOUT
-                .min(budget / 2)
-                .max(Duration::from_millis(200).min(budget))
-        };
-        let (mut completed, mut report, mut futs, mut iter) = (
-            HashSet::new(),
-            PeerGrantsReport::default(),
-            FuturesUnordered::new(),
-            peers.into_iter(),
-        );
-        let query_grants = |p: TeamPeerRecord| async move {
-            let r = timeout(per_peer, self.rpc(&p, &TeamRequest::ListGrants)).await;
-            (p, r)
-        };
-        for p in iter.by_ref().take(MAX_GRANT_FANS) {
-            futs.push(query_grants(p));
-        }
-        let mut fetched = Vec::new();
-        let _ = timeout(budget, async {
-            while let Some((peer, res)) = futs.next().await {
-                completed.insert(peer.peer_id.clone());
-                if let Some(np) = iter.next() {
-                    futs.push(query_grants(np));
-                }
-                match res {
-                    Ok(Ok(TeamResponse::Grants(list))) => {
-                        fetched.push((peer, list.share_set_version, list.grants, list.truncated));
-                    }
-                    Ok(Ok(other)) => {
-                        report.unreachable.push(UnreachablePeer::from_peer(
-                            &peer,
-                            resp_err(other, "ListGrants").to_string(),
-                        ));
-                    }
-                    Ok(Err(_)) => {
-                        report
-                            .unreachable
-                            .push(UnreachablePeer::from_peer(&peer, "Teammate unreachable"));
-                    }
-                    Err(_) => {
-                        report.truncated = true;
-                        report.unreachable.push(UnreachablePeer::from_peer(
-                            &peer,
-                            "Teammate listing timed out",
-                        ));
-                    }
-                }
-            }
-        })
-        .await;
-        for peer in all_peers {
-            if !completed.contains(&peer.peer_id) {
-                report.truncated = true;
-                report.unreachable.push(UnreachablePeer::from_peer(
-                    &peer,
-                    "Teammate listing timed out",
-                ));
-            }
-        }
-        let (now, mut per_peer_updates) = (chrono::Utc::now().timestamp_millis(), Vec::new());
-        for (peer, share_set_version, grants, grants_truncated) in fetched {
-            let ns = oss_namespace(&peer.peer_id);
-            let (mut routes, mut preserve) = (Vec::new(), Vec::new());
-            for g in grants {
-                let host = g
-                    .host_ids
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| peer.peer_id.clone());
-                let mk = |k: &str, id: String| RemoteRoute {
-                    namespace: ns.clone(),
-                    root_share_id: g.share_id.clone(),
-                    version: g.version,
-                    object_kind: k.into(),
-                    object_id: id,
-                    owner_id: peer.peer_id.clone(),
-                    host_id: host.clone(),
-                    expires_at_ms: now.saturating_add(ROUTE_LEASE_MS),
-                };
-                routes.push(mk(g.target_kind.as_str(), g.target_id.clone()));
-                routes.push(mk("share", g.share_id.clone()));
-                // Preserve any previously cached member-thread & brief routes for active shares;
-                // revoked shares are absent from `preserve` and immediately evicted.
-                preserve.push(g.share_id.clone());
-                report.grants.push(DirectoryShare {
-                    share_id: g.share_id,
-                    owner_id: peer.peer_id.clone(),
-                    target_kind: g.target_kind,
-                    target_id: g.target_id,
-                    title: g.title,
-                    summary: None,
-                    audience_kind: Some(AudienceKind::Peers),
-                    host_ids: g.host_ids,
-                    permission: g.permission,
-                    version: g.version,
-                });
-            }
-            if grants_truncated {
-                report.truncated = true;
-                report.unreachable.push(UnreachablePeer::from_peer(
-                    &peer,
-                    "Teammate share list was truncated",
-                ));
-            }
-            per_peer_updates.push((
-                peer.peer_id,
-                ns,
-                share_set_version,
-                routes,
-                preserve,
-                grants_truncated,
-            ));
-        }
-        if !per_peer_updates.is_empty() {
-            let (root, host) = (self.root.clone(), self.host_id.clone());
-            tokio::task::spawn_blocking(move || {
-                let _g = super::rpcs::lock_share_mutations();
-                let current_peers = TeamPeersConfig::load_for_host(&root, &host)?;
-                let mut db = TeamSharingDb::open(&root, &host)?;
-                let mut applied = PEER_GRANT_APPLIED.lock();
-                for (owner, ns, ssv, routes, preserve, grants_truncated) in per_peer_updates {
-                    if current_peers.find(&owner).is_none() {
-                        continue;
-                    }
-                    let key = (root.clone(), ns.clone());
-                    let preserve_unlisted = match applied.get(&key) {
-                        Some(&last_ssv) if ssv < last_ssv => continue,
-                        // Equal `share_set_version` can reflect overlapping snapshots during a
-                        // concurrent share creation (`auth.rs` candidate read vs version read):
-                        // merge additively without relying on request-start order, and sweep
-                        // revoked shares when `share_set_version` strictly advances.
-                        Some(&last_ssv) if ssv == last_ssv => true,
-                        _ => grants_truncated,
-                    };
-                    db.replace_remote_routes_for_owner(
-                        &ns,
-                        &owner,
-                        &routes,
-                        &preserve,
-                        preserve_unlisted,
-                        now,
-                    )?;
-                    applied.insert(key, ssv);
-                }
-                Ok::<(), anyhow::Error>(())
-            })
-            .await
-            .context("joining route cache update")??;
-        }
-        Ok(report)
-    }
-
-    /// Inspects one shared warp or thread's authorized member/descendant threads on demand
-    /// via a single-owner `ListWarpThreads` RPC (for either a paired peer `"oss:<peer_id>"`
-    /// or a hosted directory `"dir:<dir_id>"`), caching authenticated member routes so
-    /// `read_thread` and `warp send` work immediately.
+    /// Inspects one hosted shared warp or thread's authorized member/descendant threads on demand
+    /// via `ListWarpThreads`, caching authenticated member routes so `read_thread` and `warp send`
+    /// work immediately.
     pub async fn discover_share_members(
         &self,
         route: &RemoteRoute,
         deadline: tokio::time::Instant,
     ) -> Result<ShareMembersDiscovery> {
-        if route.namespace.starts_with("dir:") {
-            let disc = self.discover_hosted_route_members(route, deadline).await?;
-            return Ok(ShareMembersDiscovery {
-                owner_id: route.owner_id.clone(),
-                share_id: route.root_share_id.clone(),
-                threads: disc.threads,
-                truncated: disc.truncated,
-                errors: disc.errors,
-            });
-        }
-        let peer = self.peer_for_route(route)?;
-        let req = TeamRequest::ListWarpThreads {
+        ensure!(
+            route.namespace.starts_with("dir:"),
+            "Hosted directory route required"
+        );
+        let disc = self.discover_hosted_route_members(route, deadline).await?;
+        Ok(ShareMembersDiscovery {
+            owner_id: route.owner_id.clone(),
             share_id: route.root_share_id.clone(),
-            min_share_set_version: None,
-        };
-        let resp = tokio::time::timeout_at(deadline, self.rpc(&peer, &req))
-            .await
-            .map_err(|_| anyhow!("Share member lookup timed out"))??;
-        match resp {
-            TeamResponse::WarpThreads(wt) => {
-                let exp = chrono::Utc::now()
-                    .timestamp_millis()
-                    .saturating_add(ROUTE_LEASE_MS);
-                let routes: Vec<RemoteRoute> = wt
-                    .threads
-                    .iter()
-                    .map(|t| RemoteRoute {
-                        namespace: route.namespace.clone(),
-                        root_share_id: route.root_share_id.clone(),
-                        version: route.version,
-                        object_kind: "thread".into(),
-                        object_id: t.id.clone(),
-                        owner_id: route.owner_id.clone(),
-                        host_id: route.host_id.clone(),
-                        expires_at_ms: exp,
-                    })
-                    .collect();
-                let root_tid = (wt.target_kind == super::ShareTargetKind::Thread)
-                    .then_some(wt.target_id.clone());
-                let (root, host, owner, ns, sid, ver) = (
-                    self.root.clone(),
-                    self.host_id.clone(),
-                    route.owner_id.clone(),
-                    route.namespace.clone(),
-                    route.root_share_id.clone(),
-                    route.version,
-                );
-                // Re-check paired-peer membership under `lock_share_mutations` so an unpair
-                // racing with an in-flight `ListWarpThreads` RPC can never re-insert ghost routes.
-                tokio::task::spawn_blocking(move || {
-                    let _g = super::rpcs::lock_share_mutations();
-                    ensure!(
-                        TeamPeersConfig::load_for_host(&root, &host)?
-                            .find(&owner)
-                            .is_some(),
-                        "Teammate access revoked"
-                    );
-                    TeamSharingDb::open(&root, &host)?.replace_share_member_routes(
-                        &super::db::ShareMemberRouteSync {
-                            namespace: &ns,
-                            root_share_id: &sid,
-                            root_thread_id: root_tid.as_deref(),
-                            routes: &routes,
-                            allowed_hosts: &[],
-                            min_version: ver,
-                        },
-                    )
-                })
-                .await
-                .context("joining member route cache update")??;
-                Ok(ShareMembersDiscovery {
-                    owner_id: route.owner_id.clone(),
-                    share_id: route.root_share_id.clone(),
-                    threads: wt.threads,
-                    truncated: wt.truncated,
-                    errors: Vec::new(),
-                })
-            }
-            TeamResponse::Error { code, .. } if is_old_peer_members_code(&code) => {
-                bail!("{OLD_PEER_MEMBERS_ERR}")
-            }
-            TeamResponse::Error { code, .. }
-                if matches!(code.as_str(), "not_found" | "revoked") =>
-            {
-                let (ns, sid, ver) = (
-                    route.namespace.clone(),
-                    route.root_share_id.clone(),
-                    route.version,
-                );
-                let _ = with_team_db_mut(&self.root, &self.host_id, move |db| {
-                    db.delete_remote_routes_for_share(&ns, &sid, ver)
-                })
-                .await;
-                bail!("{}", map_remote_error(&code))
-            }
-            other => Err(resp_err(other, "ListWarpThreads")),
-        }
+            threads: disc.threads,
+            truncated: disc.truncated,
+            errors: disc.errors,
+        })
     }
 
     /// Discovers authenticated member/descendant thread routes for a hosted Warp or Thread share
@@ -1532,6 +1143,8 @@ impl IrohTeamTransport {
                             }
                         }
                     }
+                    #[cfg(test)]
+                    super::rpcs::test_hook("after_discovery_host_ok", &hid);
                 }
                 Ok(Ok((TeamResponse::Error { code, .. }, _)))
                     if is_old_peer_members_code(&code) =>
@@ -1571,6 +1184,14 @@ impl IrohTeamTransport {
             let (att, req, remint_cell, hs) =
                 (att.clone(), req.clone(), remint_cell.clone(), hs.clone());
             futs.push(async move {
+                #[cfg(test)]
+                let res = timeout_at_or_hook(
+                    deadline,
+                    &hid,
+                    self.rpc_checked(&peer, att.clone(), &req, false),
+                )
+                .await;
+                #[cfg(not(test))]
                 let res = tokio::time::timeout_at(
                     deadline,
                     self.rpc_checked(&peer, att.clone(), &req, false),
@@ -1729,11 +1350,7 @@ impl IrohTeamTransport {
         Option<i64>,
     )> {
         let Some(dir_id) = r.namespace.strip_prefix("dir:") else {
-            return Ok((
-                vec![(self.peer_for_route(r)?, r.host_id.clone())],
-                None,
-                None,
-            ));
+            bail!("Hosted directory route required");
         };
         let (core, dir) = self.hosted_directory(dir_id)?;
         let session =
@@ -1886,6 +1503,8 @@ impl IrohTeamTransport {
         };
         let rt = tokio::runtime::Handle::current();
         let res = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            super::rpcs::test_hook("before_save_pending_request_route_lock", &route.request_id);
             let _g = super::rpcs::lock_share_mutations();
             hosted_session
                 .as_deref()
@@ -1937,18 +1556,6 @@ impl IrohTeamTransport {
         }
     }
 
-    fn peer_for_route(&self, r: &RemoteRoute) -> Result<TeamPeerRecord> {
-        let id: EndpointId = r
-            .owner_id
-            .parse()
-            .map_err(|_| anyhow!("Invalid peer endpoint ID"))?;
-        ensure!((self.auth_check)(&id), "Teammate access revoked");
-        TeamPeersConfig::load_for_host(&self.root, &self.host_id)?
-            .find(&r.owner_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("No paired teammate record"))
-    }
-
     async fn cache_discovered_brief_routes(
         &self,
         r: &RemoteRoute,
@@ -1986,28 +1593,13 @@ impl IrohTeamTransport {
         if brief_routes.is_empty() {
             return;
         }
-        if !ns.starts_with("oss:") {
-            if let Some(s) = hosted.cloned() {
-                let _ = with_team_db_mut(&self.root, &self.host_id, move |db| {
-                    s.ensure_live()?;
-                    db.upsert_remote_routes_batch(&brief_routes)
-                })
-                .await;
-            }
-            return;
+        if let Some(s) = hosted.cloned() {
+            let _ = with_team_db_mut(&self.root, &self.host_id, move |db| {
+                s.ensure_live()?;
+                db.upsert_remote_routes_batch(&brief_routes)
+            })
+            .await;
         }
-        let (root, host, owner) = (self.root.clone(), self.host_id.clone(), r.owner_id.clone());
-        let _ = tokio::task::spawn_blocking(move || {
-            let _g = super::rpcs::lock_share_mutations();
-            if TeamPeersConfig::load_for_host(&root, &host)?
-                .find(&owner)
-                .is_some()
-            {
-                TeamSharingDb::open(&root, &host)?.upsert_remote_routes_batch(&brief_routes)?;
-            }
-            Ok::<(), anyhow::Error>(())
-        })
-        .await;
     }
 }
 
@@ -2185,7 +1777,7 @@ impl ExternalTeamTransport for IrohTeamTransport {
                         }
                     }
                 }
-                let retry_allowed = self.retry_allowed(&cand_ep, hosted_session.as_ref());
+                let retry_allowed = self.retry_allowed(hosted_session.as_ref());
                 let mut rpc_res = match exchange_with_lease(&conn, &req, &mut lease).await {
                     Ok(resp) => {
                         if matches!(
@@ -2404,9 +1996,6 @@ pub(crate) fn hosted_share_root_route(s: &DirectoryShare, ns: &str, exp: i64) ->
     }
 }
 
-type PeerGrantWatermark = HashMap<(PathBuf, String), i64>;
-static PEER_GRANT_APPLIED: LazyLock<Mutex<PeerGrantWatermark>> = LazyLock::new(Default::default);
-
 #[cfg(test)]
 pub(crate) async fn sync_hosted_directory_routes(
     root: &Path,
@@ -2481,13 +2070,6 @@ fn for_root(root: &Path, f: impl Fn(&IrohTeamTransport)) {
     list.iter().for_each(|t| f(t));
 }
 
-pub(crate) fn evict_peer_in_all_transports(root: &Path, peer: &EndpointId) {
-    for_root(root, |t| t.evict(peer));
-    PEER_GRANT_APPLIED
-        .lock()
-        .remove(&(root.to_path_buf(), oss_namespace(&peer.to_string())));
-}
-
 pub(crate) fn evict_hosted_session_for_root(root: &Path, session: &super::HostedSession) {
     for_root(root, |t| t.evict_hosted_session(session));
     HOSTED_PEER_RELAYS.lock().remove(root);
@@ -2497,7 +2079,6 @@ pub(crate) fn evict_hosted_session_for_root(root: &Path, session: &super::Hosted
 pub(crate) fn clear_outbound_pool(root: &Path) {
     for_root(root, |t| t.clear());
     HOSTED_PEER_RELAYS.lock().remove(root);
-    PEER_GRANT_APPLIED.lock().retain(|(r, _), _| r != root);
     let stops: Vec<_> = {
         let mut g = OUTBOX.lock();
         g.last_attest_refresh.remove(root);
@@ -2744,9 +2325,9 @@ pub(super) async fn reply_still_authorized_async(
         hosted_session.cloned(),
     );
     tokio::task::spawn_blocking(move || {
-        let Ok(ep) = peer_id.parse::<EndpointId>() else {
+        if peer_id.parse::<EndpointId>().is_err() {
             return Ok(false);
-        };
+        }
         let cfg = core.state.config.lock().team_sharing;
         if !sharing_enabled(&core) {
             return Ok(false);
@@ -2771,7 +2352,7 @@ pub(super) async fn reply_still_authorized_async(
                 bail!("{err}");
             }
         }
-        if !is_hosted && !is_known_peer_in_memory(&core.state.root, &core.state.host, &ep) {
+        if !is_hosted {
             return Ok(false);
         }
         let ext_caller = ExternalCallerIdentity {
@@ -2957,17 +2538,9 @@ pub async fn flush_reply_outbox_with(c: &Core, transport: &IrohTeamTransport) ->
         (e.0 != e.1).then_some(e.0)
     };
     let core_rec = c.clone();
-    let (due, peers, local_ep) = tokio::task::spawn_blocking(move || {
+    let (due, local_ep) = tokio::task::spawn_blocking(move || {
         if let Some(want_gen) = target_gen {
             let missing = core_rec.state.store.lock().undelivered_external_replies()?;
-            #[cfg(test)]
-            if let Some((hit, go)) = BEFORE_RECONCILE_FINISH_GATE
-                .lock()
-                .remove(&core_rec.state.root)
-            {
-                let _ = hit.send(());
-                let _ = go.recv();
-            }
             if !missing.is_empty() {
                 let _g = lock_outbox_db();
                 let mut db = TeamSharingDb::open(&core_rec.state.root, &core_rec.state.host)?;
@@ -2997,11 +2570,10 @@ pub async fn flush_reply_outbox_with(c: &Core, transport: &IrohTeamTransport) ->
                 None => Vec::new(),
             }
         };
-        let peers = TeamPeersConfig::load_for_host(&core_rec.state.root, &core_rec.state.host)?;
         let local_ep = (!due.is_empty())
             .then(|| load_local_ep(&core_rec.state.root, &core_rec.state.host).ok())
             .flatten();
-        Ok::<_, anyhow::Error>((due, peers, local_ep))
+        Ok::<_, anyhow::Error>((due, local_ep))
     })
     .await
     .context("reading team_reply_outbox")??;
@@ -3014,10 +2586,10 @@ pub async fn flush_reply_outbox_with(c: &Core, transport: &IrohTeamTransport) ->
             now <= entry.deadline_ms,
             parse_outbox_payload(&entry.request_id, &entry.payload_json),
         ) {
-            (true, Some(msg)) if !msg.caller.is_hosted() => match peers.find(&entry.peer_id) {
-                Some(p) => transport.deliver_result_outcome(c, p, None, msg).await,
-                None => DeliverOutcome::PermanentReject,
-            },
+            // Preserve unexpired legacy direct-peer replies byte-for-byte intact (neither acked
+            // nor marked `externalReplyDelivered = true`) so an upgrade rollback can still deliver
+            // them; once past `deadline_ms`, the `_` arm below cleans them up naturally.
+            (true, Some(msg)) if !msg.caller.is_hosted() => continue,
             (true, Some(msg)) => match super::sync_hosted_session(c) {
                 Some(s) => {
                     deliver_hosted_outbox_entry(

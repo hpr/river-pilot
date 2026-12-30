@@ -99,7 +99,11 @@ export interface ThreadMenuActions {
 export type ThreadMenuHost = ThreadMenuState & ThreadMenuActions;
 
 /** A thread, the host, and whether the thread's owner can delete it. */
-export type ThreadMenuTarget = ThreadMenuHost & { thread: Thread; canDelete: boolean };
+export type ThreadMenuTarget = ThreadMenuHost & {
+  thread: Thread;
+  canDelete: boolean;
+  canCodeMode?: boolean;
+};
 
 interface ThreadMenuEntry {
   id: string;
@@ -270,6 +274,24 @@ export const THREAD_MENU: ThreadMenuItem[] = [
         }}
       />
     ),
+  },
+  {
+    id: 'code-mode',
+    group: 'run',
+    label: ({ thread }) => (thread.codeMode ? 'Disable Code Mode' : 'Enable Code Mode'),
+    shown: ({ thread, canCodeMode }) =>
+      Boolean(canCodeMode) && own(thread) && !thread.published && !retired(thread),
+    run: ({ thread, commit }) =>
+      commit({ action: 'set_code_mode', id: thread.id, codeMode: !thread.codeMode }),
+  },
+  {
+    id: 'roll',
+    group: 'run',
+    label: () => 'Roll',
+    title:
+      'Clear the history and scratchpad. Instructions, standing orders, watches, the board and PRs stay.',
+    shown: ({ thread }) => own(thread) && !thread.published && !retired(thread),
+    run: ({ thread, commit }) => commit({ action: 'roll', id: thread.id }),
   },
   {
     id: 'delegate',
@@ -571,7 +593,8 @@ function ThreadContextMenu({
   host: ThreadMenuHost;
 }) {
   const canDelete = useOwnerSupports(thread.host, 'delete_thread');
-  const target = { ...host, thread, canDelete };
+  const canCodeMode = useOwnerSupports(thread.host, 'code_mode');
+  const target = { ...host, thread, canDelete, canCodeMode };
   return (
     <ContextMenu x={x} y={y} className="thread-menu">
       {threadMenuGroups(target).map(({ group, items }, index) => (
@@ -613,7 +636,8 @@ function ThreadContextMenu({
 /** Keeps the menu bar's Thread menu on the thread on screen, and runs what it sends back. */
 function ThreadMenuBar({ thread, host }: { thread?: Thread; host: ThreadMenuHost }) {
   const canDelete = useOwnerSupports(thread?.host, 'delete_thread');
-  const target = thread && { ...host, thread, canDelete };
+  const canCodeMode = useOwnerSupports(thread?.host, 'code_mode');
+  const target = thread && { ...host, thread, canDelete, canCodeMode };
   const { fail } = host;
   const items = JSON.stringify(target ? nativeThreadMenu(target) : []);
   useEffect(() => {

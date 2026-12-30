@@ -290,6 +290,7 @@ mod replay {
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         };
         let clients = Arc::new(Clients::default());
         let serving = {
@@ -404,6 +405,7 @@ mod replay {
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         };
         let clients = Arc::new(Clients::default());
         let serving = {
@@ -694,6 +696,7 @@ mod replay {
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         };
         let client = hello.client.clone();
         let clients = Arc::new(Clients::default());
@@ -797,6 +800,7 @@ mod replay {
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         };
         let client = hello.client.clone();
         let clients = Arc::new(Clients::default());
@@ -912,6 +916,7 @@ fn a_hello_names_the_link_level_its_sender_speaks() {
         shared: false,
         os: None,
         home: None,
+        iroh: None,
     };
     assert_eq!(hello(LINK_LEVEL + 1, &[]).level(), LINK_LEVEL + 1);
     assert_eq!(hello(0, &[crate::session::HOSTS_CAPABILITY]).level(), 2);
@@ -959,6 +964,7 @@ fn hello_shared_flag_omits_false_and_round_trips_true() {
         shared: false,
         os: None,
         home: None,
+        iroh: None,
     };
     let personal = encode(&Line::<ControlMsg>::Hello(hello.clone()));
     assert!(!personal.contains("\"shared\""), "{personal}");
@@ -1031,6 +1037,7 @@ mod superseded {
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         };
         let (core, clients) = (core.clone(), clients.clone());
         let heard_by = serve::HeardBy::default();
@@ -1413,6 +1420,7 @@ mod fork_completion {
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         };
         let events = broadcast.subscribe();
         let (core, clients) = (core.clone(), clients.clone());
@@ -1610,6 +1618,7 @@ mod focus {
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         }
     }
 

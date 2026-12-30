@@ -111,7 +111,7 @@ describe('Welcome setup', () => {
   it('offers the first-run sign-in and your own providers, and keeps setup until a provider answers', async () => {
     await showSetup();
     try {
-      await setup().$('button=Use your own providers').waitForDisplayed();
+      await setup().$('.setup-providers').$('button*=More providers').waitForDisplayed();
       assert.equal((await invoke('snapshot')).welcome.dismissed, false);
       await setup().$('button.primary').click();
       await browser.waitUntil(async () => (await setup().$('h2').getText()).includes('browser'));
@@ -134,6 +134,15 @@ describe('Welcome setup', () => {
         });
         window.__TAURI__.event.emit('river-pilot-sign-in', null).then(() => done());
       });
+      const signedIn = setup().$('.setup-signed-in');
+      await signedIn.waitForDisplayed();
+      assert.match(await signedIn.getText(), /fixture@example\.invalid/);
+      await setup().$('.setup-tile-more').click();
+      const sheet = $('dialog.add-provider');
+      await sheet.$('[aria-label="Search providers"]').waitForDisplayed();
+      await sheet.$('[aria-label="Close"]').click();
+      await sheet.waitForExist({ reverse: true });
+      await setup().$('button=Continue').click();
       await $('.setup-appearance button.primary').waitForDisplayed();
       assert.ok((await browser.execute(() => window.welcomeFixture.checks)) > before);
       assert.equal((await invoke('snapshot')).welcome.dismissed, false);
@@ -152,7 +161,7 @@ describe('Welcome setup', () => {
   it('keeps a failed setup panel out of a selected thread and clears its flag on a successful response', async () => {
     const id = await showSetup();
     try {
-      assert.ok(await setup().$('button=Use your own providers').isDisplayed());
+      assert.ok(await setup().$('.setup-providers').$('button*=More providers').isDisplayed());
       assert.equal((await invoke('snapshot')).welcome.dismissed, false);
       await $(`[data-thread="${id}"] .thread-select`).click();
       await $('.messages[data-history-loaded="true"]').waitForExist();

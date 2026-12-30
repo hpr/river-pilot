@@ -654,9 +654,9 @@ export function QuickTopUpPanel({
           );
         })}
         <label className="wallet-custom-amount">
-          <span className="sr-only">Custom USD amount</span>
           <span aria-hidden="true">$</span>
           <input
+            aria-label="Custom USD amount"
             type="number"
             inputMode="decimal"
             min={wallet.minTopupUsd}

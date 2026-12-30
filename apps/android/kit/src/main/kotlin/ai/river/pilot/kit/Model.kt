@@ -617,6 +617,15 @@ data class ModelOption(
     val efforts: List<String>? = null,
     /** The context windows it runs with, in tokens; the first is its default. */
     val contextWindows: List<Long>? = null,
+    /** The model id its provider serves (without `<provider>/` prefix on newer hosts). */
+    val model: String? = null,
+    val provider: String? = null,
+    val providerName: String? = null,
+    /** The id of the provider that leads the group one sign-in adds; absent on older hosts. */
+    val group: String? = null,
+    val groupName: String? = null,
+    val images: Boolean? = null,
+    val tools: Boolean? = null,
 )
 
 /** The `models` result: the host's catalog and the defaults a thread with nothing chosen uses. */
@@ -625,20 +634,60 @@ data class ModelList(
     val models: List<ModelOption>,
     val defaultModel: String = "",
     val defaultEffort: String = "",
+    /** Every provider the host has, by id, in its configured order; newer hosts only. */
+    val providers: List<String>? = null,
 ) {
     /** The model, effort and context window `thread` runs with. */
-    fun settings(thread: RiverPilotThread): ModelSettings {
-        val model = thread.model.ifEmpty { defaultModel }
-        return ModelSettings(model, effort(model, thread.effort.orEmpty().ifEmpty { defaultEffort }), thread.chosenWindow)
+    fun settings(thread: RiverPilotThread): ModelSettings =
+        settings(ModelSettings(thread.model, thread.effort.orEmpty(), thread.chosenWindow))
+
+    /**
+     * What `chosen` runs with once this computer's defaults fill what it leaves empty. Its context
+     * window stays even when the catalog no longer lists it: the host still honors a saved one.
+     */
+    fun settings(chosen: ModelSettings?): ModelSettings {
+        val model = chosen?.model.orEmpty().ifEmpty { defaultModel }
+        return ModelSettings(model, effort(model, chosen?.effort.orEmpty().ifEmpty { defaultEffort }), chosen?.contextWindow)
     }
+
+    /**
+     * `next` as this catalog can run it. Only a started thread keeps a context window its model no
+     * longer lists: the host honors one it already saved, and refuses it for a new thread.
+     */
+    fun resolved(
+        next: ModelSettings?,
+        saved: ModelSettings?,
+        draft: Boolean,
+    ): ModelSettings {
+        val settings = settings(next)
+        val kept = !draft && settings.model == settings(saved).model && settings.contextWindow == saved?.contextWindow
+        return if (kept) settings else settings.copy(contextWindow = window(settings.model, settings.contextWindow))
+    }
+
+    /** What confirming `next` over `saved` must send or store, or null when it changes nothing. */
+    fun change(
+        next: ModelSettings?,
+        saved: ModelSettings?,
+        draft: Boolean,
+    ): ModelSettings? = resolved(next, saved, draft).takeIf { it != if (draft && saved != null) saved else settings(saved) }
+
+    /** `from` moved to `model`: an effort or window it does not take falls back, as on the desktop. */
+    fun switched(
+        from: ModelSettings,
+        model: String,
+    ): ModelSettings = ModelSettings(model, effort(model, from.effort), window(model, from.contextWindow))
 
     fun option(model: String): ModelOption? = models.firstOrNull { it.id == model }
 
-    /** `effort` when `model` takes it, else `high`, which every model takes: the desktop's `modelEffort`. */
+    /** `effort` when `model` takes it, else `high` or the highest it takes: the desktop's `modelEffort`. */
     fun effort(
         model: String,
         effort: String,
-    ): String = if (option(model)?.efforts?.contains(effort) != false) effort else "high"
+    ): String {
+        val supported = option(model)?.efforts ?: return effort
+        if (supported.isEmpty() || effort in supported) return effort
+        return if ("high" in supported) "high" else supported.last()
+    }
 
     /** `window` when `model` runs with it, else null for the model's default. */
     fun window(
@@ -662,7 +711,7 @@ data class ModelList(
 
     companion object {
         /** The owners listed first, in the desktop's order; any other follows, by its name. */
-        private val OWNER_ORDER = listOf("openai", "anthropic", "google")
+        internal val OWNER_ORDER = listOf("openai", "anthropic", "google")
 
         /** A context window as the desktop writes it: `200K`, `1M`. */
         fun windowLabel(tokens: Long): String =
@@ -676,6 +725,21 @@ data class ModelSettings(
     /** In tokens; null for the model's default. */
     val contextWindow: Long?,
 )
+
+/** The status of the phone's latest `set_model` request for a thread. */
+sealed interface ModelChangeState {
+    /** Not settled yet: a message sent now could start a turn on the model being replaced. */
+    val isPending: Boolean get() = this !is Refused
+
+    /** Sent to the owning host and awaiting its confirmation. */
+    data class Saving(val id: String, val requested: ModelSettings) : ModelChangeState
+
+    /** Connection dropped before the host answered; reconciling on the next snapshot. */
+    data class Unconfirmed(val id: String, val requested: ModelSettings) : ModelChangeState
+
+    /** The host refused or failed to confirm the change; kept the thread's authoritative row. */
+    data class Refused(val id: String, val message: String) : ModelChangeState
+}
 
 /** The pull request a Needs you item is about, as far as a card shows it. */
 @Serializable

@@ -249,7 +249,7 @@ async fn spawn_mock_billing() -> (String, Arc<Mutex<MockBillingState>>) {
     (format!("http://{addr}"), state)
 }
 
-fn billing_preset(origin: &str) -> Preset {
+pub(crate) fn billing_preset(origin: &str) -> Preset {
     let mut provider = Provider::new(
         "hosted",
         Api::Responses,
@@ -264,6 +264,7 @@ fn billing_preset(origin: &str) -> Preset {
         description: "Hosted test preset".into(),
         connect: Connect::SignIn,
         key_url: String::new(),
+        key_prefixes: Vec::new(),
         sign_in: "hosted".into(),
         oauth: Some(crate::oauth::SignInConfig {
             name: "Hosted".into(),
@@ -302,6 +303,11 @@ fn billing_preset(origin: &str) -> Preset {
             change_subscription_url: format!("{origin}/billing/v1/subscription/change"),
             checkout_topup_url: format!("{origin}/billing/v1/checkout/topup"),
             portal_url: format!("{origin}/billing/v1/portal"),
+            spend_limit_url: format!("{origin}/billing/v1/spend-limit"),
+            auto_reload_url: format!("{origin}/billing/v1/auto-reload"),
+            auto_reload_setup_url: format!("{origin}/billing/v1/auto-reload/setup"),
+            refund_requests_url: format!("{origin}/billing/v1/credits/refund-requests"),
+            support_url: "https://example.com/support".into(),
             product: "pilot".into(),
             min_client_version_header: String::new(),
         }),
@@ -315,11 +321,12 @@ fn billing_preset(origin: &str) -> Preset {
         inline_developer_as_user_owners: Vec::new(),
         search_tool_owners: Vec::new(),
         gateway: false,
+        model_offer_field: None,
         providers: vec![provider],
     }
 }
 
-fn core_for_billing(root: &Path, preset: &Preset, signed_in: bool) -> Core {
+pub(crate) fn core_for_billing(root: &Path, preset: &Preset, signed_in: bool) -> Core {
     let oauth_cfg = preset.oauth.clone().unwrap();
     if signed_in {
         let dir = root.join("sign-ins");
@@ -624,6 +631,97 @@ async fn reads_free_plan_handles_dual_flags_explicit_null_effective_plan_and_bac
     assert!(backed_off.billing.is_empty());
     assert!(backed_off.transient.contains_key("hosted"));
     assert_eq!(state.lock().unwrap().hits.len(), hits_before);
+
+    // Its owner asking reads it all the same: automatic reload has to stay in reach.
+    let asked = crate::provider_billing::read_accounts(&core, &presets, false).await;
+    assert!(asked.transient.is_empty());
+    assert_eq!(
+        asked.billing[0].support_url.as_deref(),
+        Some("https://example.com/support")
+    );
+}
+
+/// What the service says a plan means for recording reaches the window as it is, of each plan to
+/// choose and of the one the account is on, and nothing does where the service says nothing.
+#[tokio::test]
+async fn trace_notices_reach_the_window_in_the_service_s_words() -> Result<()> {
+    const NOTHING: &str = "Example doesn’t record your conversations on this plan.";
+    const UNLESS: &str =
+        "Example doesn’t record your conversations on this plan unless you turn sharing back on.";
+    const RECORDS: &str = "This plan records your conversations.";
+    let root = tempfile::tempdir()?;
+    let (origin, state) = spawn_mock_billing().await;
+    let preset = billing_preset(&origin);
+    let presets = [preset.clone()];
+    let core = core_for_billing(root.path(), &preset, true);
+    state.lock().unwrap().account_body["stripe_enabled"] = json!(true);
+    let window = async || -> Result<Value> {
+        Ok(serde_json::to_value(
+            &read_all_in(&core, &presets).await.billing[0],
+        )?)
+    };
+
+    // A service from before it said so.
+    let older = window().await?;
+    for part in [&older, &older["plan"], &older["availablePlans"][0]] {
+        assert!(part.is_object());
+        assert!(part.get("traceNotice").is_none(), "{part}");
+    }
+
+    // Of each plan to choose.
+    let plan = |id: &str, notice: Value| {
+        json!({
+            "plan_id": id,
+            "display_name": id,
+            "price_kind": "recurring",
+            "products": ["pilot"],
+            "checkout_enabled": true,
+            "trace_notice": notice,
+        })
+    };
+    state.lock().unwrap().plans_body = json!({"plans": [
+        plan("nothing", json!(format!("  {NOTHING} "))),
+        plan("unless", json!(UNLESS)),
+        plan("records", json!(RECORDS)),
+        plan("blank", json!("  ")),
+        plan("null", Value::Null),
+        // One that is no sentence costs only itself, not the plans.
+        plan("malformed", json!({"text": NOTHING})),
+    ]});
+    let read = window().await?;
+    let notices: Vec<_> = read["availablePlans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|plan| plan.get("traceNotice").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        notices,
+        [Some(NOTHING), Some(UNLESS), Some(RECORDS), None, None, None]
+    );
+    assert!(read.get("traceNotice").is_none());
+
+    // Of the plan the account is on, which the service says of that plan: the preset's product's,
+    // not another's.
+    {
+        let mut service = state.lock().unwrap();
+        service.account_body["plan"]["trace_notice"] = json!(RECORDS);
+        service.account_body["effective_plans"]["pilot"]["trace_notice"] = json!(UNLESS);
+    }
+    let read = window().await?;
+    assert_eq!(read["traceNotice"], UNLESS);
+    assert_eq!(read["plan"]["traceNotice"], UNLESS);
+
+    // One said of the account goes first, unless it says nothing.
+    for (said, shown) in [
+        (json!(NOTHING), NOTHING),
+        (json!(" "), UNLESS),
+        (json!(7), UNLESS),
+    ] {
+        state.lock().unwrap().account_body["trace_notice"] = said;
+        assert_eq!(window().await?["traceNotice"], shown);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -871,6 +969,7 @@ async fn only_this_computers_user_may_call_provider_billing_methods() -> Result<
     let (_root, core) = crate::session_tests::core()?;
     let calls = [
         ("provider_billing", json!({})),
+        ("refresh_provider_billing", json!({})),
         (
             "provider_billing_checkout_subscription",
             json!({ "account": "hosted", "signIn": 1, "planId": "pilot_pro" }),
@@ -1140,6 +1239,32 @@ async fn change_subscription_posts_plan_id_populates_products_and_enforces_signi
         missing_err.contains("not available on this billing server yet"),
         "{missing_err}"
     );
+    for (error, shown) in [
+        (
+            json!({ "code": "gone" }),
+            "not available on this billing server yet",
+        ),
+        (
+            json!({ "message": "Moved to the billing page." }),
+            "Moved to the billing page.",
+        ),
+    ] {
+        state.lock().unwrap().change_sub_body = json!({ "error": error });
+        let refused = change_subscription_in(
+            &core,
+            &presets,
+            "hosted",
+            snap.sign_in,
+            "pilot_pro_discounted",
+            1000,
+            "month",
+            1,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains(shown), "{refused}");
+    }
 
     // Older server omitting `subscription_change_price_binding` hides Switch plan fail-closed.
     {

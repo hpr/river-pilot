@@ -28,8 +28,10 @@ import androidx.compose.runtime.snapshots.Snapshot as ComposeSnapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -500,7 +502,8 @@ class SyncUiTest {
             .assertDoesNotExist()
         compose.runOnUiThread { opening.value = false }
         assertTrue(offline())
-        compose.onNodeWithText("Offline", useUnmergedTree = true).assertIsDisplayed()
+        // Its muted title marks the row; the row does not repeat "Offline".
+        row.assert(!hasText("Offline", substring = true))
     }
 
     @Test

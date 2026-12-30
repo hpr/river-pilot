@@ -31,13 +31,15 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncWrite, AsyncWriteExt},
     sync::{broadcast, mpsc, oneshot},
 };
 use tracing::{debug, error, info, warn};
 
 use super::{
-    conn::{Liveness, NativeFailure, Opened, Running, Transport, keep_stderr, read_lines},
+    conn::{
+        Liveness, NativeFailure, Opened, Running, Transport, ZstdWriter, keep_stderr, read_lines,
+    },
     delta::{Decoder, Delta},
     serve::{
         Audience, DATA_WINDOW, REPLY_CACHE, Uncertain, WINDOW_MAX, as_told, forward_events,
@@ -45,8 +47,8 @@ use super::{
     },
     tail::{Cursor, Rebuilt, TAIL},
     wire::{
-        CallId, ClientId, ControlMsg, DataMsg, Hello, KEEP_AWAKE_STATE, Lane, Line, Outcome,
-        PROTOCOL, Role, encode,
+        CallId, ClientId, ControlMsg, DATA_ZSTD, DataMsg, Hello, KEEP_AWAKE_STATE, Lane, Line,
+        Outcome, PROTOCOL, Role, encode,
     },
 };
 use crate::{
@@ -1140,6 +1142,10 @@ impl Link {
 
     pub fn connection(&self) -> u64 {
         self.control.session.load(Ordering::Relaxed)
+    }
+
+    pub fn data_connection(&self) -> u64 {
+        self.data.session.load(Ordering::Relaxed)
     }
 
     /// Whether `role`'s connection is up.
@@ -2345,7 +2351,17 @@ impl Link {
         });
         let excused = Arc::new(Mutex::new(Excuse::none()));
         *half.excused.lock() = excused.clone();
-        let writer = spawn_writer(stdin, excused);
+        let data_zstd =
+            role == Role::Data && !legacy && self.transport.offers_data_zstd(child.is_native());
+        // Told by the reader whether the daemon's hello accepted `DATA_ZSTD`;
+        // until then the writer puts out nothing past this end's hello.
+        let (cutover, cut) = if data_zstd {
+            let (cutover, cut) = oneshot::channel();
+            (Some(cutover), Some(cut))
+        } else {
+            (None, None)
+        };
+        let writer = spawn_writer(stdin, excused, cut);
         // subscribed before the hello: the far end snapshots this end on reading it
         let frames = (role == Role::Data && !legacy)
             .then(|| {
@@ -2360,7 +2376,10 @@ impl Link {
         let (first_line, sent_as_peer) = if legacy {
             (ATTACH.to_owned(), false)
         } else {
-            let hello = self.own_hello(role);
+            let mut hello = self.own_hello(role);
+            if data_zstd {
+                hello.capabilities.push(DATA_ZSTD.to_owned());
+            }
             let sent_as_peer = !hello.host.is_empty();
             let line = match role {
                 Role::Control => encode(&Line::<ControlMsg>::Hello(hello)),
@@ -2375,6 +2394,8 @@ impl Link {
         let answering = Answering::new(session, writer.clone());
         tokio::spawn(async move {
             let current = || reader.half(role).session.load(Ordering::Relaxed) == session;
+            let mut cutover = cutover;
+            let zstd = AtomicBool::new(false);
             let mut decoder = Decoder::default();
             let mut rebuilt = Rebuilt::default();
             let mut uncredited = 0usize;
@@ -2532,6 +2553,7 @@ impl Link {
             let pending = Mutex::new(Vec::new());
             let result = read_lines(
                 stdout,
+                &zstd,
                 current,
                 |partial| {
                     if peer_tx.is_none() {
@@ -2575,6 +2597,15 @@ impl Link {
                     if legacy {
                         reader.legacy_line(line);
                         return true;
+                    }
+                    if cutover.is_some()
+                        && let Ok(Line::Hello(hello)) =
+                            serde_json::from_str::<Line<serde::de::IgnoredAny>>(line)
+                        && let Some(cutover) = cutover.take()
+                    {
+                        let accepted = hello.capabilities.iter().any(|c| c == DATA_ZSTD);
+                        zstd.store(accepted, Ordering::Release);
+                        let _ = cutover.send(accepted);
                     }
                     match role {
                         Role::Control => {
@@ -2832,6 +2863,9 @@ impl Link {
             }
             self.control_opened(writer, &hello);
             self.control_up(&hello, on_fallback, is_native);
+            if let Some(route) = &hello.iroh {
+                self.side.events.on_iroh_route(&hello.host, route);
+            }
             if legacy {
                 self.data_up(on_fallback, is_native);
             }
@@ -3039,6 +3073,7 @@ impl Link {
             shared: false,
             os: (!as_client).then(|| std::env::consts::OS.to_owned()),
             home: (!as_client).then(crate::machine::home_dir).flatten(),
+            iroh: None,
         }
     }
 
@@ -4142,6 +4177,7 @@ impl Link {
                     shared: false,
                     os: None,
                     home: None,
+                    iroh: None,
                 }),
             ),
             Frame::Reply { id, ok, error } => {
@@ -4238,15 +4274,45 @@ impl Excuse {
 /// the writer tries to put out its first byte, so a pipe that was full
 /// while the hold came keeps all of it back; once its first byte is out,
 /// the rest of the line follows, as no part of a line is ever left out.
-fn spawn_writer<W>(mut stdin: W, excused: Arc<Mutex<Excuse>>) -> Writer
+/// With `cutover`, the first urgent line, the hello, goes out alone, and
+/// nothing follows it until `cutover` says whether the rest is zstd.
+fn spawn_writer<W>(
+    stdin: W,
+    excused: Arc<Mutex<Excuse>>,
+    cutover: Option<oneshot::Receiver<bool>>,
+) -> Writer
 where
-    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     let (urgent, mut urgent_lines) = mpsc::unbounded_channel::<String>();
     let (normal, mut normal_lines) = mpsc::unbounded_channel::<String>();
     let (frames, mut frame_lines) = mpsc::channel::<String>(FRAME_LANE);
     let (checked, mut checked_lines) = mpsc::unbounded_channel::<Checked>();
     tokio::spawn(async move {
+        let mut stdin = ZstdWriter::new(stdin);
+        if let Some(cutover) = cutover {
+            let Some(hello) = urgent_lines.recv().await else {
+                return;
+            };
+            if let Err(error) = async {
+                stdin.write_all(format!("{hello}\n").as_bytes()).await?;
+                stdin.flush().await
+            }
+            .await
+            {
+                debug!(error = %format!("{error:#}"), "writing to a link connection");
+                return;
+            }
+            let started = match cutover.await {
+                Ok(true) => stdin.start(),
+                Ok(false) => Ok(()),
+                Err(_) => return,
+            };
+            if let Err(error) = started {
+                debug!(error = %format!("{error:#}"), "starting a link connection's zstd stream");
+                return;
+            }
+        }
         loop {
             let (line, held) = tokio::select! {
                 biased;
@@ -4293,7 +4359,12 @@ where
                     }
                 }
             };
-            if let Err(error) = stdin.write_all(rest).await {
+            if let Err(error) = async {
+                stdin.write_all(rest).await?;
+                stdin.flush().await
+            }
+            .await
+            {
                 debug!(error = %format!("{error:#}"), "writing to a link connection");
                 return;
             }
@@ -4317,6 +4388,10 @@ fn settle(outcome: Outcome) -> Result<Value> {
 #[cfg(all(test, unix))]
 #[path = "connect_tests.rs"]
 mod connect_tests;
+
+#[cfg(all(test, unix))]
+#[path = "data_zstd_tests.rs"]
+mod data_zstd_tests;
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -4474,6 +4549,7 @@ mod tests {
                 shared: false,
                 os: None,
                 home: None,
+                iroh: None,
             }))
         };
         let busy = encode(&Line::Msg(DataMsg::Platform(PlatformFrame::KeepAwake {
@@ -4616,6 +4692,7 @@ mod tests {
                 shared: true,
                 os: None,
                 home: None,
+                iroh: None,
             }));
             link.data_line(&hello, &on, &mut decoder, &mut rebuilt);
             link.data_line(
@@ -4686,6 +4763,7 @@ mod tests {
                 shared: false,
                 os: None,
                 home: None,
+                iroh: None,
             }));
             link.data_line(&hello, &on, &mut decoder, &mut rebuilt);
             link.data_line(
@@ -4751,6 +4829,7 @@ mod tests {
                 shared: true,
                 os: None,
                 home: None,
+                iroh: None,
             })),
             &on,
             &mut decoder,
@@ -6485,6 +6564,7 @@ sleep 30
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         }
     }
 

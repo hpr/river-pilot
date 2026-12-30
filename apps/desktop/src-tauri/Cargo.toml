@@ -89,6 +89,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSBundle",
     "NSDictionary",
     "NSGeometry",
+    "NSKeyValueObserving",
     "NSNotification",
     "NSObject",
     "NSString",
@@ -99,6 +100,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "WKContentWorld",
+    "WKNavigation",
     "WKScriptMessage",
     "WKScriptMessageHandler",
     "WKUserContentController",

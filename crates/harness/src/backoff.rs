@@ -135,6 +135,9 @@ struct Wave {
     until: Option<Instant>,
     /// Busy only: spacing between the callers that come out of the wait.
     pace_until: Option<Instant>,
+    /// Busy only: an attempt sent since the latest refusal got `2xx`
+    /// headers, so callers coming out of the wait no longer pace.
+    answered: bool,
     since: Option<SystemTime>,
     last_at: Option<Instant>,
     streak: u32,
@@ -220,6 +223,9 @@ struct State {
     /// Each model that is down, by name: one model's outage holds back no
     /// other model on the account.
     down: HashMap<String, Wave>,
+    /// When each model last answered an attempt: a connect failure of an
+    /// attempt sent before then says nothing about now.
+    last_answered_at: HashMap<String, Instant>,
     paused_until: Option<Instant>,
     paused_message: Option<String>,
     paused_generation: u64,
@@ -342,6 +348,7 @@ impl SharedBackoff {
     fn proceed(&self, state: &mut State, model: &str, now: Instant) -> Gate {
         if let Some((busy, _)) = state.busy.get_mut(model)
             && busy.since.is_some()
+            && !busy.answered
             && !self.probe_pace.is_zero()
         {
             busy.pace_until = Some(now + self.probe_pace);
@@ -389,6 +396,7 @@ impl SharedBackoff {
             *generation = generation.wrapping_add(1);
             busy.generation = *generation;
             busy.streak = busy.streak.saturating_add(1);
+            busy.answered = false;
         }
         *busy_scope = scope;
         let since = *busy.since.get_or_insert_with(SystemTime::now);
@@ -430,10 +438,19 @@ impl SharedBackoff {
     /// this caller's wait: exponential backoff with full jitter, at least any
     /// `Retry-After`. Every caller for the model waits out the same window,
     /// so one request at a time asks whether it is back.
+    ///
+    /// A connect failure (`resume` set, no `Retry-After`) of an attempt
+    /// started at `attempt_started`, before `model` last answered another
+    /// attempt, is stale: it waits on its own and holds back no other caller.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument describes the failed attempt"
+    )]
     pub fn record_outage(
         &self,
         model: &str,
         attempt_generation: u64,
+        attempt_started: Instant,
         after: Option<Duration>,
         base_delay: Duration,
         reason: String,
@@ -443,6 +460,18 @@ impl SharedBackoff {
         let mut state = self.state.lock();
         if let Some(paused) = self.paused(&mut state, now) {
             return paused;
+        }
+        if resume.is_some()
+            && after.is_none()
+            && state
+                .last_answered_at
+                .get(model)
+                .is_some_and(|&at| at > attempt_started)
+        {
+            return RateLimitRecord::Wait {
+                delay: outage_wait(base_delay, 1, None),
+                since: SystemTime::now(),
+            };
         }
         let generation = state.generation;
         let down = state.down.entry(model.to_owned()).or_default();
@@ -526,17 +555,30 @@ impl SharedBackoff {
         self.wake.notify_waiters();
     }
 
-    /// `model` answered an attempt of `attempt_generation`: unless the
-    /// attempt predates its latest failure, it is back.
-    pub(crate) fn record_answer(&self, model: &str, attempt_generation: u64) {
+    /// `model` answered an attempt of `attempt_generation` with `2xx`
+    /// headers, while its answer may still be streaming: unless the attempt
+    /// predates its latest failure, it is back and callers leaving its busy
+    /// wait stop pacing. The busy wait's streak, and the pause and refusal
+    /// state, wait for `record_success`, so a refusal mid-stream escalates.
+    pub(crate) fn record_headers_ok(&self, model: &str, attempt_generation: u64) {
+        let now = clock::now();
         let mut state = self.state.lock();
-        if state
+        state.last_answered_at.insert(model.to_owned(), now);
+        if let Some((busy, _)) = state.busy.get_mut(model)
+            && attempt_generation >= busy.generation
+        {
+            busy.pace_until = None;
+            busy.answered = true;
+        }
+        let back = state
             .down
             .get(model)
-            .is_some_and(|down| attempt_generation >= down.generation)
-        {
+            .is_some_and(|down| attempt_generation >= down.generation);
+        if back {
             state.down.remove(model);
-            drop(state);
+        }
+        drop(state);
+        if back {
             self.wake.notify_waiters();
         }
     }
@@ -598,7 +640,9 @@ impl SharedBackoff {
     /// newer refusal or pause changes nothing; one from before `model`'s
     /// latest rate limit leaves that wait in place.
     pub fn record_success(&self, model: &str, attempt_generation: u64) {
+        let now = clock::now();
         let mut state = self.state.lock();
+        state.last_answered_at.insert(model.to_owned(), now);
         if attempt_generation < state.reset_generation {
             return;
         }
@@ -838,6 +882,7 @@ mod tests {
         let _ = shared.record_outage(
             "m",
             0,
+            Instant::now(),
             None,
             Duration::from_millis(500),
             "HTTP 503".into(),
@@ -870,6 +915,7 @@ mod tests {
         let _ = shared.record_outage(
             "m",
             shared.generation(),
+            Instant::now(),
             Some(Duration::from_secs(600)),
             base,
             "HTTP 503".into(),
@@ -1015,5 +1061,115 @@ mod tests {
         for model in ["gemini", "claude"] {
             assert!(matches!(shared.before_attempt(model), Gate::Paused { .. }));
         }
+    }
+
+    fn connect_failure(
+        shared: &SharedBackoff,
+        generation: u64,
+        started: Instant,
+    ) -> RateLimitRecord {
+        shared.record_outage(
+            "m",
+            generation,
+            started,
+            None,
+            Duration::from_millis(500),
+            "connect timed out".into(),
+            Some("https://models.example".into()),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_failure_older_than_an_answer_holds_back_no_one() {
+        let shared = SharedBackoff::new();
+        let Gate::Proceed { generation } = shared.before_attempt("m") else {
+            panic!("expected Proceed");
+        };
+        let started = clock::now();
+        // Another caller is answered while this one's connect hangs.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        shared.record_headers_ok("m", shared.generation());
+        tokio::time::advance(Duration::from_secs(19)).await;
+        let RateLimitRecord::Wait { delay, .. } = connect_failure(&shared, generation, started)
+        else {
+            panic!("expected Wait");
+        };
+        assert!(delay <= Duration::from_millis(500), "{delay:?}");
+        assert!(shared.state.lock().down.is_empty());
+        assert_eq!(shared.generation(), generation);
+        assert!(matches!(shared.begin("m"), (Gate::Proceed { .. }, None)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_failure_after_the_last_answer_or_a_503_holds_back_every_caller() {
+        let shared = SharedBackoff::new();
+        shared.record_headers_ok("m", shared.generation());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let started = clock::now();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let _ = connect_failure(&shared, shared.generation(), started);
+
+        // The service answered the 503, however old the attempt.
+        let answered = SharedBackoff::new();
+        let started = clock::now();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        answered.record_headers_ok("m", answered.generation());
+        let _ = answered.record_outage(
+            "m",
+            answered.generation(),
+            started,
+            None,
+            Duration::from_millis(500),
+            "HTTP 503".into(),
+            None,
+        );
+
+        // A connect-level 408 that sets a deadline keeps it for everyone.
+        let deadline = SharedBackoff::new();
+        let started = clock::now();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        deadline.record_headers_ok("m", deadline.generation());
+        let _ = deadline.record_outage(
+            "m",
+            deadline.generation(),
+            started,
+            Some(Duration::from_secs(30)),
+            Duration::from_millis(500),
+            "HTTP 408".into(),
+            Some("https://models.example".into()),
+        );
+        assert!(deadline.asked_to_wait("m"));
+
+        for shared in [shared, answered, deadline] {
+            assert!(shared.state.lock().down.contains_key("m"));
+            let _first = shared.begin("m");
+            assert!(matches!(
+                shared.begin("m").0,
+                Gate::Wait {
+                    wave: WaveKind::Down,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_hundred_headers_end_a_busy_waits_pacing_and_keep_its_streak() {
+        let shared = SharedBackoff::new();
+        let delay = limit(&shared, "m", 0);
+        tokio::time::advance(delay + Duration::from_millis(1)).await;
+        let Gate::Proceed { generation } = shared.before_attempt("m") else {
+            panic!("expected Proceed");
+        };
+        assert!(matches!(shared.before_attempt("m"), Gate::Wait { .. }));
+        shared.record_headers_ok("m", generation);
+        for _ in 0..3 {
+            assert!(matches!(shared.before_attempt("m"), Gate::Proceed { .. }));
+        }
+        // A refusal while the answer streams escalates the same wait.
+        let streak = shared.state.lock().busy["m"].0.streak;
+        limit(&shared, "m", generation);
+        assert_eq!(shared.state.lock().busy["m"].0.streak, streak + 1);
+        assert!(matches!(shared.before_attempt("m"), Gate::Wait { .. }));
     }
 }

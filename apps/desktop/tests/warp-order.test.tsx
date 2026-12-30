@@ -63,6 +63,20 @@ let snapshotGate: Promise<void> | undefined;
 let container: HTMLDivElement;
 let root: Root;
 let seq = 0;
+const frames = new Map<number, FrameRequestCallback>();
+let nextFrame = 0;
+
+/** Runs pending animation frames inside React `act`, drawing coalesced row commits. */
+async function flushFrame() {
+  await act(async () => {
+    for (const id of [...frames.keys()]) {
+      const callback = frames.get(id);
+      if (!callback) continue;
+      frames.delete(id);
+      callback(performance.now());
+    }
+  });
+}
 
 function thread(id: string, warp: string | null, position: number): Thread {
   return {
@@ -125,6 +139,15 @@ beforeEach(() => {
     addEventListener() {},
     removeEventListener() {},
   }));
+  frames.clear();
+  nextFrame = 0;
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    frames.set(++nextFrame, callback);
+    return nextFrame;
+  });
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+    frames.delete(id);
+  });
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
@@ -132,6 +155,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  frames.clear();
   container.remove();
   native.listeners.clear();
   localStorage.clear();
@@ -768,6 +792,7 @@ it('a thread created in a warp that is not first takes its slot in that warp and
     () => commit([{ ...host, model: 'gpt-5.5' }]),
   ]) {
     await act(async () => step());
+    await flushFrame();
     expect(sidebar()).toEqual(inPlace);
     app.unchanged();
     expect(row(id)).toBe(provisional);
@@ -792,6 +817,7 @@ it('a pending thread keeps its slot while another create shifts the threads arou
     () => app.reply(betaHost),
   ]) {
     await act(async () => step());
+    await flushFrame();
     expect(sidebar()).toEqual(inPlace);
     app.unchanged();
   }
@@ -808,6 +834,7 @@ it("an empty warp's first thread keeps its section mounted at the end", async ()
   const host = created(id, 'gamma', 2);
   for (const step of [() => commit([host]), () => app.reply(host)]) {
     await act(async () => step());
+    await flushFrame();
     expect(sidebar()).toEqual(moved);
     app.mounted();
     expect(row(id)).toBe(provisional);
@@ -828,6 +855,7 @@ it('quick threads pending together keep their creation order through unrelated u
     () => commit([created(second, null, 3)]),
   ]) {
     await act(async () => step());
+    await flushFrame();
     expect(sidebar()).toEqual(order);
     app.unchanged();
     expect(row(first)).toBe(rows[0]);
@@ -849,9 +877,11 @@ it('a host that adds the thread to its warp after creating it moves no warp and 
     () => app.reply(joined),
   ]) {
     await act(async () => step());
+    await flushFrame();
     app.unchanged();
   }
   expect(sidebar()).toEqual(['alpha', 'a1', 'beta', 'b1', id, 'loose']);
+  expect(row(id)?.closest('section.warp')).toBe(section('beta'));
 });
 
 it("a created thread stays in its slot from the reply until the host's row, through unrelated rows", async () => {
@@ -869,6 +899,7 @@ it("a created thread stays in its slot from the reply until the host's row, thro
     () => commit([{ ...thread('loose', null, 0), status: 'running' }]),
   ]) {
     await act(async () => step());
+    await flushFrame();
     expect(sidebar()).toEqual(order);
     expect(row(id)).toBe(shown);
   }
@@ -879,7 +910,9 @@ it('a created thread the host deletes before its first row stays gone', async ()
   const id = await app.quick();
   await act(async () => app.reply(created(id, null, 1)));
   await act(async () => deleted(id));
+  await flushFrame();
   await act(async () => commit([{ ...thread('loose', null, 0), title: 'renamed' }]));
+  await flushFrame();
   expect(sidebar()).toEqual(['loose']);
 });
 
@@ -899,6 +932,7 @@ it('a create whose host row came first stays, and is selected, when its answer i
   const id = await app.quick();
   const shown = row(id);
   await act(async () => commit([created(id, null, 1)]));
+  await flushFrame();
   await act(async () => app.drop(id));
   expect(sidebar()).toEqual(['loose', id]);
   expect(row(id)).toBe(shown);
@@ -920,6 +954,7 @@ it('a lost answer keeps the row unconfirmed through a bootstrap that lacks it, u
   expect(row(id)).toBe(shown);
 
   await act(async () => commit([created(id, null, 1)]));
+  await flushFrame();
   await vi.waitFor(() => expect(row(id)?.hasAttribute('data-unconfirmed')).toBe(false));
   expect(row(id)).toBe(shown);
   expect(row(id)?.classList.contains('selected')).toBe(true);
@@ -975,6 +1010,7 @@ it('a host row and a lost answer that both land before a render confirm and sele
     commit([created(id, null, 1)]);
     app.drop(id);
   });
+  await flushFrame();
   expect(sidebar()).toEqual(['loose', id]);
   expect(row(id)?.hasAttribute('data-unconfirmed')).toBe(false);
   expect(row(id)?.classList.contains('selected')).toBe(true);

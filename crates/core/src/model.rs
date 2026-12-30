@@ -23,6 +23,11 @@ pub struct Thread {
     /// paths resolve from the repository root of `cwd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions_file: Option<String>,
+    /// Instructions kept beside an instructions file: what the model reads
+    /// is the file, then these (`instructions::composed`). Unused while no
+    /// file is set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub standing_orders: String,
     /// The agent's own durable working state, injected into every model
     /// call; `scratchpad_revision` guards concurrent edits.
     #[serde(default)]
@@ -106,6 +111,13 @@ pub struct Thread {
     pub delegation: Option<Delegation>,
     #[serde(default)]
     pub peer_only: bool,
+    /// No input from the user has reached the session since the thread's
+    /// last turn ended: only peer events, other threads' requests and
+    /// answers, safety-net ticks and restart notices (`Store::folds_reply`).
+    /// Set as a turn ends; cleared as the session takes any other input.
+    /// An older owner never sets it, so its turns read as the user's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_turn: bool,
     #[serde(default)]
     pub request_id: Option<String>,
     #[serde(default)]
@@ -147,6 +159,9 @@ pub struct Thread {
     /// they quote. Only the user sets it (`Action::SetDelegate`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegate: bool,
+    /// Opt-in Code Mode (`exec` QuickJS subprocess + minimal RISC top-level toolset).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code_mode: bool,
     /// Extension-owned boolean flags persisted with the thread.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub flags: BTreeSet<String>,
@@ -820,6 +835,9 @@ pub struct ToolInfo {
     /// How a shell command ended; absent when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// Per-line nested tool execution trace for Code Mode `exec` calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_trace: Option<Vec<river_pilot_harness::code_mode::ExecTraceEntry>>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -1015,6 +1033,8 @@ pub enum RuntimeEvent {
         input_id: String,
         #[serde(default)]
         priority: crate::notify::Priority,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alert_text: Option<String>,
     },
     Compacting {
         compacting: bool,
@@ -1070,6 +1090,13 @@ pub enum RuntimeEvent {
     Compacted,
     SkillRead {
         path: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    ExecTrace {
+        call_id: String,
+        entries: Vec<river_pilot_harness::code_mode::ExecTraceEntry>,
+        #[serde(default)]
+        raw_nested_output_bytes: u64,
     },
     #[serde(rename_all = "camelCase")]
     Call {

@@ -1214,6 +1214,10 @@ impl crate::providers::Account for Session {
         self.inner.lock().reset_epoch
     }
 
+    fn sign_in(&self) -> u64 {
+        self.inner.lock().generation
+    }
+
     fn ready(&self) -> bool {
         self.status().ready
     }

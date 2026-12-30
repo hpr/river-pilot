@@ -49,6 +49,7 @@ pub(crate) fn snapshot() -> Snapshot {
             },
         ],
         expected_checks: vec![],
+        required_checks_error: None,
         reviews: vec![],
         comments: vec![],
         threads: vec![],
@@ -1461,4 +1462,911 @@ fn from_responses_parses_diffstat_fields_and_distinguishes_zero_from_absent() {
     assert!(serialized.get("additions").is_none());
     assert!(serialized.get("deletions").is_none());
     assert!(serialized.get("changedFiles").is_none());
+}
+
+fn open_pr_graphql(url: &str, number: u64) -> String {
+    json!({
+        "data": {
+            "rateLimit": {"remaining": 4999, "limit": 5000, "resetAt": "2026-12-28T23:00:00Z"},
+            "repository": {
+                "pullRequest": {
+                    "id": format!("PR_{number}"),
+                    "url": url,
+                    "number": number,
+                    "title": format!("PR #{number}"),
+                    "body": "Test PR",
+                    "state": "OPEN",
+                    "isDraft": false,
+                    "headRefName": "feat",
+                    "headRefOid": HEAD,
+                    "baseRefName": "main",
+                    "reviewDecision": "",
+                    "mergeable": "MERGEABLE",
+                    "mergeStateStatus": "CLEAN",
+                    "isMergeQueueEnabled": false,
+                    "mergedAt": null,
+                    "closedAt": null,
+                    "additions": 1,
+                    "deletions": 0,
+                    "changedFiles": 1,
+                    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        "nodes": [{"__typename": "CheckRun", "name": "CI", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/o/r/actions/runs/1/job/1"}]
+                    }}}}]},
+                    "autoMergeRequest": null,
+                    "mergeQueueEntry": null,
+                    "timelineItems": {"nodes": []},
+                    "reviews": {"nodes": []},
+                    "comments": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": []},
+                    "reviewThreads": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": []}
+                }
+            }
+        }
+    })
+    .to_string()
+}
+
+struct TestGhGuard(String);
+impl Drop for TestGhGuard {
+    fn drop(&mut self) {
+        crate::workflow::set_test_gh_for_cwd(&self.0, None);
+    }
+}
+
+#[tokio::test]
+async fn free_plan_private_repo_rulesets_403_returns_known_no_required_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let _guard = TestGhGuard(cwd.clone());
+    let url = "https://github.com/free-plan-owner/private-repo-1/pull/1";
+    let gql = open_pr_graphql(url, 1);
+    let rules_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let branch_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rules_calls_ref = rules_calls.clone();
+    let branch_calls_ref = branch_calls.clone();
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd,
+        Some(std::sync::Arc::new(move |args| {
+            if args.first() == Some(&"api") && args.get(1) == Some(&"graphql") {
+                return Ok(gql.clone());
+            }
+            if args.first() == Some(&"api")
+                && args.get(1).is_some_and(|e| e.contains("/rules/branches/"))
+            {
+                assert!(args.contains(&"-i"), "expected -i flag: {args:?}");
+                rules_calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let stderr = "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)";
+                let stdout = concat!(
+                    "HTTP/2.0 403 Forbidden\r\n",
+                    "Content-Type: application/json; charset=utf-8\r\n",
+                    "X-Ratelimit-Remaining: 4999\r\n",
+                    "\r\n",
+                    r#"{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature.","documentation_url":"https://docs.github.com/rest/repos/rules#get-rules-for-a-branch","status":"403"}"#
+                );
+                return Err(anyhow::Error::new(
+                    crate::workflow::CommandFailure::failed_with_stdout(
+                        stderr.into(),
+                        stderr.into(),
+                        stdout.into(),
+                    ),
+                ));
+            }
+            if args.first() == Some(&"api") && args.get(1).is_some_and(|e| e.contains("/branches/"))
+            {
+                assert!(args.contains(&"-i"), "expected -i flag: {args:?}");
+                branch_calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(format!(
+                    "HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{}",
+                    json!({
+                        "name": "main",
+                        "protected": false,
+                        "protection": {"enabled": false, "required_status_checks": {"contexts": []}}
+                    })
+                ));
+            }
+            anyhow::bail!("unexpected gh args: {args:?}")
+        })),
+    );
+
+    let fetched = crate::pr::fetch(&crate::machine::Machine, &cwd, url)
+        .await
+        .expect("free-plan private repo must not fail PR fetch");
+    assert_eq!(fetched.snapshot.required_checks_error, None);
+    assert_eq!(fetched.snapshot.checks_word(), "passed");
+    assert!(fetched.snapshot.required_checks_settled());
+    let mut free_record = fetched.snapshot.record();
+    assert!(free_record.get("requiredChecksError").is_none());
+    free_record["lastCheckedAt"] = json!(chrono::Utc::now().to_rfc3339());
+    assert_eq!(
+        crate::needs_human::pr_kind(&free_record),
+        Some((crate::needs_human::NeedKind::PrApproval, "merge")),
+        "free-plan private repo with passing checks and known empty required checks is merge-ready"
+    );
+    let summary = fetched.snapshot.summary(None);
+    assert!(summary.contains("PR #1"), "{summary}");
+    assert!(
+        !summary.to_ascii_lowercase().contains("unknown"),
+        "{summary}"
+    );
+    assert_eq!(
+        crate::workflow::merge_step(&fetched.snapshot).unwrap(),
+        crate::workflow::MergeStep::Merge
+    );
+
+    // Known empty required checks on the free plan are cached for the normal TTL.
+    let second = crate::pr::fetch(&crate::machine::Machine, &cwd, url)
+        .await
+        .expect("cached second fetch must succeed");
+    assert_eq!(second.snapshot.required_checks_error, None);
+    assert_eq!(rules_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(branch_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn free_org_plan_rulesets_403_still_reads_branch_protection_and_caches() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let _guard = TestGhGuard(cwd.clone());
+    let url = "https://github.com/free-org-owner/private-repo-org/pull/10";
+    let gql = open_pr_graphql(url, 10);
+    let rules_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let branch_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rules_calls_ref = rules_calls.clone();
+    let branch_calls_ref = branch_calls.clone();
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd,
+        Some(std::sync::Arc::new(move |args| {
+            if args.first() == Some(&"api") && args.get(1) == Some(&"graphql") {
+                return Ok(gql.clone());
+            }
+            if args.first() == Some(&"api")
+                && args.get(1).is_some_and(|e| e.contains("/rules/branches/"))
+            {
+                rules_calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let stderr = "gh: Upgrade to GitHub Team or make this repository public to enable this feature. (HTTP 403)";
+                let stdout = concat!(
+                    "HTTP/2.0 403 Forbidden\r\n",
+                    "X-Ratelimit-Remaining: 4990\r\n",
+                    "\r\n",
+                    r#"{"message":"Upgrade to GitHub Team or make this repository public to enable this feature.","documentation_url":"https://docs.github.com/rest/repos/rules#get-rules-for-a-branch","status":"403"}"#
+                );
+                return Err(anyhow::Error::new(
+                    crate::workflow::CommandFailure::failed_with_stdout(
+                        stderr.into(),
+                        stderr.into(),
+                        stdout.into(),
+                    ),
+                ));
+            }
+            if args.first() == Some(&"api") && args.get(1).is_some_and(|e| e.contains("/branches/"))
+            {
+                branch_calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(format!(
+                    "HTTP/2.0 200 OK\r\n\r\n{}",
+                    json!({
+                        "name": "main",
+                        "protected": true,
+                        "protection": {"enabled": true, "required_status_checks": {"contexts": ["CI"]}}
+                    })
+                ));
+            }
+            anyhow::bail!("unexpected gh args: {args:?}")
+        })),
+    );
+
+    let fetched = crate::pr::fetch(&crate::machine::Machine, &cwd, url)
+        .await
+        .expect("org free-plan rulesets 403 must still read branch protection");
+    assert_eq!(fetched.snapshot.required_checks_error, None);
+    assert!(fetched.snapshot.checks[0].required);
+    assert!(fetched.snapshot.required_checks_settled());
+
+    let second = crate::pr::fetch(&crate::machine::Machine, &cwd, url)
+        .await
+        .expect("cached second org-plan fetch must succeed");
+    assert!(second.snapshot.checks[0].required);
+    assert_eq!(rules_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(branch_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn missing_rights_403_still_shows_pr_with_unknown_required_checks_and_blocks_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let _guard = TestGhGuard(cwd.clone());
+    let url = "https://github.com/rights-owner/private-repo-2/pull/2";
+    let gql = open_pr_graphql(url, 2);
+    let rules_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rules_calls_ref = rules_calls.clone();
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd,
+        Some(std::sync::Arc::new(move |args| {
+            if args.first() == Some(&"api") && args.get(1) == Some(&"graphql") {
+                return Ok(gql.clone());
+            }
+            if args.first() == Some(&"api")
+                && args.get(1).is_some_and(|e| e.contains("/rules/branches/"))
+            {
+                rules_calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let stderr = "gh: Resource not accessible by personal access token (HTTP 403)";
+                let stdout = concat!(
+                    "HTTP/2.0 403 Forbidden\r\n",
+                    "X-Ratelimit-Remaining: 4999\r\n",
+                    "\r\n",
+                    r#"{"message":"Resource not accessible by personal access token","documentation_url":"https://docs.github.com/rest/repos/rules#get-rules-for-a-branch","status":"403"}"#
+                );
+                return Err(anyhow::Error::new(
+                    crate::workflow::CommandFailure::failed_with_stdout(
+                        stderr.into(),
+                        stderr.into(),
+                        stdout.into(),
+                    ),
+                ));
+            }
+            anyhow::bail!("unexpected gh args: {args:?}")
+        })),
+    );
+
+    let repo = parse_url(url).unwrap();
+    assert!(
+        crate::pr::required_checks(&crate::machine::Machine, &cwd, &repo, "main")
+            .await
+            .is_err(),
+        "missing-rights 403 must remain an error and not be treated as no required checks"
+    );
+
+    let fetched = crate::pr::fetch(&crate::machine::Machine, &cwd, url)
+        .await
+        .expect("missing-rights 403 on rulesets must still return the PR snapshot");
+    // Missing-rights failure must not be cached: both calls hit GitHub.
+    assert_eq!(rules_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(fetched.snapshot.required_checks_error.is_some());
+    assert_eq!(fetched.snapshot.checks_word(), "unknown");
+    let mut record = fetched.snapshot.record();
+    assert!(record["requiredChecksError"].as_str().is_some());
+    record["lastCheckedAt"] = json!(chrono::Utc::now().to_rfc3339());
+    assert_eq!(crate::needs_human::pr_kind(&record), None);
+    // Even if `checks` were overridden to `"passed"`, `requiredChecksError` alone
+    // must keep Needs-you from presenting the PR as ready to merge.
+    let mut forced_passed = record.clone();
+    forced_passed["checks"] = json!("passed");
+    assert_eq!(crate::needs_human::pr_kind(&forced_passed), None);
+    let peer_line = crate::pr_report::status_line("PR #2", &record, chrono::TimeDelta::zero());
+    assert!(peer_line.contains("required checks unknown"), "{peer_line}");
+    let summary = fetched.snapshot.summary(None);
+    assert!(summary.contains("PR #2"), "{summary}");
+    assert!(summary.contains("Required checks: unknown"), "{summary}");
+    assert!(
+        summary.contains("Resource not accessible by personal access token"),
+        "{summary}"
+    );
+    assert!(!fetched.snapshot.required_checks_settled());
+    let merge_err = format!(
+        "{:#}",
+        crate::workflow::merge_step(&fetched.snapshot).unwrap_err()
+    );
+    assert!(
+        merge_err.contains("could not determine which checks are required"),
+        "{merge_err}"
+    );
+    assert!(merge_err.contains("merge it on GitHub"), "{merge_err}");
+}
+
+#[tokio::test]
+async fn wording_drift_403_falls_back_to_unknown_and_blocks_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let _guard = TestGhGuard(cwd.clone());
+    let url = "https://github.com/drift-owner/private-repo-drift/pull/11";
+    let gql = open_pr_graphql(url, 11);
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd,
+        Some(std::sync::Arc::new(move |args| {
+            if args.first() == Some(&"api") && args.get(1) == Some(&"graphql") {
+                return Ok(gql.clone());
+            }
+            if args.first() == Some(&"api")
+                && args.get(1).is_some_and(|e| e.contains("/rules/branches/"))
+            {
+                let stderr = "gh: This feature requires a paid plan. (HTTP 403)";
+                let stdout = concat!(
+                    "HTTP/2.0 403 Forbidden\r\n",
+                    "X-Ratelimit-Remaining: 4999\r\n",
+                    "\r\n",
+                    r#"{"message":"This feature requires a paid plan.","documentation_url":"https://docs.github.com/rest/repos/rules#get-rules-for-a-branch","status":"403"}"#
+                );
+                return Err(anyhow::Error::new(
+                    crate::workflow::CommandFailure::failed_with_stdout(
+                        stderr.into(),
+                        stderr.into(),
+                        stdout.into(),
+                    ),
+                ));
+            }
+            anyhow::bail!("unexpected gh args: {args:?}")
+        })),
+    );
+
+    let repo = parse_url(url).unwrap();
+    assert!(
+        crate::pr::required_checks(&crate::machine::Machine, &cwd, &repo, "main")
+            .await
+            .is_err(),
+        "unrecognized 403 wording must never be treated as known empty required checks"
+    );
+
+    let fetched = crate::pr::fetch(&crate::machine::Machine, &cwd, url)
+        .await
+        .expect("wording-drift 403 must still return the PR snapshot");
+    assert!(fetched.snapshot.required_checks_error.is_some());
+    assert_eq!(fetched.snapshot.checks_word(), "unknown");
+    assert!(!fetched.snapshot.required_checks_settled());
+    let summary = fetched.snapshot.summary(None);
+    assert!(summary.contains("Required checks: unknown"), "{summary}");
+    assert!(
+        summary.contains("This feature requires a paid plan."),
+        "{summary}"
+    );
+    let merge_err = format!(
+        "{:#}",
+        crate::workflow::merge_step(&fetched.snapshot).unwrap_err()
+    );
+    assert!(merge_err.contains("merge it on GitHub"), "{merge_err}");
+}
+
+#[tokio::test]
+async fn rate_limit_403_still_shows_pr_with_unknown_required_checks_and_blocks_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let _guard = TestGhGuard(cwd.clone());
+    let url = "https://github.com/ratelimit-owner/private-repo-3/pull/3";
+    let gql = open_pr_graphql(url, 3);
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd,
+        Some(std::sync::Arc::new(move |args| {
+            if args.first() == Some(&"api") && args.get(1) == Some(&"graphql") {
+                return Ok(gql.clone());
+            }
+            if args.first() == Some(&"api")
+                && args.get(1).is_some_and(|e| e.contains("/rules/branches/"))
+            {
+                let stderr = "gh: API rate limit exceeded for user (HTTP 403)";
+                let stdout = concat!(
+                    "HTTP/2.0 403 Forbidden\r\n",
+                    "X-RateLimit-Remaining: 0\r\n",
+                    "\r\n",
+                    r#"{"message":"API rate limit exceeded for user","documentation_url":"https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting","status":"403"}"#
+                );
+                return Err(anyhow::Error::new(
+                    crate::workflow::CommandFailure::failed_with_stdout(
+                        stderr.into(),
+                        stderr.into(),
+                        stdout.into(),
+                    ),
+                ));
+            }
+            anyhow::bail!("unexpected gh args: {args:?}")
+        })),
+    );
+
+    let repo = parse_url(url).unwrap();
+    assert!(
+        crate::pr::required_checks(&crate::machine::Machine, &cwd, &repo, "main")
+            .await
+            .is_err()
+    );
+
+    let fetched = crate::pr::fetch(&crate::machine::Machine, &cwd, url)
+        .await
+        .expect("rate-limit 403 on rulesets must still return the PR snapshot");
+    assert!(fetched.snapshot.required_checks_error.is_some());
+    assert_eq!(fetched.snapshot.checks_word(), "unknown");
+    let summary = fetched.snapshot.summary(None);
+    assert!(summary.contains("PR #3"), "{summary}");
+    assert!(summary.contains("Required checks: unknown"), "{summary}");
+    assert!(summary.contains("rate limit"), "{summary}");
+    assert!(!fetched.snapshot.required_checks_settled());
+    assert!(crate::workflow::merge_step(&fetched.snapshot).is_err());
+}
+
+#[tokio::test]
+async fn repository_not_visible_404_still_shows_pr_with_unknown_required_checks_and_blocks_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let _guard = TestGhGuard(cwd.clone());
+    let url = "https://github.com/hidden-owner/private-repo-4/pull/4";
+    let gql = open_pr_graphql(url, 4);
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd,
+        Some(std::sync::Arc::new(move |args| {
+            if args.first() == Some(&"api") && args.get(1) == Some(&"graphql") {
+                return Ok(gql.clone());
+            }
+            if args.first() == Some(&"api")
+                && args.get(1).is_some_and(|e| e.contains("/rules/branches/"))
+            {
+                let stderr = "gh: Not Found (HTTP 404)";
+                let stdout = concat!(
+                    "HTTP/2.0 404 Not Found\r\n",
+                    "X-Ratelimit-Remaining: 4999\r\n",
+                    "\r\n",
+                    r#"{"message":"Not Found","documentation_url":"https://docs.github.com/rest/repos/rules#get-rules-for-a-branch","status":"404"}"#
+                );
+                return Err(anyhow::Error::new(
+                    crate::workflow::CommandFailure::failed_with_stdout(
+                        stderr.into(),
+                        stderr.into(),
+                        stdout.into(),
+                    ),
+                ));
+            }
+            anyhow::bail!("unexpected gh args: {args:?}")
+        })),
+    );
+
+    let repo = parse_url(url).unwrap();
+    assert!(
+        crate::pr::required_checks(&crate::machine::Machine, &cwd, &repo, "main")
+            .await
+            .is_err()
+    );
+
+    let fetched = crate::pr::fetch(&crate::machine::Machine, &cwd, url)
+        .await
+        .expect("404 on rulesets must still return the PR snapshot");
+    assert!(fetched.snapshot.required_checks_error.is_some());
+    assert_eq!(fetched.snapshot.checks_word(), "unknown");
+    let summary = fetched.snapshot.summary(None);
+    assert!(summary.contains("PR #4"), "{summary}");
+    assert!(summary.contains("Required checks: unknown"), "{summary}");
+    assert!(summary.contains("Not Found"), "{summary}");
+    assert!(!fetched.snapshot.required_checks_settled());
+    assert!(crate::workflow::merge_step(&fetched.snapshot).is_err());
+}
+
+#[tokio::test]
+async fn branch_endpoint_404_after_plan_gated_rulesets_403_keeps_required_checks_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let _guard = TestGhGuard(cwd.clone());
+    let url = "https://github.com/branch-404-owner/private-repo-5/pull/5";
+    let gql = open_pr_graphql(url, 5);
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd,
+        Some(std::sync::Arc::new(move |args| {
+            if args.first() == Some(&"api") && args.get(1) == Some(&"graphql") {
+                return Ok(gql.clone());
+            }
+            if args.first() == Some(&"api")
+                && args.get(1).is_some_and(|e| e.contains("/rules/branches/"))
+            {
+                let stderr = "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)";
+                return Err(anyhow::Error::new(crate::workflow::CommandFailure::failed(
+                    stderr.into(),
+                    stderr.into(),
+                )));
+            }
+            if args.first() == Some(&"api") && args.get(1).is_some_and(|e| e.contains("/branches/"))
+            {
+                let stderr = "gh: Not Found (HTTP 404)";
+                let stdout =
+                    "HTTP/2.0 404 Not Found\r\n\r\n{\"message\":\"Not Found\",\"status\":\"404\"}";
+                return Err(anyhow::Error::new(
+                    crate::workflow::CommandFailure::failed_with_stdout(
+                        stderr.into(),
+                        stderr.into(),
+                        stdout.into(),
+                    ),
+                ));
+            }
+            anyhow::bail!("unexpected gh args: {args:?}")
+        })),
+    );
+
+    let fetched = crate::pr::fetch(&crate::machine::Machine, &cwd, url)
+        .await
+        .expect("branch 404 must still return the PR snapshot");
+    assert!(fetched.snapshot.required_checks_error.is_some());
+    assert_eq!(fetched.snapshot.checks_word(), "unknown");
+    assert!(crate::workflow::merge_step(&fetched.snapshot).is_err());
+}
+
+#[test]
+fn plan_limit_classifier_uses_response_structure_and_rejects_other_errors() {
+    use crate::pr::{is_plan_limit_refusal, parse_http_response};
+
+    // Personal Free, org Free, and Team/Enterprise plan-gating 403 responses.
+    for body in [
+        r#"{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature.","documentation_url":"https://docs.github.com/rest/repos/rules#get-rules-for-a-branch","status":"403"}"#,
+        r#"{"message":"Upgrade to GitHub Team or make this repository public to enable this feature.","documentation_url":"https://docs.github.com/rest/repos/rules#get-rules-for-a-branch","status":"403"}"#,
+        r#"{"message":"Upgrade to GitHub Team to enable this feature.","documentation_url":"https://docs.github.com/rest/repos/rules#get-rules-for-a-branch","status":"403"}"#,
+        r#"{"message":"Upgrade to GitHub Enterprise to enable this feature.","documentation_url":"https://docs.github.com/rest/orgs/rules","status":"403"}"#,
+        r#"{"message":"This feature is not available on your current plan.","status":"403"}"#,
+    ] {
+        let http = format!("HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 4999\r\n\r\n{body}");
+        assert!(
+            is_plan_limit_refusal(Some(&http), ""),
+            "expected match: {body}"
+        );
+        // Headerless JSON body with structured status also classifies cleanly.
+        assert!(
+            is_plan_limit_refusal(Some(body), ""),
+            "expected headerless match: {body}"
+        );
+    }
+
+    // SAML SSO 403: rejected by X-GitHub-SSO header even if text looks unrelated or plan-like.
+    let saml_header = concat!(
+        "HTTP/2.0 403 Forbidden\r\n",
+        "X-GitHub-SSO: required; url=https://github.com/orgs/acme/sso\r\n",
+        "\r\n",
+        r#"{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature.","status":"403"}"#
+    );
+    assert!(!is_plan_limit_refusal(Some(saml_header), ""));
+
+    let saml_body = concat!(
+        "HTTP/2.0 403 Forbidden\r\n\r\n",
+        r#"{"message":"Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.","documentation_url":"https://docs.github.com/articles/authenticating-to-a-github-organization-with-saml-single-sign-on/","status":"403"}"#
+    );
+    assert!(!is_plan_limit_refusal(Some(saml_body), ""));
+
+    // Primary and secondary rate-limit 403: rejected by headers and doc URL even with misleading text.
+    let primary_rl = concat!(
+        "HTTP/2.0 403 Forbidden\r\n",
+        "X-RateLimit-Remaining: 0\r\n",
+        "\r\n",
+        r#"{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature.","status":"403"}"#
+    );
+    assert!(!is_plan_limit_refusal(Some(primary_rl), ""));
+
+    let secondary_rl = concat!(
+        "HTTP/2.0 403 Forbidden\r\n",
+        "Retry-After: 60\r\n",
+        "\r\n",
+        r#"{"message":"You have exceeded a secondary rate limit.","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits","status":"403"}"#
+    );
+    assert!(!is_plan_limit_refusal(Some(secondary_rl), ""));
+
+    // Missing rights / permission 403s.
+    for msg in [
+        "Resource not accessible by personal access token",
+        "Resource not accessible by integration",
+        "Must have admin rights to Repository.",
+        "Forbidden",
+        "This organization has an IP allow list enabled.",
+    ] {
+        let http = format!(
+            "HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 4999\r\n\r\n{}",
+            json!({"message": msg, "documentation_url": "https://docs.github.com/rest/repos/rules#get-rules-for-a-branch", "status": "403"})
+        );
+        assert!(
+            !is_plan_limit_refusal(Some(&http), &format!("gh: {msg} (HTTP 403)")),
+            "must reject missing-rights 403: {msg}"
+        );
+    }
+
+    // 404 (not visible / branch not found) and 401/500 are always rejected.
+    assert!(!is_plan_limit_refusal(
+        Some("HTTP/2.0 404 Not Found\r\n\r\n{\"message\":\"Not Found\",\"status\":\"404\"}"),
+        "gh: Not Found (HTTP 404)"
+    ));
+    assert!(!is_plan_limit_refusal(
+        Some(
+            "HTTP/2.0 401 Unauthorized\r\n\r\n{\"message\":\"Bad credentials\",\"status\":\"401\"}"
+        ),
+        "gh: Bad credentials (HTTP 401)"
+    ));
+    assert!(!is_plan_limit_refusal(
+        Some(
+            "HTTP/2.0 500 Internal Server Error\r\n\r\n{\"message\":\"Server Error\",\"status\":\"500\"}"
+        ),
+        "gh: Server Error (HTTP 500)"
+    ));
+
+    // Duplicate X-RateLimit-Remaining headers (e.g. 4999 + 0) must still reject.
+    let dup_rl = concat!(
+        "HTTP/2.0 403 Forbidden\r\n",
+        "X-RateLimit-Remaining: 4999\r\n",
+        "X-RateLimit-Remaining: 0\r\n",
+        "\r\n",
+        r#"{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature.","status":"403"}"#
+    );
+    assert!(!is_plan_limit_refusal(Some(dup_rl), ""));
+
+    // Non-JSON 403 stdout (e.g. proxy/WAF HTML page) or JSON without string `message`
+    // must reject even when stderr looks plan-like.
+    let html_403 = "HTTP/2.0 403 Forbidden\r\nContent-Type: text/html\r\n\r\n<html>Blocked</html>";
+    assert!(!is_plan_limit_refusal(
+        Some(html_403),
+        "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)"
+    ));
+    let no_msg_403 = "HTTP/2.0 403 Forbidden\r\n\r\n{\"status\":\"403\"}";
+    assert!(!is_plan_limit_refusal(
+        Some(no_msg_403),
+        "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)"
+    ));
+
+    // HTTP parser handles real `gh api -i` mixed `\n\r\n`, LF-only headers,
+    // header-only / truncated blocks (standalone & post-redirect), and headerless JSON mocks.
+    let mixed_sep = parse_http_response("HTTP/1.1 200 OK\n\r\n[{\"type\":\"deletion\"}]");
+    assert_eq!(mixed_sep.status, Some(200));
+    assert_eq!(mixed_sep.body, "[{\"type\":\"deletion\"}]");
+
+    let lf_only = parse_http_response(
+        "HTTP/2.0 403 Forbidden\nX-GitHub-SSO: required\n\n{\"message\":\"SAML\"}",
+    );
+    assert_eq!(lf_only.status, Some(403));
+    assert_eq!(
+        lf_only.headers.get("x-github-sso").map(String::as_str),
+        Some("required")
+    );
+    assert_eq!(lf_only.body, "{\"message\":\"SAML\"}");
+
+    let header_only = parse_http_response("HTTP/2.0 403 Forbidden\r\nX-GitHub-SSO: required");
+    assert_eq!(header_only.status, Some(403));
+    assert_eq!(
+        header_only.headers.get("x-github-sso").map(String::as_str),
+        Some("required")
+    );
+    assert_eq!(header_only.body, "");
+    assert!(!is_plan_limit_refusal(
+        Some("HTTP/2.0 403 Forbidden\r\nX-GitHub-SSO: required"),
+        "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)"
+    ));
+
+    let redirect_then_truncated = parse_http_response(
+        "HTTP/1.1 301 Moved Permanently\r\nLocation: /new\r\n\r\nHTTP/2.0 403 Forbidden\r\nX-GitHub-SSO: required",
+    );
+    assert_eq!(redirect_then_truncated.status, Some(403));
+    assert_eq!(
+        redirect_then_truncated
+            .headers
+            .get("x-github-sso")
+            .map(String::as_str),
+        Some("required")
+    );
+    assert!(!redirect_then_truncated.headers.contains_key("location"));
+
+    let redirected = "HTTP/1.1 301 Moved Permanently\r\nLocation: /new\r\n\r\nHTTP/2.0 200 OK\r\nX-Test: a\r\n\r\n[1,2]";
+    let parsed = parse_http_response(redirected);
+    assert_eq!(parsed.status, Some(200));
+    assert_eq!(parsed.headers.get("x-test").map(String::as_str), Some("a"));
+    assert_eq!(parsed.body, "[1,2]");
+
+    let plain = parse_http_response("[]");
+    assert_eq!(plain.status, None);
+    assert!(plain.headers.is_empty());
+    assert_eq!(plain.body, "[]");
+}
+
+#[test]
+fn required_checks_note_never_leaks_command_line_or_cwd_and_is_bounded() {
+    use crate::pr::required_checks_note;
+
+    // Empty-stderr CommandFailure must not fall through to the outer `gh ... failed in <cwd>` context.
+    let empty_stderr = anyhow::Error::new(crate::workflow::CommandFailure::failed(
+        "   ".into(),
+        String::new(),
+    ))
+    .context("gh api repos/o/r/rules/branches/main -i failed in /private/local/cwd: ")
+    .context("reading the rulesets for o/r:main");
+    let note = required_checks_note(&empty_stderr);
+    assert!(note.contains("reading the rulesets for o/r:main"), "{note}");
+    assert!(!note.contains("/private/local/cwd"), "{note}");
+    assert!(!note.contains("gh api repos/"), "{note}");
+
+    // Spawn/I/O error without CommandFailure must drop `starting gh in <cwd>`.
+    let spawn_err = anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "permission denied",
+    ))
+    .context("starting gh in /private/local/cwd")
+    .context("reading the rulesets for o/r:main");
+    let spawn_note = required_checks_note(&spawn_err);
+    assert!(spawn_note.contains("permission denied"), "{spawn_note}");
+    assert!(!spawn_note.contains("/private/local/cwd"), "{spawn_note}");
+
+    // Long notes are flattened and bounded to 300 chars.
+    let huge = "x".repeat(600);
+    let long_err = anyhow::Error::new(crate::workflow::CommandFailure::failed(huge.clone(), huge))
+        .context("reading the rulesets for o/r:main");
+    let clipped = required_checks_note(&long_err);
+    assert!(
+        clipped.chars().count() <= 301,
+        "len={}",
+        clipped.chars().count()
+    );
+    assert!(!clipped.contains('\n'), "{clipped}");
+}
+
+#[test]
+fn save_pr_with_required_checks_error_sets_retry_backoff_and_clears_on_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = crate::store::Store::open(dir.path()).unwrap();
+    let thread_id = uuid::Uuid::new_v4().to_string();
+    store
+        .create(
+            &thread_id,
+            "PR backoff",
+            crate::model::Workspace {
+                cwd: dir.path().to_string_lossy().into_owned(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )
+        .unwrap();
+    let mut degraded = snapshot();
+    degraded.required_checks_error =
+        Some("reading the rulesets: gh: API rate limit exceeded (HTTP 403)".into());
+
+    store.save_pr(&thread_id, degraded.record()).unwrap();
+    let first = store.prs(&thread_id).unwrap().pop().unwrap();
+    // Persisted rows mirror `requiredChecksError` into legacy `error` so older
+    // relay daemons and rollback builds still emit `checkUnavailable: true`.
+    assert_eq!(first["error"], first["requiredChecksError"]);
+    assert!(first["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert_eq!(first["failures"], 1);
+    let retry_1 = first["retryAt"]
+        .as_str()
+        .expect("retryAt must be set")
+        .to_owned();
+
+    // `open_pr_index` / `pr_index` sent to an older relay daemon preserves the
+    // legacy `error` marker so a pre-upgrade relay checking only `pr["error"]`
+    // marks the PR unavailable instead of letting phone clients mark it Ready.
+    let open_index = store.open_pr_index().unwrap();
+    let indexed = &open_index["prs"][0];
+    assert!(
+        indexed["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "older relay reading open_pr_index must see legacy error: {indexed}"
+    );
+    assert_eq!(indexed["requiredChecksError"], indexed["error"]);
+
+    // A second degraded save escalates backoff (`failures` = 2, later `retryAt`).
+    store.save_pr(&thread_id, degraded.record()).unwrap();
+    let second = store.prs(&thread_id).unwrap().pop().unwrap();
+    assert_eq!(second["failures"], 2);
+    let retry_2 = second["retryAt"].as_str().expect("retryAt must be set");
+    assert!(
+        retry_2 > retry_1.as_str(),
+        "retry_2={retry_2} retry_1={retry_1}"
+    );
+
+    // Once required checks recover, both error markers and backoff fields clear.
+    let recovered = snapshot();
+    store.save_pr(&thread_id, recovered.record()).unwrap();
+    let third = store.prs(&thread_id).unwrap().pop().unwrap();
+    assert!(third["requiredChecksError"].is_null());
+    assert!(third["error"].is_null());
+    assert!(third["failures"].is_null());
+    assert!(third["retryAt"].is_null());
+}
+
+#[test]
+fn checks_word_still_reports_observed_failures_when_required_checks_are_unknown() {
+    let mut snap = snapshot();
+    snap.required_checks_error = Some("reading the rulesets: HTTP 403".into());
+    // `snapshot()` has 1 passed + 1 pending -> still reports "pending".
+    assert_eq!(snap.checks_word(), "pending");
+    snap.checks[1].state = CheckState::Failed;
+    assert_eq!(snap.checks_word(), "failed");
+    snap.checks[1].state = CheckState::Cancelled;
+    assert_eq!(snap.checks_word(), "cancelled");
+    snap.checks[1].state = CheckState::Passed;
+    assert_eq!(snap.checks_word(), "unknown");
+    snap.checks.clear();
+    assert_eq!(snap.checks_word(), "unknown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_subprocess_captures_scrubbed_stdout_without_exposing_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    // Name the fake executable `gh` so `credentials::Before` applies its real
+    // `gh` stderr-withholding and scrubbing rules.
+    let script = dir.path().join("gh");
+    let secret = "ghp_super_secret_token_value_1234567890";
+    fs_err::write(
+        &script,
+        concat!(
+            "#!/bin/sh\n",
+            "printf 'HTTP/2.0 403 Forbidden\\r\\nX-RateLimit-Remaining: 4999\\r\\nX-Leak: %s\\r\\n\\r\\n{\"message\":\"Upgrade to GitHub Pro or make this repository public to enable this feature.\",\"status\":\"403\"}' \"$GH_TOKEN\"\n",
+            "printf 'gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)\\n' >&2\n",
+            "exit 1\n"
+        ),
+    )
+    .unwrap();
+    fs_err::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let op = crate::credentials::Operation::new();
+    let err = crate::workflow::run_raw(
+        &op,
+        std::time::Duration::from_secs(10),
+        script.to_str().unwrap(),
+        dir.path().to_str().unwrap(),
+        &[],
+        &[("GH_TOKEN", secret)],
+    )
+    .await
+    .unwrap_err();
+
+    let shown = format!("{err:#}");
+    let debug = format!("{err:?}");
+    assert!(!shown.contains(secret), "Display leaked secret: {shown}");
+    assert!(!debug.contains(secret), "Debug leaked secret: {debug}");
+    assert!(
+        !shown.contains("X-RateLimit-Remaining"),
+        "Display must not include raw stdout: {shown}"
+    );
+    assert!(
+        !debug.contains("X-RateLimit-Remaining"),
+        "Debug must not include raw stdout: {debug}"
+    );
+    assert!(crate::workflow::command_output(&err, |stdout, stderr| {
+        let stdout = stdout.expect("failed command stdout should be captured");
+        assert!(!stdout.contains(secret), "captured stdout must be scrubbed");
+        crate::pr::is_plan_limit_refusal(Some(stdout), stderr)
+    }));
+
+    // With GH_DEBUG=api withholding stderr, `required_checks_note` returns only
+    // the withheld notice while `is_plan_limit_refusal` still classifies cleanly.
+    let withheld_err = crate::workflow::run_raw(
+        &op,
+        std::time::Duration::from_secs(10),
+        script.to_str().unwrap(),
+        dir.path().to_str().unwrap(),
+        &[],
+        &[("GH_TOKEN", secret), ("GH_DEBUG", "api")],
+    )
+    .await
+    .unwrap_err()
+    .context("reading the rulesets for o/r:main");
+    let withheld_note = crate::pr::required_checks_note(&withheld_err);
+    assert!(
+        withheld_note.contains(crate::credentials::WITHHELD),
+        "{withheld_note}"
+    );
+    assert!(!withheld_note.contains(secret), "{withheld_note}");
+    assert!(
+        !withheld_note.contains("X-RateLimit-Remaining"),
+        "{withheld_note}"
+    );
+    assert!(crate::workflow::command_output(
+        &withheld_err,
+        crate::pr::is_plan_limit_refusal
+    ));
+
+    // A secret straddling the 64 KiB failed-stdout cap must be scrubbed BEFORE truncation.
+    let boundary_dir = dir.path().join("boundary");
+    fs_err::create_dir_all(&boundary_dir).unwrap();
+    let boundary_script = boundary_dir.join("gh");
+    fs_err::write(
+        &boundary_script,
+        "#!/bin/sh\nhead -c 65520 /dev/zero | tr '\\0' 'A'\nprintf '%s' \"$GH_TOKEN\"\nprintf 'gh: failed (HTTP 500)\\n' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs_err::set_permissions(&boundary_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let boundary_err = crate::workflow::run_raw(
+        &op,
+        std::time::Duration::from_secs(10),
+        boundary_script.to_str().unwrap(),
+        dir.path().to_str().unwrap(),
+        &[],
+        &[("GH_TOKEN", secret)],
+    )
+    .await
+    .unwrap_err();
+    assert!(crate::workflow::command_output(
+        &boundary_err,
+        |stdout, _| {
+            let stdout = stdout.expect("boundary stdout must be captured");
+            !stdout.contains(&secret[..16])
+        }
+    ));
 }

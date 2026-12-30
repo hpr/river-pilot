@@ -3,9 +3,11 @@ package ai.river.pilot.lab
 import ai.river.pilot.kit.Action
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.ItemKind
+import ai.river.pilot.kit.ModelSettings
 import ai.river.pilot.kit.NeedCard
 import ai.river.pilot.kit.NeedFilter
 import ai.river.pilot.kit.NeedsInbox
+import ai.river.pilot.kit.PinnedModels
 import ai.river.pilot.kit.PullRequestTarget
 import ai.river.pilot.kit.QueuedThread
 import ai.river.pilot.kit.ThreadKey
@@ -187,16 +189,32 @@ private fun DraftScene(example: NewWorkExample) {
         onRemove = { attached = attached - it },
         draftProblem = {},
         listFolder = { _, path -> example.folder(path) },
-        modelPicker = { options, dismiss ->
-            SampleModelPicker(
-                options.settings,
-                dismiss,
-                reset = { target = options.withModel(null) },
-            ) {
-                target = options.withModel(it)
+        modelMenu = { options, expanded, dismiss, pill ->
+            var all by remember { mutableStateOf(false) }
+            var pinned by remember { mutableStateOf(samplePins) }
+            fun choose(settings: ModelSettings) {
+                target = options.withModel(settings)
                 refused = false
                 panel = null
             }
+            SampleModelMenu(
+                expanded,
+                dismiss,
+                options.settings,
+                pinned,
+                onAll = { all = true },
+                onChoose = ::choose,
+                draft = true,
+                button = pill,
+            )
+            if (all)
+                SampleModelSheet(
+                    options.settings,
+                    pinned,
+                    { pinned = PinnedModels.toggle(pinned, it) },
+                    { all = false },
+                    onChoose = ::choose,
+                )
         },
         retryStorage = null,
         pending = pending,

@@ -460,7 +460,7 @@ const connect = () =>
   );
 const addProviderButton = () =>
   [...container.querySelectorAll<HTMLButtonElement>('.palette-search button')].find(
-    (button) => button.textContent === 'Add provider',
+    (button) => button.textContent === 'Add providers',
   );
 
 it('offers the user’s own provider while no provider lists a model', async () => {

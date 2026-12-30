@@ -16,7 +16,10 @@
     reason = "it changes the disk outside the reset paths; the spawn types stay refused (clippy::disallowed_types)"
 )]
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
@@ -41,9 +44,12 @@ use crate::{
 pub const BUDGET: i64 = 64 << 20;
 /// The turns kept per thread.
 const WINDOW: i64 = 20;
-/// The bytes of one reply, so a page holds the data connection no longer
-/// than one 16 KiB frame.
-pub const PAGE: usize = 16 * 1024;
+/// The bytes of one reply to a pass. An owner whose `sync::MAX_BYTES` is
+/// smaller answers with less, and the pass takes more pages.
+pub const PAGE: usize = 128 * 1024;
+/// The bytes of a window's page of turns, so a read holds the control
+/// connection no longer than one 16 KiB frame.
+const READ: usize = 16 * 1024;
 /// The most calls one pass makes.
 const CALLS: usize = 4096;
 
@@ -67,10 +73,12 @@ pub struct Rows {
 /// The cache and what a reader may trust of it, changed together.
 struct State {
     client: Client,
-    /// The last pass ran to its end: the cache is as current as the owner
-    /// was then. A pass that failed or stopped, as when the data connection
-    /// dropped or reached a build without `pull`, clears it.
-    fresh: bool,
+    /// The peer, and its link's `connections`, as the last pass that ran to
+    /// its end started: the cache is as current as the owner was then, until
+    /// either half of the link drops or the peer is dialed again. A pass that
+    /// failed or stopped, as when the data connection dropped or reached a
+    /// build without `pull`, clears it.
+    fresh: Option<(Weak<Peer>, (u64, u64))>,
 }
 
 /// `host`'s cache, opened on a blocking thread the first time.
@@ -102,7 +110,7 @@ async fn rows(core: &Core, host: &str) -> Result<Arc<Rows>> {
     let opened = Arc::new(Rows {
         state: Mutex::new(State {
             client: Client::new(cache, policy),
-            fresh: false,
+            fresh: None,
         }),
         pass: tokio::sync::Mutex::new(()),
         waiting: std::sync::atomic::AtomicBool::new(false),
@@ -122,6 +130,18 @@ pub(crate) async fn quiet(core: &Core, host: &str) -> Result<()> {
             return Ok(());
         }
     }
+}
+
+/// Whether a pass of `host`'s cache waits for the one under way.
+#[cfg(test)]
+pub(crate) fn queued(core: &Core, host: &str) -> bool {
+    core.state
+        .peers
+        .rows
+        .open
+        .lock()
+        .get(host)
+        .is_some_and(|rows| rows.waiting.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// Forgets every opened cache, as a restart does.
@@ -168,6 +188,19 @@ pub fn pull(core: &Core, peer: &Arc<Peer>) {
     });
 }
 
+/// The control and data connections `peer`'s link is on: either moves when
+/// its half drops and opens again.
+fn connections(peer: &Peer) -> (u64, u64) {
+    (peer.session.connection(), peer.session.data_connection())
+}
+
+/// Whether the last complete pass ran over `peer` as its link is now.
+fn filled_over(fresh: Option<&(Weak<Peer>, (u64, u64))>, peer: &Arc<Peer>) -> bool {
+    fresh.is_some_and(|(filled, at)| {
+        std::ptr::eq(filled.as_ptr(), Arc::as_ptr(peer)) && *at == connections(peer)
+    })
+}
+
 /// The peer listed under `host` now, while the cache `refreshes` from it:
 /// a peer that reconnected on a build without `pull` is sent none.
 fn current(core: &Core, host: &str) -> Option<Arc<Peer>> {
@@ -184,10 +217,13 @@ async fn pass(core: &Core, host: &str, rows: &Arc<Rows>) -> Result<()> {
     let _one = rows.pass.lock().await;
     rows.waiting
         .store(false, std::sync::atomic::Ordering::Release);
+    let filled = current(core, host).map(|peer| (Arc::downgrade(&peer), connections(&peer)));
+    // the pass before may have taken this one's notice: sync again over the connections stamped
+    rows.state.lock().client.behind();
     let ended = run(core, host, rows).await;
-    let completed = matches!(ended, Ok(true));
+    let fresh = filled.filter(|_| matches!(ended, Ok(true)));
     with(rows, move |state| {
-        state.fresh = completed;
+        state.fresh = fresh;
         Ok(())
     })
     .await?;
@@ -215,15 +251,10 @@ async fn run(core: &Core, host: &str, rows: &Arc<Rows>) -> Result<bool> {
         })
         .await?;
     }
+    with(rows, want_listed).await?;
     let (mut calls, mut bytes) = (0, 0);
     loop {
-        let call = with(rows, |state| {
-            let write = state.client.cache.write()?;
-            write.want_listed(crate::sync::WANT as i64)?;
-            write.commit()?;
-            state.client.next_call()
-        })
-        .await?;
+        let call = with(rows, |state| state.client.next_call()).await?;
         let Some(call) = call else { break };
         let Some(peer) = current(core, host) else {
             debug!(%host, "a pass stopped: the peer no longer answers pull");
@@ -241,14 +272,11 @@ async fn run(core: &Core, host: &str, rows: &Arc<Rows>) -> Result<bool> {
                 let text = reply.to_string();
                 bytes += text.len();
                 with(rows, move |state| {
-                    // a page read at its own `asOf` can hold a row a later fold replaced; the sync after it settles that
-                    if matches!(call, Call::Turns { .. } | Call::Newest { .. }) {
-                        let write = state.client.cache.write()?;
-                        write.partial(true)?;
-                        write.commit()?;
-                        state.client.behind();
+                    state.client.reply_marking_pages(&call, &text)?;
+                    match call {
+                        Call::Directory { .. } | Call::Sync { .. } => want_listed(state),
+                        Call::Turns { .. } | Call::Newest { .. } | Call::Body { .. } => Ok(()),
                     }
-                    state.client.reply(&call, &text)
                 })
                 .await?;
             }
@@ -268,6 +296,14 @@ async fn run(core: &Core, host: &str, rows: &Arc<Rows>) -> Result<bool> {
     Ok(true)
 }
 
+/// Wants every thread the directory lists, up to `sync::WANT`: run as a
+/// pass starts and after each reply that may list more.
+fn want_listed(state: &mut State) -> Result<()> {
+    let write = state.client.cache.write()?;
+    write.want_listed(crate::sync::WANT as i64)?;
+    write.commit()
+}
+
 /// Answers `Request::Pull`: this host's own `directory`, `sync` and
 /// `turns`, and a `turns` page of a peer's thread from that peer's cache.
 pub async fn answer(core: &Core, call: &str, mut args: Value) -> Result<Value> {
@@ -280,7 +316,7 @@ pub async fn answer(core: &Core, call: &str, mut args: Value) -> Result<Value> {
     );
     let limit = args["limitBytes"]
         .as_u64()
-        .map_or(PAGE, |asked| (asked as usize).min(PAGE));
+        .map_or(READ, |asked| (asked as usize).min(READ));
     args["limitBytes"] = json!(limit);
     let parsed: TurnsArgs = serde_json::from_value(args.clone())?;
     let owner = match &parsed.thread_id {
@@ -312,7 +348,7 @@ async fn peer_turns(core: &Core, host: &str, parsed: TurnsArgs, args: Value) -> 
     let rows = rows(core, host).await?;
     let now = chrono::Utc::now().timestamp_millis();
     let (before, limit_rows) = (parsed.before, parsed.limit_rows.unwrap_or(usize::MAX));
-    let limit = parsed.limit_bytes.unwrap_or(PAGE);
+    let limit = parsed.limit_bytes.unwrap_or(READ);
     let (held, meta, fresh) = with(&rows, move |state| {
         state.client.open(&thread, now)?;
         let meta = state.client.cache.meta()?;
@@ -324,13 +360,15 @@ async fn peer_turns(core: &Core, host: &str, parsed: TurnsArgs, args: Value) -> 
                 .cache
                 .turns_page(&thread, before, limit_rows, limit)?,
         };
-        Ok((held, meta, state.fresh))
+        Ok((held, meta, state.fresh.clone()))
     })
     .await?;
     let peer = core.state.peers.get(host);
     let online = peer.as_ref().is_some_and(|peer| peer.session.connected());
     let pulls = peer.as_ref().is_some_and(|peer| peer.runs(link::PULL));
-    let current = fresh && peer.as_ref().is_some_and(|peer| refreshes(peer));
+    let current = peer
+        .as_ref()
+        .is_some_and(|peer| refreshes(peer) && filled_over(fresh.as_ref(), peer));
     if let Some(peer) = &peer {
         pull(core, peer);
     }

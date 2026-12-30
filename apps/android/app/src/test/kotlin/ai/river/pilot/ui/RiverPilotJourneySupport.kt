@@ -775,6 +775,37 @@ class MobileFixtureHost(
     var snapshotReads = 0
         private set
 
+    @Volatile
+    var modelsReads = 0
+        private set
+
+    @Volatile var holdSetModel = false
+    private val heldModelChanges = java.util.concurrent.ConcurrentLinkedQueue<JsonObject>()
+
+    fun finishModelChange(error: String? = null) {
+        val frame = heldModelChanges.remove()
+        if (error == null) {
+            val action = frame.getValue("args").jsonObject.getValue("action").jsonObject
+            publish(
+                buildJsonObject {
+                    val thread = action.getValue("id").jsonPrimitive.content
+                    put("kind", "thread")
+                    put("threadId", thread)
+                    put(
+                        "thread",
+                        JsonObject(
+                            row(thread) +
+                                action.filterKeys {
+                                    it in setOf("model", "effort", "contextWindow")
+                                }
+                        ),
+                    )
+                }
+            )
+        }
+        answer(frame, error)
+    }
+
     fun failHeldNeeds() = answer(heldNeeds.remove(), "needs list unavailable")
 
     fun finishApproval() = answer(approvals.element())
@@ -962,13 +993,15 @@ class MobileFixtureHost(
                     }
                     NeedsList(needs, needsTotal ?: needs.size).toJson()
                 }
-                "models" ->
+                "models" -> {
+                    modelsReads++
                     RiverPilotJson.parseToJsonElement(
                         """{"models":[
                     {"id":"claude-opus-5","api":"messages","owner":"anthropic","efforts":["low","medium","high","xhigh"],"contextWindows":[200000,1000000]},
                     {"id":"gpt-6-astra","api":"responses","owner":"openai","efforts":["low","medium","high","xhigh"],"contextWindows":[400000,1000000]}
                 ],"errors":[],"defaultModel":"gpt-6-astra","defaultEffort":"medium"}"""
                     )
+                }
                 "body" -> {
                     bodyReads.add(frame)
                     return
@@ -1033,7 +1066,11 @@ class MobileFixtureHost(
                                 action.getValue("id").jsonPrimitive.content,
                                 ThreadStatus.Idle,
                             )
-                        "set_model" ->
+                        "set_model" -> {
+                            if (holdSetModel) {
+                                heldModelChanges.add(frame)
+                                return
+                            }
                             publish(
                                 buildJsonObject {
                                     val thread = action.getValue("id").jsonPrimitive.content
@@ -1050,6 +1087,7 @@ class MobileFixtureHost(
                                     )
                                 }
                             )
+                        }
                         "dismiss_need",
                         "restore_need" ->
                             publishNeeds(

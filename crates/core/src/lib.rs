@@ -41,6 +41,8 @@ mod approval_grant_tests;
 pub mod artifact_shares;
 #[cfg(test)]
 mod artifact_shares_tests;
+#[cfg(test)]
+mod background_replies_tests;
 pub mod badge;
 #[cfg(test)]
 mod big_host_load_tests;
@@ -162,6 +164,8 @@ pub mod link;
 #[cfg(all(test, unix))]
 mod link_tests;
 pub mod linked_sign_in;
+#[cfg(test)]
+mod live_running_tests;
 pub mod local_history;
 #[cfg(all(test, unix))]
 mod local_history_tests;
@@ -209,12 +213,16 @@ pub mod modules;
 pub mod needs_human;
 #[cfg(test)]
 mod needs_human_tests;
+pub mod staff;
+#[cfg(test)]
+mod staff_tests;
 // Network namespaces are Linux's.
 #[cfg(test)]
 mod form_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod netns_tests;
 mod next_message;
+pub mod notification_text;
 pub mod notify;
 #[cfg(test)]
 mod notify_tests;
@@ -305,6 +313,9 @@ mod projector_tests;
 mod prompt_cache_tests;
 pub mod provider;
 pub mod provider_billing;
+pub mod provider_billing_controls;
+#[cfg(test)]
+mod provider_billing_controls_tests;
 #[cfg(test)]
 mod provider_billing_tests;
 pub mod provider_limits;
@@ -326,6 +337,9 @@ pub mod records;
 #[cfg(test)]
 mod records_tests;
 pub mod redact;
+pub(crate) mod relay_access;
+#[cfg(test)]
+mod relay_access_tests;
 pub mod remote_control;
 #[cfg(test)]
 mod remote_control_tests;
@@ -409,6 +423,8 @@ pub mod store_lock;
 mod store_lock_tests;
 #[cfg(test)]
 mod store_tests;
+#[cfg(test)]
+mod streaming_cadence_tests;
 pub mod style;
 pub mod sync;
 #[cfg(test)]

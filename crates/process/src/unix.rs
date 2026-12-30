@@ -1221,6 +1221,11 @@ impl Grouped {
         self
     }
 
+    pub fn env_clear(&mut self) -> &mut Self {
+        self.command.env_clear();
+        self
+    }
+
     pub fn env_remove(&mut self, key: impl AsRef<OsStr>) -> &mut Self {
         debug_assert!(
             !(self.path_given && key.as_ref() == "PATH"),

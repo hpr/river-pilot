@@ -1259,6 +1259,8 @@ async fn outbox_deduplicates_watch_digests_and_does_not_stall_on_single_recipien
                     delegate: false,
                     review: false,
                     pr_status: None,
+            watch_event: None,
+            mandatory: false,
                 }
             }),
         )?;
@@ -1279,6 +1281,8 @@ async fn outbox_deduplicates_watch_digests_and_does_not_stall_on_single_recipien
                     delegate: false,
                     review: false,
                     pr_status: None,
+            watch_event: None,
+            mandatory: false,
                 }
             }),
         )?;
@@ -1375,6 +1379,7 @@ async fn scale_150_active_remote_threads_converge_without_stale_versions() -> Re
         shared: false,
         os: None,
         home: None,
+        iroh: None,
     };
     let serve_remote = remote.clone();
     let serve_clients = clients.clone();
@@ -5334,6 +5339,7 @@ async fn owner_feed(tails: bool) -> Result<(usize, usize, usize)> {
         shared: false,
         os: None,
         home: None,
+        iroh: None,
     };
     let events = broadcast.subscribe();
     let (serve_remote, serve_clients) = (remote.clone(), clients.clone());
@@ -5731,6 +5737,7 @@ async fn peer_tail_head_notices_over_serve_data_converge() -> Result<()> {
         shared: false,
         os: None,
         home: None,
+        iroh: None,
     };
     let events = broadcast.subscribe();
     let (serve_remote, clients) = (remote.clone(), Arc::new(Clients::default()));
@@ -7035,6 +7042,7 @@ async fn peer_tail_control_focus_takes_effect_before_ping_barrier_replies() -> R
         shared: false,
         os: None,
         home: None,
+        iroh: None,
     };
     let data_hello = Hello {
         role: Role::Data,

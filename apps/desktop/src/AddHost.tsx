@@ -2,9 +2,8 @@ import { listen } from '@tauri-apps/api/event';
 import { useEffect, useRef, useState } from 'react';
 import { backend } from './api';
 import { openWebUrl } from './openLink';
-import { claimEscape } from './hooks';
+import { useEscapeAbove } from './hooks';
 import { loadHosts } from './hosts';
-import { imeKey } from './keys';
 
 /** One step of a check or an install, as the daemon's installer shows it. */
 export interface HostStep {
@@ -274,18 +273,7 @@ export function AddHost({
     if (id) void backend('host_install_cancel', { host, id }).catch(() => {});
     close(added.current);
   };
-  const latest = useRef(dismiss);
-  useEffect(() => {
-    latest.current = dismiss;
-  });
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !imeKey(event) && claimEscape(event)) latest.current();
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, []);
+  useEscapeAbove(dismiss);
   useEffect(() => {
     const element = dialog.current!;
     if (typeof element.showModal === 'function' && !element.open) element.showModal();

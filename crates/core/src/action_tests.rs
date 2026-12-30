@@ -697,6 +697,7 @@ fn tier(action: &Action) -> Tier {
         } => Tier::ForUser,
         Action::Resume { .. }
         | Action::Stop { .. }
+        | Action::Roll { .. }
         | Action::KillThread { .. }
         | Action::KillThreadAndTools { .. }
         | Action::KillRequest { .. }
@@ -744,6 +745,7 @@ fn tier(action: &Action) -> Tier {
         | Action::PlaceWithUndo { .. }
         | Action::UndoPlacement { .. }
         | Action::SetDelegate { .. }
+        | Action::SetCodeMode { .. }
         | Action::SetFlag { .. }
         | Action::SaveDraft { .. }
         | Action::Send { .. }
@@ -764,6 +766,7 @@ fn acting_on_another_thread_follows_one_table_of_authority() {
     let rows = [
         json!({"action":"resume","id":"t","request":"r"}),
         json!({"action":"stop","id":"t"}),
+        json!({"action":"roll","id":"t","note":"stale"}),
         json!({"action":"kill_thread","id":"t"}),
         json!({"action":"kill_thread_and_tools","id":"t"}),
         json!({"action":"cancel_tool","id":"t","call":"c"}),
@@ -2549,4 +2552,16 @@ fn ticks_and_persistent_reminders_join_a_turn_under_way_quietly() -> anyhow::Res
     assert!(!joins_quietly(&thread, &reminder));
     assert!(joins_quietly(&thread, &tick));
     Ok(())
+}
+
+#[test]
+fn set_code_mode_requires_code_mode_capability() {
+    let req = crate::session::Request::Act {
+        action: crate::action::Action::SetCodeMode {
+            id: "t1".into(),
+            code_mode: true,
+        },
+    };
+    assert_eq!(req.requires(), Some(crate::link::CODE_MODE));
+    assert!(crate::peers::DIAL_CAPABILITIES.contains(&crate::link::CODE_MODE));
 }

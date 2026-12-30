@@ -116,6 +116,7 @@
     "scope": "app",
     "label": "Go back",
     "keys": ["cmd+["],
+    "elsewhere": ["alt+arrowleft"],
     "opens": false,
     "repeats": true
   },
@@ -123,6 +124,7 @@
     "scope": "app",
     "label": "Go forward",
     "keys": ["cmd+]"],
+    "elsewhere": ["alt+arrowright"],
     "opens": false,
     "repeats": true
   },

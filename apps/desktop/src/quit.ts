@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { requireDurableFileDrafts } from './fileDrafts';
+import { listenHere } from './windowEvents';
 
 // Startup has no editable buffers. App replaces this before its first paint,
 // and retains the guarded handler even if it later unmounts.
@@ -11,7 +11,7 @@ export function setQuitHandler(handler: () => Promise<unknown>) {
 }
 
 export function listenForQuit() {
-  return listen('river-pilot-quit', () => {
+  return listenHere('river-pilot-quit', () => {
     void handleQuit().catch((error: unknown) => console.error('River Pilot could not quit', error));
   });
 }

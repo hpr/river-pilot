@@ -11,7 +11,7 @@ pub const CONFIG_FILE: &str = "team-sharing.toml";
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct TeamSharingConfig {
-    /// `None` = Automatic (off until shares/peers exist), `Some(false)` = Off.
+    /// `None` = Automatic (off until hosted sharing or shares exist), `Some(false)` = Off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub iroh_enabled: Option<bool>,
     pub hosted_directory_enabled: bool,

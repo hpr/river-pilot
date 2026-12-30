@@ -71,6 +71,8 @@ afterEach(async () => {
   container.remove();
   vi.resetAllMocks();
   vi.unstubAllGlobals();
+  sessionStorage.clear();
+  localStorage.clear();
 });
 const show = async (index: PrIndex) => {
   vi.mocked(followPrIndex).mockImplementation((publish) => {
@@ -286,6 +288,28 @@ it('draws a bounded number of rows and more on request', async () => {
   expect(rows()).toHaveLength(PR_PAGE);
   await act(async () => button('Show 30 more').click());
   expect(rows()).toHaveLength(PR_PAGE + 30);
+});
+
+it('opens again as it was left: its state, selection, length and scroll position', async () => {
+  const merged = Array.from({ length: PR_PAGE + 30 }, (_, index) =>
+    pr(index + 1, 'a', { state: 'MERGED' }),
+  );
+  const index = { threads, prs: [pr(1000, 'b'), ...merged] };
+  await show(index);
+  await act(async () => button('Merged').click());
+  await act(async () => button('Show 30 more').click());
+  await act(async () => rows()[PR_PAGE + 10].click());
+  const list = container.querySelector('.prs-list')!;
+  list.scrollTop = 900;
+  list.dispatchEvent(new Event('scroll'));
+
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await show(index);
+  expect(button('Merged').getAttribute('aria-pressed')).toBe('true');
+  expect(rows()).toHaveLength(PR_PAGE + 30);
+  expect(rows().findIndex((row) => row.ariaSelected === 'true')).toBe(PR_PAGE + 10);
+  expect(container.querySelector('.prs-list')!.scrollTop).toBe(900);
 });
 
 it('refreshes each owning thread once', async () => {

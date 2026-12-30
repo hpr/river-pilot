@@ -12,6 +12,11 @@ interface Registered {
   scope: string;
   label: string;
   keys: string[];
+  /**
+   * Default chords besides `keys` off a Mac, where another platform's apps have their own for it.
+   * On a Mac such a chord can be one that edits text, as ⌥← moves by a word.
+   */
+  elsewhere?: string[];
   yields?: boolean;
   numbered?: boolean;
 }
@@ -200,8 +205,41 @@ function rawChords(
   return undefined;
 }
 
+/** What `chords` found for each config, by platform and action: each keydown asks for them all. */
+const found = new WeakMap<Config, Map<string, string[]>>();
+
 /**
- * The chords bound to `action`: the host's `keybindings.toml` table (its
+ * The chords bound to `action` in this window: those the host's table gives it (`boundChords`)
+ * and, off a Mac, while they are its defaults, first its `elsewhere` ones no other action takes.
+ */
+export function chords(config: Config, action: KeyAction): string[] {
+  const known = found.get(config) ?? new Map<string, string[]>();
+  found.set(config, known);
+  const key = `${isMac() ? 'mac' : 'other'} ${action}`;
+  const keys = known.get(key) ?? windowChords(config, action);
+  known.set(key, keys);
+  return keys;
+}
+
+function windowChords(config: Config, action: KeyAction): string[] {
+  const bound = boundChords(config, action);
+  const { elsewhere, keys, scope } = REGISTRY[action];
+  if (!elsewhere || isMac()) return bound;
+  const spelled = (texts: string[]) => texts.flatMap(spellings).join();
+  if (spelled(bound) !== spelled(keys)) return bound;
+  const taken = new Set(
+    KEY_ACTIONS.filter(
+      ([other, meta]) => other !== action && scopesOverlap(scope as KeyScope, meta.scope),
+    ).flatMap(([other]) => boundChords(config, other).flatMap(spellings)),
+  );
+  return [
+    ...elsewhere.filter((chord) => !spellings(chord).some((each) => taken.has(each))),
+    ...bound,
+  ];
+}
+
+/**
+ * The chords the host's table gives `action`: its `keybindings.toml` table (its
  * `bindings`, spelled with `mod`, from a host older than `ctrl` meaning
  * Control), or, from a host that predates the file, its `keys` over the
  * built-in defaults. A built-in default the host does not know never takes a
@@ -209,7 +247,7 @@ function rawChords(
  * and Control are the same modifier, a `yields` default also gives way to an
  * explicit override on an overlapping action with the same platform chord.
  */
-export function chords(config: Config, action: KeyAction): string[] {
+function boundChords(config: Config, action: KeyAction): string[] {
   const table = config.keybindings?.chords ?? config.keybindings?.bindings;
   const known = rawChords(config, table, action);
   if (known) {
@@ -577,6 +615,16 @@ export function hasOpenDialog(doc: Document = window.document): boolean {
 }
 
 /**
+ * Whether a dialog has the window: one over everything, Settings and the command palette among
+ * them, and not a popover, which leaves the window in use.
+ */
+export function modalOpen(): boolean {
+  return [...document.querySelectorAll('dialog[open], [aria-modal="true"], .modal-backdrop')].some(
+    isDialogVisible,
+  );
+}
+
+/**
  * Whether a keydown belongs to an input method (IME), such as the Enter that
  * confirms a Chinese or Japanese candidate. WebKit fires `compositionend`
  * before that keydown, so `isComposing` is already false; `keyCode` 229 still
@@ -584,4 +632,10 @@ export function hasOpenDialog(doc: Document = window.document): boolean {
  */
 export function imeKey(event: { isComposing: boolean; keyCode: number }) {
   return event.isComposing || event.keyCode === 229;
+}
+
+/** Whether a keydown is an Escape for the app, not the one that drops a word half typed in an
+ * input method. Ask this before closing anything on Escape. */
+export function escapeKey(event: { key: string; isComposing: boolean; keyCode: number }) {
+  return event.key === 'Escape' && !imeKey(event);
 }

@@ -95,72 +95,66 @@ async function fonts() {
 }
 
 describe('Settings persistence', () => {
-  it('opens the Models dialog and returns to the same expanded provider', async () => {
+  it('opens a provider’s page with its models and goes back to the list', async () => {
     await $('.status-bar').waitForExist();
     await openSettings();
     await $('.settings-nav').$('button=Providers').click();
-    const row = $('[data-provider="openai"]');
-    const status = row.$('.provider-status');
-    await browser.waitUntil(async () => /\d+ models?$/.test(await status.getText()));
-    const count = Number((await status.getText()).match(/(\d+) models?$/)[1]);
+    // Going back remounts the list, so look up the new row on each visit.
+    const row = () => $('.provider-row[data-provider="openai"]');
+    const column = row().$('.provider-count');
+    await browser.waitUntil(async () => /\d+ models?$/.test(await column.getText()));
+    const count = Number((await column.getText()).match(/(\d+) models?$/)[1]);
     // The embedded driver calls HTMLElement.click(), which WebKit's SVG lacks.
-    await browser.execute((arrow) => {
-      arrow.scrollIntoView({ block: 'center' });
-      const rect = arrow.getBoundingClientRect();
-      const target = document.elementFromPoint(
-        rect.left + rect.width / 2,
-        rect.top + rect.height / 2,
-      );
-      target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    }, await row.$('.provider-chevron'));
-    const models = row.$('.provider-models');
+    await browser.execute(
+      (arrow) => {
+        arrow.scrollIntoView({ block: 'center' });
+        const rect = arrow.getBoundingClientRect();
+        const target = document.elementFromPoint(
+          rect.left + rect.width / 2,
+          rect.top + rect.height / 2,
+        );
+        target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      },
+      await row().$('.provider-chevron'),
+    );
+    // Its page takes the list's place, under its own name and the way back.
+    const page = () => $('.provider-page[data-provider="openai"]');
+    await page().waitForDisplayed();
+    assert.equal(await row().isExisting(), false);
+    assert.equal(await page().$('.provider-hero .provider-name').getText(), 'OpenAI');
+    assert.equal(await $('.settings-head .settings-back').getText(), 'Providers');
+    const models = page().$('.provider-models');
     await models.waitForDisplayed();
-    const trigger = models.$('button[aria-haspopup="dialog"]');
-    const remove = row.$('[aria-label="Remove openai"]');
-    const options = row.$('.provider-options summary');
-    assert.equal(await remove.isDisplayed(), false);
-    await options.click();
-    await remove.waitForDisplayed();
-    await options.click();
-    await remove.waitForDisplayed({ reverse: true });
-    assert.equal(await trigger.getText(), 'View models');
-    assert.equal(await models.$('dialog').isExisting(), false);
-    await browser.execute((button) => {
-      button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse' }));
-    }, await trigger);
-    await trigger.click();
-    const dialog = models.$('dialog.provider-sheet[open]');
-    await dialog.waitForDisplayed();
-    assert.equal(await dialog.$('h2').getText(), 'OpenAI models');
-    assert.ok(await browser.execute((sheet) => document.activeElement === sheet, await dialog));
-    await browser.saveScreenshot('test-results/provider-models.png');
-    assert.equal((await dialog.$$('li')).length, count);
-    assert.ok((await dialog.$('li').getAttribute('title')).startsWith('openai/'));
-    assert.equal(await dialog.$('.provider-sheet-body :is(input, button)').isExisting(), false);
-    const focusReturned = () =>
-      browser.execute(
-        () => document.activeElement === document.querySelector('.provider-models > button'),
-      );
-    await dialog.$('[aria-label="Close"]').click();
-    await dialog.waitForExist({ reverse: true });
-    await browser.waitUntil(focusReturned);
-    await trigger.click();
-    await models.$('dialog[open]').waitForDisplayed();
+    const all = models.$('button.provider-all');
+    if (await all.isExisting()) await all.click();
+    assert.equal((await models.$$('li')).length, count);
+    assert.ok((await models.$('li').getAttribute('title')).startsWith('openai/'));
+    await page().$('[aria-label="Remove openai"]').waitForExist();
+    await browser.saveScreenshot('test-results/provider-page.png');
+    // Escape leaves the page for the list, and Settings stays open.
     await browser.keys('Escape');
-    await models.$('dialog').waitForExist({ reverse: true });
-    await browser.waitUntil(focusReturned);
-    assert.equal(await row.$('.provider-summary').getAttribute('aria-expanded'), 'true');
-    await row.$('.provider-summary').click();
-    await models.waitForExist({ reverse: true });
+    await page().waitForExist({ reverse: true });
+    await row().waitForDisplayed();
+    assert.equal(await $('.settings-head h3').getText(), 'Providers');
+    await row().$('.provider-summary').click();
+    await page().waitForDisplayed();
+    await $('[aria-label="Back to Providers"]').click();
+    await page().waitForExist({ reverse: true });
+    await row().waitForDisplayed();
     const help = $('.provider-help-link');
     assert.ok(
-      await browser.execute((link) => {
-        const color = window.getComputedStyle(link).color;
-        return (
-          color === window.getComputedStyle(document.querySelector('.provider-name')).color &&
-          [...link.querySelectorAll('svg')].every((icon) => window.getComputedStyle(icon).color === color)
-        );
-      }, await help),
+      await browser.execute(
+        (link) => {
+          const color = window.getComputedStyle(link).color;
+          return (
+            color === window.getComputedStyle(document.querySelector('.provider-name')).color &&
+            [...link.querySelectorAll('svg')].every(
+              (icon) => window.getComputedStyle(icon).color === color,
+            )
+          );
+        },
+        await help,
+      ),
     );
     await browser.saveScreenshot('test-results/provider-help.png');
     await $('.settings-footer').$('button=Done').click();
@@ -361,7 +355,9 @@ describe('Settings persistence', () => {
           family,
           current,
           selected: await $('[aria-label="Editor font"]').getValue(),
-          saved: await browser.execute(() => window.localStorage.getItem('river-pilot-editor-font')),
+          saved: await browser.execute(() =>
+            window.localStorage.getItem('river-pilot-editor-font'),
+          ),
         }),
       );
       return true;

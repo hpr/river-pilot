@@ -43,8 +43,8 @@ what changed, and point them to Settings → Keyboard for anything rejected.
 - `move_thread_up` (app): Move thread up. Default `mod+shift+arrowup`.
 - `move_thread_down` (app): Move thread down. Default `mod+shift+arrowdown`.
 - `toggle_unread` (app): Mark thread as unread or read. Default `mod+u`.
-- `navigate_back` (app): Go back. Default `mod+[`.
-- `navigate_forward` (app): Go forward. Default `mod+]`.
+- `navigate_back` (app): Go back. Default `mod+[`. While it has that default, a window on Windows or Linux also takes `alt+arrowleft`, unless another action has it: to give it to one, bind that action and leave this one alone.
+- `navigate_forward` (app): Go forward. Default `mod+]`, and `alt+arrowright` as above.
 - `model_palette` (app): Model picker. Default `mod+/`.
 - `cycle_effort` (app): Cycle reasoning effort. Default `mod+.`.
 - `cycle_context` (app): Cycle context length. Default `mod+'`.

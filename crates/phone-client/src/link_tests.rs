@@ -686,3 +686,33 @@ fn seeded_fuzz_pairing_link_parser_never_panics_or_leaks_codes() {
         }
     }
 }
+
+/// The path of a relay's address in a link is a pass: it is dialled, and never
+/// shown or logged.
+#[test]
+fn a_pass_is_dialled_but_never_shown() {
+    let relay = "https://us.relay.example.com/pass/0123abcd/";
+    let node = SecretKey::generate().public();
+    let link = format!(
+        "river-pilot://pair?v=2&node={node}&relay=https%3A%2F%2Fus.relay.example.com%2Fpass%2F0123abcd%2F&code=c&host=h&name=n"
+    );
+    let link = parse_pairing_link(&link).unwrap();
+    let shown = format!("{link:?}");
+    assert!(shown.contains("https://us.relay.example.com/\""), "{shown}");
+    assert!(!shown.contains("0123abcd"), "{shown}");
+    let PairingLink::V2 { daemon, .. } = link else {
+        panic!("not a version 2 link");
+    };
+    assert_eq!(daemon.relays, [relay]);
+    assert_eq!(daemon.check().unwrap().relays[0].as_str(), relay);
+    // As Settings and a support report show the way to the computer.
+    let path = river_pilot_net::PathKind::Relay(relay.parse().unwrap());
+    let shown = crate::PathInfo::of(Some(&path)).remote;
+    assert_eq!(shown, "https://us.relay.example.com/");
+    assert_eq!(crate::without_pass("data:,0123abcd"), "<unreadable>");
+    // Nor is it in the error for an address that cannot be dialled.
+    let mut twice = daemon;
+    twice.relays.push(relay.trim_end_matches('/').into());
+    let refused = twice.check().err().unwrap().to_string();
+    assert_eq!(refused, "invalid input: a relay is listed twice");
+}

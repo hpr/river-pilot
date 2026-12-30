@@ -4,7 +4,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
@@ -615,6 +617,17 @@ class ThreadStore(
 
     /** The Send now, Delete or edit in flight for each queued message, by the message's id. */
     val queuedChanges: StateFlow<Map<String, QueuedChange>> = queuedChangesFlow
+
+    private data class CachedModels(val list: ModelList, val fetchedAtMs: Long)
+
+    private val modelsCache = HashMap<String, CachedModels>()
+    private val modelsInFlight = HashMap<String, Deferred<ModelList?>>()
+    private val recentChosenModels = HashMap<String, List<String>>()
+    private val modelChangesFlow = MutableStateFlow<Map<ThreadKey, ModelChangeState>>(emptyMap())
+    private val threadEventEpochs = HashMap<ThreadKey, Long>()
+
+    /** Pending or recently refused `set_model` requests per thread. */
+    val modelChanges: StateFlow<Map<ThreadKey, ModelChangeState>> = modelChangesFlow
     val dashboardRevision: StateFlow<Int> = revisionFlow
     /** Invoked on the store's dispatcher whenever a host finishes loading a live snapshot. */
     var onHostSynced: ((String) -> Unit)? = null
@@ -650,6 +663,7 @@ class ThreadStore(
     private val confirmedQueuesFlow = MutableStateFlow(ConfirmedQueues())
     val confirmedQueues: StateFlow<ConfirmedQueues> = confirmedQueuesFlow
     private val deletedThreads get() = confirmedQueuesFlow.value.deletedThreads
+    private val startedThreads = HashMap<ThreadKey, Int>()
 
     private val cutFailuresFlow = MutableStateFlow<Set<String>>(emptySet())
 
@@ -802,12 +816,18 @@ class ThreadStore(
             needsReads.remove(id)
             needsStale.remove(id)
             changedSidebars.remove(id)
+            modelsCache.remove(id)
+            modelsInFlight.remove(id)?.cancel()
+            recentChosenModels.remove(id)
             confirmedQueuesFlow.value = confirmedQueuesFlow.value.disconnected(id)
         }
+        modelChangesFlow.value = modelChangesFlow.value.filterKeys { it.host !in ids }
+        threadEventEpochs.keys.removeAll { it.host in ids }
         needsLoadingFlow.value -= ids
         needsCurrentFlow.value -= ids
         needsFlow.value = needsFlow.value.filterKeys { it !in ids }
         hostsFlow.value = hostsFlow.value.filterNot { it.id in ids }
+        startedThreads.keys.removeAll { it.host in ids }
         for (key in loads.keys.toList()) if (key.host in ids) cancelTranscriptLoad(key)
         for (key in activeTranscripts.toList()) if (key.host in ids) activeTranscripts.remove(key)
         for (key in transcriptsFlow.value.keys.toList()) {
@@ -1069,6 +1089,9 @@ class ThreadStore(
 
     fun isDeleted(thread: String): Boolean = thread in deletedThreads
 
+    fun isPendingStart(key: ThreadKey): Boolean =
+        startedThreads[key]?.let { it == host(key.host)?.syncGeneration } == true
+
     internal fun apply(update: RelayUpdate) {
         when (update) {
             is RelayUpdate.State -> {
@@ -1082,6 +1105,7 @@ class ThreadStore(
                     hostsFlow.value =
                         hostsFlow.value.map { if (it.online) it.copy(online = false, lastSeen = at, syncing = false) else it }
                     syncs.clear()
+                    modelsInFlight.clear()
                     hubCopies.values.forEach { it.job?.cancel() }
                     hubCopies.clear()
                     confirmedQueuesFlow.value = confirmedQueuesFlow.value.disconnected()
@@ -1121,6 +1145,7 @@ class ThreadStore(
                 }
                 for (id in lost) {
                     syncs.remove(id)
+                    modelsInFlight.remove(id)
                     confirmedQueuesFlow.value = confirmedQueuesFlow.value.disconnected(id)
                     needsCurrentFlow.value -= id
                     for (key in loads.keys.toList()) if (key.host == id) cancelTranscriptLoad(key)
@@ -1204,6 +1229,10 @@ class ThreadStore(
             confirmedQueuesFlow.value = confirmedQueuesFlow.value.event(id, runtime, host(id)?.snapshot)
         }
         val key = ThreadKey(id, runtime.threadId)
+        if (runtime.thread != null) {
+            startedThreads.remove(key)
+            threadEventEpochs[key] = (threadEventEpochs[key] ?: 0L) + 1L
+        }
         if (setupCleared) {
             flushTranscriptBatch()
             reloadTranscript(key)
@@ -1226,6 +1255,9 @@ class ThreadStore(
 
     private fun deleteThread(id: String) {
         if (id in deletedThreads) return
+        startedThreads.keys.removeAll { it.thread == id }
+        modelChangesFlow.value = modelChangesFlow.value.filterKeys { it.thread != id }
+        threadEventEpochs.keys.removeAll { it.thread == id }
         flushTranscriptBatch()
         confirmedQueuesFlow.value = confirmedQueuesFlow.value.deleted(id)
         val deletion = tombstone(id)
@@ -1486,6 +1518,8 @@ class ThreadStore(
                 savedOrder = if (saved.isNullOrEmpty() || live == null) saved else host.placeRows(saved, snapshot),
             )
         }
+        val generation = host(id)?.syncGeneration
+        startedThreads.entries.removeAll { (key, gen) -> key.host == id && gen != generation }
     }
 
     private fun sync(id: String) {
@@ -1511,6 +1545,7 @@ class ThreadStore(
                 val caps = decoded.capabilities
                 if (caps?.commands == false && caps.newThreads == false && caps.questionBatches == false) {
                     syncs.remove(id)
+                    modelsInFlight.remove(id)
                     for (key in loads.keys.toList()) if (key.host == id) cancelTranscriptLoad(key)
                     val copy = HubCopy()
                     hubCopies[id] = copy
@@ -1530,6 +1565,7 @@ class ThreadStore(
                 confirmedQueuesFlow.value = confirmedQueuesFlow.value.snapshot(id, queues, snapshot, entry.buffered)
                 entry.buffered.clear()
                 installSnapshot(id, snapshot, live = entry)
+                reconcileUnconfirmedModelChanges(id, snapshot)
                 try {
                     onHostSynced?.invoke(id)
                 } catch (cancelled: CancellationException) {
@@ -1694,7 +1730,13 @@ class ThreadStore(
         val options = start.options
         check(options.model == null && options.effort == null && options.contextWindow == null || capabilities.modelSettings == true)
         relay.callOn(host, start.call, start.args(), on = sync.connection)
-        return ThreadKey(host, start.id)
+        val key = ThreadKey(host, start.id)
+        host(host)?.let { owner ->
+            if (owner.thread(start.id) == null && !isDeleted(start.id)) {
+                startedThreads[key] = owner.syncGeneration
+            }
+        }
+        return key
     }
 
     /** Runs `action` on the host; a failure is also kept in `error`. */
@@ -1706,6 +1748,9 @@ class ThreadStore(
         if (action is Action.SetTitle && (readySync(host) == null || host(host)?.canRenameThread(action.threadId) != true)) {
             throw StoreError.HostNotReady()
         }
+        if (action is Action.Resume && isModelChangePending(ThreadKey(host, action.threadId))) throw StoreError.HostNotReady()
+        // Letting go of an edited message can start a turn with it.
+        if (action is Action.EditQueued && !action.editing) awaitModelSaved(ThreadKey(host, action.threadId))
         try {
             if (action is Action.MoveWarp || action is Action.UpdateWarp) {
                 if (syncs[host]?.ready != true) throw StoreError.HostNotReady()
@@ -1775,6 +1820,8 @@ class ThreadStore(
         id: String,
         answers: Map<String, Answer>,
     ) {
+        if (syncs[host]?.ready != true) throw StoreError.HostNotReady()
+        awaitModelSaved(ThreadKey(host, threadId))
         if (syncs[host]?.ready != true) throw StoreError.HostNotReady()
         val batch = host(host)?.questionBatches == true
         call(host, "answer_question", buildJsonObject {
@@ -1901,6 +1948,7 @@ class ThreadStore(
     fun canQueueAfterTurn(key: ThreadKey): Boolean = host(key.host)?.snapshot?.capabilities?.queueAfterTurn == true
 
     fun retryPending(key: ThreadKey, id: String): Job? {
+        if (isModelChangePending(key)) return null
         val current = pendingFlow.value[key].orEmpty()
         val send = current.firstOrNull { it.id == id && it.error != null } ?: return null
         // Retry is the user's word again: a message that was to join the turn is sent once more.
@@ -1952,6 +2000,7 @@ class ThreadStore(
         change: QueuedChange,
     ): Job? {
         if (message.id in queuedChangesFlow.value) return null
+        if (change == QueuedChange.Sending && isModelChangePending(ThreadKey(host, message.threadId))) return null
         val action =
             when (change) {
                 QueuedChange.Sending -> Action.SendQueued(message.threadId, message.id)
@@ -2058,12 +2107,217 @@ class ThreadStore(
         return job
     }
 
-    /** The host's model catalog, with each model's efforts and context windows. */
+    /** Returns the last fetched model catalog for [host], if any, without starting a network call. */
+    fun cachedModels(host: String): ModelList? = modelsCache[host]?.list
+
+    /** Remembers a model chosen on this phone so it leads Recent on the next open. */
+    fun recordChosenModel(host: String, modelId: String) {
+        val clean = modelId.trim()
+        if (clean.isEmpty()) return
+        val prior = recentChosenModels[host].orEmpty()
+        recentChosenModels[host] = (listOf(clean) + prior.filterNot { it == clean }).take(RECENT_MODELS_LIMIT)
+    }
+
+    /** Recently used model IDs on [host]: models chosen on this phone first, then threads by `lastUsedAt`. */
+    fun recentModels(host: String): List<String> {
+        val chosen = recentChosenModels[host].orEmpty()
+        val fromThreads =
+            host(host)?.snapshot?.threads.orEmpty()
+                .filter { it.model.isNotBlank() && !it.lastUsedAt.isNullOrBlank() }
+                .sortedByDescending { it.lastUsedAt }
+                .map { it.model }
+        return (chosen + fromThreads).distinct()
+    }
+
+    /**
+     * The host's model catalog, with each model's efforts and context windows. Reuses a copy
+     * fetched in the last minute, and concurrent callers share one fetch per host. Losing the
+     * host drops its fetch, so an answer from before is never used afterwards.
+     */
     suspend fun models(host: String): ModelList {
         if (syncs[host]?.ready != true) throw StoreError.HostNotReady()
         check(host(host)?.snapshot?.capabilities?.modelSettings == true) { "Update River Pilot on this computer to change a thread's model." }
-        val result = relay.call(host, "models")
-        return withContext(work) { result.decode<ModelList>() }
+        modelsCache[host]?.takeIf { now() - it.fetchedAtMs < MODELS_CACHE_TTL_MS }?.let { return it.list }
+        modelsInFlight[host]?.takeIf { it.isActive }?.let { return it.await() ?: throw StoreError.HostNotReady() }
+        val request =
+            scope.async(start = CoroutineStart.LAZY) {
+                val result = relay.call(host, "models")
+                val decoded = withContext(work) { result.decode<ModelList>() }
+                decoded.takeIf { modelsInFlight[host] === coroutineContext[Job] }?.also { modelsCache[host] = CachedModels(it, now()) }
+            }
+        modelsInFlight[host] = request
+        request.invokeOnCompletion {
+            if (modelsInFlight[host] === request) modelsInFlight.remove(host)
+        }
+        return request.await() ?: throw StoreError.HostNotReady()
+    }
+
+    /** Returns the latest `set_model` status for [key], if any. */
+    fun modelChange(key: ThreadKey): ModelChangeState? = modelChangesFlow.value[key]
+
+    /** Whether a `set_model` request for [key] is still awaiting host confirmation. */
+    fun isModelChangePending(key: ThreadKey): Boolean = modelChangesFlow.value[key]?.isPending == true
+
+    /**
+     * Waits while a `set_model` for [key] is on its way. The host handles calls at once, so one that
+     * can start a turn, sent beside it, could start that turn on the model being replaced. Fails when
+     * the connection was lost first: whether the change was saved is not known then.
+     */
+    internal suspend fun awaitModelSaved(key: ThreadKey) {
+        modelChangesFlow.first { it[key] !is ModelChangeState.Saving }
+        if (isModelChangePending(key)) throw StoreError.HostNotReady()
+    }
+
+    /** Observes the latest `set_model` status for [key] without waking unrelated threads. */
+    fun observeModelChange(key: ThreadKey): Flow<ModelChangeState?> =
+        modelChangesFlow.map { it[key] }.distinctUntilChanged()
+
+    /**
+     * Sends `set_model` to [host] on the store's own scope and reflects [settings] optimistically
+     * until the host confirms or refuses it, matching iOS's `ThreadStore.setModel`.
+     */
+    fun setModel(host: String, threadId: String, settings: ModelSettings): Job {
+        val key = ThreadKey(host, threadId)
+        val id = UUID.randomUUID().toString()
+        val hostState = host(host)
+        if (syncs[host]?.ready != true || hostState == null) {
+            modelChangesFlow.value += key to ModelChangeState.Refused(id, "Not connected. Kept the thread’s current settings.")
+            return Job().apply { complete() }
+        }
+        if (hostState.snapshot?.capabilities?.modelSettings != true) {
+            modelChangesFlow.value += key to ModelChangeState.Refused(id, "Update River Pilot on this computer to change a thread's model.")
+            return Job().apply { complete() }
+        }
+        if (!hostState.hasRow(threadId)) {
+            modelChangesFlow.value += key to ModelChangeState.Refused(id, "This thread’s model settings are no longer available.")
+            return Job().apply { complete() }
+        }
+        val startEpoch = threadEventEpochs[key] ?: 0L
+        val startSyncGeneration = hostState.syncGeneration
+        modelChangesFlow.value += key to ModelChangeState.Saving(id, settings)
+        val action = Action.SetModel(threadId, settings.model, settings.effort, settings.contextWindow)
+        return scope.launch {
+            try {
+                val result = relay.call(host, "act", buildJsonObject { put("action", action.json) })
+                // Decode before checking state/epoch so a thread event arriving during decoding is never overwritten.
+                val updated =
+                    try {
+                        withContext(work) { result.decode<RiverPilotThread>() }
+                            .takeIf { it.id == threadId }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                val current = modelChangesFlow.value[key]
+                if (current !is ModelChangeState.Saving || current.id != id) return@launch
+                if ((threadEventEpochs[key] ?: 0L) == startEpoch && host(host)?.syncGeneration == startSyncGeneration) {
+                    update(host) { state ->
+                        val snapshot = state.snapshot ?: return@update state
+                        val idx = snapshot.threads.indexOfFirst { it.id == threadId }
+                        if (idx < 0) return@update state
+                        val row = snapshot.threads[idx]
+                        val nextRow =
+                            if (updated != null) {
+                                row.copy(
+                                    model = updated.model,
+                                    effort = updated.effort,
+                                    window = updated.window,
+                                    contextWindow = updated.contextWindow,
+                                )
+                            } else {
+                                row.copy(
+                                    model = settings.model,
+                                    effort = settings.effort,
+                                    window = null,
+                                    contextWindow = settings.contextWindow,
+                                )
+                            }
+                        val nextThreads = snapshot.threads.toMutableList().also { it[idx] = nextRow }
+                        state.copy(snapshot = snapshot.copy(threads = nextThreads))
+                    }
+                }
+                recordChosenModel(host, updated?.model ?: settings.model)
+                val latest = modelChangesFlow.value[key]
+                if (latest is ModelChangeState.Saving && latest.id == id) {
+                    modelChangesFlow.value -= key
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error.value = failure.message
+                val current = modelChangesFlow.value[key]
+                if (current is ModelChangeState.Saving && current.id == id) {
+                    val next =
+                        when (failure) {
+                            is RelayError.ConnectionLost -> {
+                                resync(host)
+                                ModelChangeState.Unconfirmed(id, current.requested)
+                            }
+                            is RelayError.Closed -> ModelChangeState.Unconfirmed(id, current.requested)
+                            is RelayError.HostError ->
+                                if (failure.hostMessage.isNotBlank()) ModelChangeState.Refused(id, "Change refused: ${failure.hostMessage}")
+                                else ModelChangeState.Refused(id, "The computer did not save that change. Kept the thread’s current settings.")
+                            is RelayError.NotConnected ->
+                                ModelChangeState.Refused(id, "Not connected. Kept the thread’s current settings.")
+                            else ->
+                                ModelChangeState.Refused(id, "The computer did not save that change. Kept the thread’s current settings.")
+                        }
+                    modelChangesFlow.value += key to next
+                    if (next is ModelChangeState.Unconfirmed) expireUnconfirmed(key, next)
+                }
+            }
+        }
+    }
+
+    /**
+     * Gives up on a change its computer does not confirm in time, so the thread shows the settings last
+     * known and a computer that stays off does not hold back Resume stopped threads on the others.
+     */
+    private fun expireUnconfirmed(key: ThreadKey, change: ModelChangeState.Unconfirmed) {
+        scope.launch {
+            delay(UNCONFIRMED_MODEL_CHANGE_MS)
+            if (modelChangesFlow.value[key] == change) {
+                modelChangesFlow.value += key to ModelChangeState.Refused(
+                    change.id,
+                    "This computer did not confirm the model change. Check the model when it reconnects.",
+                )
+            }
+        }
+    }
+
+    /** Clears a refused model-change error notice for [key]. */
+    fun clearModelChangeNotice(key: ThreadKey) {
+        if (modelChangesFlow.value[key] is ModelChangeState.Refused) {
+            modelChangesFlow.value -= key
+        }
+    }
+
+    private fun reconcileUnconfirmedModelChanges(host: String, snapshot: Snapshot) {
+        val entries = modelChangesFlow.value.filterKeys { it.host == host }
+        if (entries.isEmpty()) return
+        var updated = modelChangesFlow.value
+        for ((key, state) in entries) {
+            if (state !is ModelChangeState.Unconfirmed) continue
+            val row = snapshot.threads.firstOrNull { it.id == key.thread }
+            if (row == null) {
+                updated = updated - key
+                continue
+            }
+            val applied =
+                row.model == state.requested.model &&
+                    (row.effort ?: "") == state.requested.effort &&
+                    row.chosenWindow == state.requested.contextWindow
+            updated =
+                if (applied) {
+                    recordChosenModel(host, row.model)
+                    updated - key
+                } else updated + (key to ModelChangeState.Refused(
+                    state.id,
+                    "Connection was lost before the computer confirmed. Kept the thread’s current settings.",
+                ))
+        }
+        if (updated !== modelChangesFlow.value) modelChangesFlow.value = updated
     }
 
     /**
@@ -2254,6 +2508,9 @@ class ThreadStore(
     ): ResumedAll = withTimeoutOrNull(perHostTimeoutMs) { sendResumeAll(host) } ?: throw StoreError.TimedOut()
 
     private suspend fun sendResumeAll(host: String): ResumedAll {
+        // It reaches the threads of linked computers too, even one this phone has just lost, so a change
+        // that is not confirmed holds it back as well. The caller's timeout ends the wait.
+        modelChangesFlow.first { changes -> changes.values.none { it.isPending } }
         val result = call(host, "act", buildJsonObject { put("action", Action.ResumeAll.json) })
         return withContext(work) { result.decode<ResumedAll>() }
     }
@@ -3126,10 +3383,15 @@ class ThreadStore(
         /** Per-computer deadline for Stop All / Resume fan-out so one hung route never blocks the rest. */
         const val STOP_ALL_PER_HOST_TIMEOUT_MS = 15_000L
 
+        /** How long a model change may stay unconfirmed after the connection it was sent on was lost. */
+        const val UNCONFIRMED_MODEL_CHANGE_MS = 60_000L
+
         private const val CACHE_COUNT_LIMIT = 8
         private const val PREFETCH_LIMIT = 4
         private const val CACHE_BYTE_LIMIT = 8 * 1024 * 1024
         private const val ANCHOR_PAGE_LIMIT = 20
+        private const val MODELS_CACHE_TTL_MS = 60_000L
+        private const val RECENT_MODELS_LIMIT = 12
         private const val UPDATE_BATCH_LIMIT = 32
         internal const val IDLE_CACHE_DEBOUNCE_MS = 500L
         internal const val STREAMING_CACHE_DEBOUNCE_MS = 2_500L

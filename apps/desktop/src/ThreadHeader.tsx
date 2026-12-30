@@ -6,6 +6,7 @@ import { applyContextEvent } from './ContextUsage';
 import { useDismiss } from './hooks';
 import { listen } from '@tauri-apps/api/event';
 import { workflow } from './api';
+import { applyReplyDelta, type ReplyDeltaWire } from './replyDelta';
 import { rowsStore, watchRows } from './rows';
 import { isLinkError } from './linkError';
 import { hostOf, hostOffline, useHostDirectory, type HostLink } from './hosts';
@@ -15,6 +16,14 @@ import type { RuntimeEvent, Thread, ThreadDetails } from './types';
 const LIVE_STATS = ['usage', 'context', 'compaction'];
 /** Event rows the stats are fetched again for; a compaction also for its count. */
 const REFETCH_STATS = (kind: string) => kind !== 'usage' && kind !== 'context';
+const DETAILS_TABLES = [
+  'prs',
+  'artifacts',
+  'milestones',
+  'journal',
+  'workspaces',
+  'requests',
+] as const;
 
 const NEWEST = { milestones: 'newest' };
 
@@ -23,6 +32,24 @@ export const DETAILS_CACHE_LIMIT = 64;
 
 /** Details fetched ahead of a visit, so the header and status bar render on the first frame. */
 const warmDetails = new Map<string, ThreadDetails>();
+/** Unmodified server replies and delta tokens, paired with `warmDetails` for `since` requests. */
+const detailsBase = new Map<string, { value: ThreadDetails; token?: string }>();
+/** Last successful details fetch start timestamp per thread, persisted across unmount/remount. */
+const detailsLastRefresh = new Map<string, number>();
+/** Monotonic dirty sequence per warm/in-flight thread; cleared only when a refresh started at/after it succeeds. */
+let dirtySequence = 0;
+const detailsDirtySeq = new Map<string, number>();
+/** Latest in-flight request generation per thread so cold unmounted loads still record row invalidations. */
+const detailsPending = new Map<string, number>();
+interface LiveStatState {
+  usageRevision: number;
+  contextRevision: number;
+  compactionRevision: number;
+  liveCompactions?: number;
+  early: RuntimeEvent[];
+}
+/** Per-thread live stat revisions and pre-first-load events, persisted across unmount/remount. */
+const liveStatRevisions = new Map<string, LiveStatState>();
 const detailErrors = new Map<string, string>();
 /** Per-thread monotonic request generation that survives release/reacquisition to reject stale replies. */
 const detailsGeneration = new Map<string, number>();
@@ -58,11 +85,17 @@ function lruPut<V>(
   evictInactiveLru(map, limit, onEvict);
 }
 
+function clearEvictedDetails(evicted: string) {
+  detailErrors.delete(evicted);
+  detailSnapshots.delete(evicted);
+  detailsBase.delete(evicted);
+  detailsLastRefresh.delete(evicted);
+  detailsDirtySeq.delete(evicted);
+  liveStatRevisions.delete(evicted);
+}
+
 function evictWarmExtras() {
-  evictInactiveLru(warmDetails, DETAILS_CACHE_LIMIT, (evicted) => {
-    detailErrors.delete(evicted);
-    detailSnapshots.delete(evicted);
-  });
+  evictInactiveLru(warmDetails, DETAILS_CACHE_LIMIT, clearEvictedDetails);
   evictInactiveLru(detailErrors, DETAILS_CACHE_LIMIT);
 }
 
@@ -116,6 +149,12 @@ export function resetWarmDetailsForTest() {
   activeDetails.clear();
   detailSubscribers.clear();
   warmDetails.clear();
+  detailsBase.clear();
+  detailsLastRefresh.clear();
+  detailsDirtySeq.clear();
+  detailsPending.clear();
+  liveStatRevisions.clear();
+  dirtySequence = 0;
   detailErrors.clear();
   detailSnapshots.clear();
   detailsGeneration.clear();
@@ -132,9 +171,82 @@ interface ActiveDetails {
 
 const activeDetails = new Map<string, ActiveDetails>();
 
+function markDetailsDirty(id: string) {
+  detailsDirtySeq.set(id, ++dirtySequence);
+}
+
+function isTrackedDetails(id: string) {
+  return warmDetails.has(id) || detailsPending.has(id) || activeDetails.has(id);
+}
+
+function liveStatsOf(id: string): LiveStatState {
+  let state = liveStatRevisions.get(id);
+  if (!state) {
+    state = { usageRevision: 0, contextRevision: 0, compactionRevision: 0, early: [] };
+    liveStatRevisions.set(id, state);
+  }
+  return state;
+}
+
+function applyLiveStatEvent(id: string, payload: RuntimeEvent) {
+  const state = liveStatsOf(id);
+  if (payload.kind !== 'context') state.usageRevision += 1;
+  if (payload.kind !== 'usage') state.contextRevision += 1;
+  if (payload.compactions !== undefined) {
+    state.compactionRevision += 1;
+    state.liveCompactions = payload.compactions;
+  }
+  const current = warmDetails.get(id);
+  if (current) {
+    warmDetails.set(id, { ...current, stats: applyContextEvent(current.stats, payload) });
+    notifyDetails(id);
+  } else {
+    state.early.push(payload);
+  }
+}
+
+// Keep every warm, active, or cold-in-flight thread aware of row changes and
+// live stat events so unmounting before a deferred refresh fires or while a
+// fetch is in flight never loses invalidations or newer live usage/context
+// updates across remounts.
+rowsStore.onChanges((changes) => {
+  if (warmDetails.size === 0 && detailsPending.size === 0 && activeDetails.size === 0) return;
+  if (changes.everything) {
+    for (const id of warmDetails.keys()) markDetailsDirty(id);
+    for (const id of detailsPending.keys()) markDetailsDirty(id);
+    for (const id of activeDetails.keys()) markDetailsDirty(id);
+    return;
+  }
+  for (const table of DETAILS_TABLES) {
+    const threads = changes.touched.get(table);
+    if (!threads) continue;
+    for (const id of threads) {
+      if (isTrackedDetails(id)) markDetailsDirty(id);
+    }
+  }
+  for (const event of changes.events) {
+    const id = event.threadId;
+    if (!isTrackedDetails(id)) continue;
+    const kind = String(event.body.kind);
+    if (LIVE_STATS.includes(kind)) {
+      applyLiveStatEvent(id, event.body as unknown as RuntimeEvent);
+    }
+    if (REFETCH_STATS(kind)) markDetailsDirty(id);
+  }
+});
+
 /** Refetches `id`'s details now, past `DETAILS_FLOOR_MS`: the user's own action changed them. */
 export function refreshDetailsNow(id: string) {
-  activeDetails.get(id)?.refreshNow();
+  const active = activeDetails.get(id);
+  if (active) {
+    active.refreshNow();
+    return;
+  }
+  // Supersede any in-flight pre-action reply so it cannot re-stamp the floor.
+  detailsGeneration.set(id, (detailsGeneration.get(id) ?? 0) + 1);
+  detailsPending.delete(id);
+  detailsLastRefresh.delete(id);
+  markDetailsDirty(id);
 }
 
 function acquireDetails(id: string): () => void {
@@ -145,70 +257,110 @@ function acquireDetails(id: string): () => void {
     return () => releaseDetails(id, existing);
   }
   touchWarmDetails(id);
+  const now = Date.now();
+  const cached = warmDetails.get(id);
+  const previousRefresh = detailsLastRefresh.get(id) ?? 0;
+  const withinFloor =
+    cached !== undefined &&
+    !cached.ownerOffline &&
+    !detailErrors.has(id) &&
+    previousRefresh > 0 &&
+    now >= previousRefresh &&
+    now - previousRefresh < DETAILS_FLOOR_MS;
   let active = true;
   let request = 0;
-  let usageRevision = 0;
-  let contextRevision = 0;
-  let compactionRevision = 0;
-  let liveCompactions: number | undefined;
-  let replica: ThreadDetails | undefined;
-  let loaded = false;
-  let early: RuntimeEvent[] = [];
+  let replica: ThreadDetails | undefined = cached?.ownerOffline ? cached : undefined;
   const putWarm = (value: ThreadDetails) => {
-    lruPut(warmDetails, id, value, DETAILS_CACHE_LIMIT, (evicted) => {
-      detailErrors.delete(evicted);
-      detailSnapshots.delete(evicted);
-    });
+    lruPut(warmDetails, id, value, DETAILS_CACHE_LIMIT, clearEvictedDetails);
   };
-  const refresh = () => {
+  const refresh = (startedAt: number) => {
     const requested = ++request;
     const generation = (detailsGeneration.get(id) ?? 0) + 1;
     detailsGeneration.set(id, generation);
-    early = [];
-    const usageAtRequest = usageRevision;
-    const contextAtRequest = contextRevision;
-    const compactionAtRequest = compactionRevision;
-    return workflow<ThreadDetails>(id, 'details', NEWEST).then(
-      (d) => {
-        // Drop any reply superseded by a newer request, even across release/reacquisition.
-        if (detailsGeneration.get(id) !== generation) return;
-        if (!active || requested !== request) {
-          putWarm(d);
-          return;
-        }
-        replica = d.ownerOffline ? d : undefined;
-        if (compactionRevision !== compactionAtRequest) d.stats.compactions = liveCompactions;
-        const missed = early;
-        const current = warmDetails.get(id);
-        const next: ThreadDetails = current
-          ? {
-              ...d,
-              stats: {
-                ...d.stats,
-                usage: usageRevision === usageAtRequest ? d.stats.usage : current.stats.usage,
-                context:
-                  contextRevision === contextAtRequest ? d.stats.context : current.stats.context,
-              },
-            }
-          : { ...d, stats: missed.reduce(applyContextEvent, d.stats) };
-        putWarm(next);
-        loaded = true;
-        early = [];
-        detailErrors.delete(id);
-        notifyDetails(id);
-      },
-      (e) => {
-        if (detailsGeneration.get(id) !== generation) return;
-        // A dead link keeps whatever details are on screen; the chip
-        // says the host is away and the resync refreshes them.
-        if (active && requested === request && !isLinkError(e)) {
-          lruPut(detailErrors, id, String(e));
+    detailsPending.set(id, generation);
+    const liveState = liveStatsOf(id);
+    liveState.early = [];
+    const usageAtRequest = liveState.usageRevision;
+    const contextAtRequest = liveState.contextRevision;
+    const compactionAtRequest = liveState.compactionRevision;
+    const dirtyAtRequest = detailsDirtySeq.get(id) ?? 0;
+    const prevBase = detailsBase.get(id);
+    const input =
+      prevBase?.token && !prevBase.value.ownerOffline
+        ? { ...NEWEST, since: prevBase.token }
+        : NEWEST;
+    const applyWire = async (wire: ReplyDeltaWire<ThreadDetails>) => {
+      const decoded = applyReplyDelta(prevBase?.value, wire);
+      if (decoded) {
+        const unchangedDelta =
+          wire.delta === true &&
+          prevBase !== undefined &&
+          Object.keys(wire.changes ?? {}).every((k) => k === 'localTime');
+        return { decoded, unchangedDelta };
+      }
+      const whole = await workflow<ReplyDeltaWire<ThreadDetails>>(id, 'details', NEWEST);
+      const full = applyReplyDelta(undefined, whole);
+      if (!full) throw new Error('details returned a delta without a base');
+      return { decoded: full, unchangedDelta: false };
+    };
+    return workflow<ReplyDeltaWire<ThreadDetails>>(id, 'details', input)
+      .then(applyWire)
+      .then(
+        ({ decoded, unchangedDelta }) => {
+          // Drop any reply superseded by a newer request, even across release/reacquisition.
+          if (detailsGeneration.get(id) !== generation) return;
+          const d = decoded.value;
+          detailsBase.set(id, { value: d, token: decoded.token });
+          detailsLastRefresh.set(id, startedAt);
+          if ((detailsDirtySeq.get(id) ?? 0) === dirtyAtRequest) detailsDirtySeq.delete(id);
+          if (active && requested === request) {
+            replica = d.ownerOffline ? d : undefined;
+          }
+          const current = warmDetails.get(id);
+          if (unchangedDelta && current) {
+            liveState.early = [];
+            if (detailErrors.delete(id)) notifyDetails(id);
+            return;
+          }
+          const missed = liveState.early;
+          const dStats =
+            liveState.compactionRevision !== compactionAtRequest
+              ? { ...d.stats, compactions: liveState.liveCompactions }
+              : d.stats;
+          const next: ThreadDetails = current
+            ? {
+                ...d,
+                stats: {
+                  ...dStats,
+                  usage:
+                    liveState.usageRevision === usageAtRequest ? dStats.usage : current.stats.usage,
+                  context:
+                    liveState.contextRevision === contextAtRequest
+                      ? dStats.context
+                      : current.stats.context,
+                },
+              }
+            : { ...d, stats: missed.reduce(applyContextEvent, dStats) };
+          liveState.early = [];
+          putWarm(next);
+          detailErrors.delete(id);
           notifyDetails(id);
-        }
-      },
-    );
+        },
+        (e) => {
+          if (detailsGeneration.get(id) !== generation) return;
+          // A dead link keeps whatever details are on screen; the chip
+          // says the host is away and the resync refreshes them.
+          if (active && requested === request && !isLinkError(e)) {
+            lruPut(detailErrors, id, String(e));
+            notifyDetails(id);
+          }
+        },
+      )
+      .finally(() => {
+        if (detailsPending.get(id) === generation) detailsPending.delete(id);
+      });
   };
-  let lastRefresh = 0;
+  let lastRefresh = withinFloor ? previousRefresh : 0;
   let soon: ReturnType<typeof setTimeout> | undefined;
   let inFlight = false;
   let wanted = false;
@@ -216,9 +368,10 @@ function acquireDetails(id: string): () => void {
   const run = () => {
     clearTimeout(soon);
     soon = undefined;
-    lastRefresh = Date.now();
+    const startedAt = Date.now();
+    lastRefresh = startedAt;
     inFlight = true;
-    void refresh().finally(() => {
+    void refresh(startedAt).finally(() => {
       inFlight = false;
       if (wanted && active) {
         wanted = false;
@@ -244,43 +397,23 @@ function acquireDetails(id: string): () => void {
     if (soon) return;
     soon = setTimeout(run, Math.max(0, lastRefresh + DETAILS_FLOOR_MS - Date.now()));
   };
-  const live = (payload: RuntimeEvent) => {
-    if (!active) return;
-    if (payload.kind !== 'context') usageRevision++;
-    if (payload.kind !== 'usage') contextRevision++;
-    if (payload.compactions !== undefined) {
-      compactionRevision++;
-      liveCompactions = payload.compactions;
-    }
-    if (!loaded) early.push(payload);
-    const current = warmDetails.get(id);
-    if (current) {
-      putWarm({ ...current, stats: applyContextEvent(current.stats, payload) });
-      notifyDetails(id);
-    }
-  };
-  run();
+  if (withinFloor) {
+    if (detailsDirtySeq.has(id)) refreshSoon();
+  } else {
+    run();
+  }
   // Usage, context and compaction rows apply to the stats as they arrive;
   // every other event row, and a compaction for its count, refetches them.
-  const stopDetails = watchRows(
-    ['prs', 'artifacts', 'milestones', 'journal', 'workspaces', 'requests'],
-    id,
-    refreshSoon,
-    ({ events }) =>
-      events.some(({ threadId, body }) => threadId === id && REFETCH_STATS(String(body.kind))),
+  const stopDetails = watchRows(DETAILS_TABLES, id, refreshSoon, ({ events }) =>
+    events.some(({ threadId, body }) => threadId === id && REFETCH_STATS(String(body.kind))),
   );
-  const stopRows = rowsStore.onChanges(({ events }) => {
-    for (const event of events)
-      if (event.threadId === id && LIVE_STATS.includes(String(event.body.kind)))
-        live(event.body as unknown as RuntimeEvent);
-  });
   // Another host's latency sample can't restore an offline owner. Once the
   // link returns, keep retrying until the owner itself answers.
   const hosts = listen<{ hosts: HostLink[] }>('river-pilot-hosts', ({ payload }) => {
     if (!active || !replica) return;
     const owner = replica.thread.host;
     if (owner && payload.hosts.some((link) => link.id === owner && hostOffline(link))) return;
-    void refresh();
+    void refresh(Date.now());
   });
   const entry: ActiveDetails = {
     refs: 1,
@@ -288,8 +421,9 @@ function acquireDetails(id: string): () => void {
     stop: () => {
       active = false;
       clearTimeout(soon);
+      if (wanted) markDetailsDirty(id);
+      if (urgent) detailsLastRefresh.delete(id);
       stopDetails();
-      stopRows();
       void hosts.then((stop) => stop());
     },
   };

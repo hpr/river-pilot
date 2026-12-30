@@ -326,7 +326,8 @@ const PREVIEW_WORLD_SCRIPT_TEMPLATE: &str = r#"(() => {
       !event.altKey &&
       !event.shiftKey
     ) {
-      send({ kind: 'escape', session });
+      const { isComposing: composing, keyCode: key_code } = event;
+      send({ kind: 'escape', session, composing, key_code });
     }
   }, false);
 
@@ -922,27 +923,6 @@ const PREVIEW_WORLD_SCRIPT_TEMPLATE: &str = r#"(() => {
     send({ kind: 'find', session, id, count: len, current: findCurrent, more: findMore });
   };
 
-  const hashes = [location.hash];
-  let hashPos = 0;
-  let lastHistoryLength = history.length;
-  addListener.call(window, 'hashchange', () => {
-    const next = location.hash;
-    const len = history.length;
-    const grew = len > lastHistoryLength;
-    lastHistoryLength = len;
-    if (!grew && hashPos > 0 && hashes[hashPos - 1] === next) {
-      hashPos -= 1;
-      send({ kind: 'history', session, delta: -1, pos: hashPos });
-    } else if (!grew && hashPos + 1 < hashes.length && hashes[hashPos + 1] === next) {
-      hashPos += 1;
-      send({ kind: 'history', session, delta: 1, pos: hashPos });
-    } else {
-      hashes.splice(hashPos + 1);
-      hashes.push(next);
-      hashPos = hashes.length - 1;
-    }
-  }, false);
-
   // The page's own scroll, as `keptScroll.ts` keeps it for a document outside a frame:
   // the window sends back the position kept, and hears of each one the user scrolls to.
   let scrollTarget = null;
@@ -1029,20 +1009,18 @@ pub enum PreviewBridgeEvent {
         session: String,
         top: u32,
     },
-    History {
-        session: String,
-        delta: i8,
-        pos: u32,
-    },
     /// A trusted pointer or key press in the page, at `at` (milliseconds since
     /// the epoch, as the isolated world's clock read it).
     Interact {
         session: String,
         at: u64,
     },
-    /// A trusted unhandled Escape key pressed inside the preview frame.
+    /// A trusted unhandled Escape key pressed inside the preview frame, with what
+    /// tells the window an input method's own press from the user's.
     Escape {
         session: String,
+        composing: bool,
+        key_code: u32,
     },
     /// A trusted two-finger sideways swipe over the frame, for the window's own
     /// Back (`back`) or Forward.
@@ -2119,23 +2097,20 @@ fn parse_bridge_message(raw: &str, previews: &PagePreviews) -> Option<PreviewBri
         PreviewBridgeEvent::Scroll { session, top } => previews
             .contains(&session)
             .then_some(PreviewBridgeEvent::Scroll { session, top }),
-        PreviewBridgeEvent::History {
-            session,
-            delta,
-            pos,
-        } => (previews.contains(&session) && matches!(delta, -1 | 1)).then_some(
-            PreviewBridgeEvent::History {
-                session,
-                delta,
-                pos,
-            },
-        ),
         PreviewBridgeEvent::Interact { session, at } => previews
             .contains(&session)
             .then_some(PreviewBridgeEvent::Interact { session, at }),
-        PreviewBridgeEvent::Escape { session } => previews
+        PreviewBridgeEvent::Escape {
+            session,
+            composing,
+            key_code,
+        } => previews
             .contains(&session)
-            .then_some(PreviewBridgeEvent::Escape { session }),
+            .then_some(PreviewBridgeEvent::Escape {
+                session,
+                composing,
+                key_code,
+            }),
         PreviewBridgeEvent::Swipe { session, back } => previews
             .contains(&session)
             .then_some(PreviewBridgeEvent::Swipe { session, back }),
@@ -3181,16 +3156,20 @@ mod tests {
         );
         assert_eq!(
             parse_bridge_message(
-                &serde_json::json!({"kind":"escape","session":opened.session}).to_string(),
+                &serde_json::json!({"kind":"escape","session":opened.session,"composing":true,"key_code":229})
+                    .to_string(),
                 &previews
             ),
             Some(PreviewBridgeEvent::Escape {
                 session: opened.session.clone(),
+                composing: true,
+                key_code: 229,
             })
         );
         assert!(
             parse_bridge_message(
-                &serde_json::json!({"kind":"escape","session":"unknown"}).to_string(),
+                &serde_json::json!({"kind":"escape","session":"unknown","composing":false,"key_code":27})
+                    .to_string(),
                 &previews
             )
             .is_none()
@@ -3265,26 +3244,6 @@ mod tests {
             })
         );
 
-        assert_eq!(
-            parse_bridge_message(
-                &serde_json::json!({"kind":"history","session":opened.session,"delta":-1,"pos":0})
-                    .to_string(),
-                &previews
-            ),
-            Some(PreviewBridgeEvent::History {
-                session: opened.session.clone(),
-                delta: -1,
-                pos: 0,
-            })
-        );
-        assert!(
-            parse_bridge_message(
-                &serde_json::json!({"kind":"history","session":opened.session,"delta":0,"pos":0})
-                    .to_string(),
-                &previews
-            )
-            .is_none()
-        );
         assert_eq!(
             parse_bridge_message(
                 &serde_json::json!({"kind":"interact","session":opened.session,"at":1_764_640_000_000_u64})

@@ -89,6 +89,8 @@ fn event(from: &str) -> PeerEvent {
         delegate: false,
         review: false,
         pr_status: None,
+        watch_event: None,
+        mandatory: false,
     }
 }
 
@@ -236,6 +238,7 @@ fn every_store_writer_refuses_a_deleted_thread_and_changes_nothing() -> Result<(
                     subscriber: id.clone(),
                     scope: WatchScope::All,
                     target: String::new(),
+                    events: None,
                 };
                 store.mirror_watch(&watch, true).map(drop)
             }),

@@ -2959,6 +2959,23 @@ fn merge_pr_refuses_drafts_closed_prs_and_failed_required_checks() {
     let mut merged = merge_snapshot("CLEAN");
     merged.state = "MERGED".into();
     assert!(format!("{:#}", merge_step(&merged).unwrap_err()).contains("not open"));
+
+    let mut unknown = merge_snapshot("CLEAN");
+    unknown.checks[0].state = crate::pr::CheckState::Passed;
+    unknown.checks[0].required = false;
+    unknown.required_checks_error =
+        Some("reading the rulesets: gh: Resource not accessible (HTTP 403)".into());
+    let unknown_err = format!("{:#}", merge_step(&unknown).unwrap_err());
+    assert!(
+        unknown_err.contains("could not determine which checks are required"),
+        "{unknown_err}"
+    );
+    assert!(unknown_err.contains("merge it on GitHub"), "{unknown_err}");
+    unknown.auto_merge = armed();
+    assert!(
+        merge_step(&unknown).is_err(),
+        "unknown required checks must not be treated as passed even if auto-merge is armed"
+    );
 }
 
 #[test]
@@ -4210,4 +4227,191 @@ fn a_missing_working_folder_names_the_command_that_sets_it() {
         crate::workflow::no_folder(Some("river-pilot-daemon")),
         "Choose a default working folder in Settings, or with `river-pilot-daemon onboard workspace <folder>`, before starting a thread"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_refresh_skips_noop_updates_and_tracks_git_changes() -> Result<()> {
+    struct Quiet;
+    impl Events for Quiet {
+        fn emit(&self, _: &str, _: Value) -> Result<()> {
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let workspace = tempfile::tempdir()?;
+    git(workspace.path(), &["init", "-b", "main"])?;
+    git(
+        workspace.path(),
+        &["commit", "--allow-empty", "-m", "fixture"],
+    )?;
+    let cwd =
+        river_pilot_installer::ipc::strip_windows_verbatim(fs_err::canonicalize(workspace.path())?)
+            .to_string_lossy()
+            .into_owned();
+    let state = Arc::new(State::new(
+        Install {
+            root: root.path().to_path_buf(),
+            resource_dir: root.path().to_path_buf(),
+            system_config_dir: root.path().to_path_buf(),
+            version: "0.0.0-test".into(),
+        },
+        Store::open(root.path())?,
+        Config::default(),
+        None,
+    )?);
+    let core = Core::new(state, Arc::new(Quiet), Arc::new(NoopPlatform));
+    let id = Uuid::new_v4().to_string();
+    let unobserved = Workspace {
+        cwd: cwd.clone(),
+        repository: None,
+        branch: None,
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    };
+    core.state
+        .store
+        .lock()
+        .create(&id, "Workspace cache test", unobserved)?;
+
+    // First refresh observes the git repo and persists the workspace row.
+    let first = crate::workflow::execute(&core, &id, "workspace", json!({}), false).await?;
+    assert_eq!(first["branch"], "main");
+    assert_eq!(first["dirty"], false);
+    let log_seq_after_first: i64 = core.state.reader.lock().conn.query_row(
+        "SELECT coalesce(max(seq), 0) FROM log WHERE tbl='workspaces' AND thread_id=?1",
+        [&id],
+        |row| row.get(0),
+    )?;
+
+    // Second refresh with unchanged git state must hit the cache and skip
+    // `UPDATE workspaces` without needing the exclusive `store.lock()`.
+    let state_for_lock = core.state.clone();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let lock_holder = std::thread::spawn(move || {
+        let _guard = state_for_lock.store.lock();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv()?;
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::workflow::execute(&core, &id, "workspace", json!({}), false),
+    )
+    .await;
+    let _ = release_tx.send(());
+    let _ = lock_holder.join();
+    let second = second.context("unchanged workflow(workspace) blocked on store.lock()")??;
+
+    assert_eq!(second["observedAt"], first["observedAt"]);
+    let log_seq_after_second: i64 = core.state.reader.lock().conn.query_row(
+        "SELECT coalesce(max(seq), 0) FROM log WHERE tbl='workspaces' AND thread_id=?1",
+        [&id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        log_seq_after_second, log_seq_after_first,
+        "unchanged workspace refresh must not write a no-op UPDATE workspaces"
+    );
+
+    // Switching branches invalidates the cache immediately via `.git/HEAD`
+    // and persists both the updated workspace row and a git journal entry.
+    git(workspace.path(), &["checkout", "-b", "topic"])?;
+    let third = crate::workflow::execute(&core, &id, "workspace", json!({}), false).await?;
+    assert_eq!(third["branch"], "topic");
+    let log_seq_after_branch: i64 = core.state.reader.lock().conn.query_row(
+        "SELECT coalesce(max(seq), 0) FROM log WHERE tbl='workspaces' AND thread_id=?1",
+        [&id],
+        |row| row.get(0),
+    )?;
+    assert!(log_seq_after_branch > log_seq_after_second);
+
+    // Staging a file invalidates via `.git/index` and flips `dirty` to true.
+    fs_err::write(workspace.path().join("staged.txt"), "hello\n")?;
+    git(workspace.path(), &["add", "staged.txt"])?;
+    let fourth = crate::workflow::execute(&core, &id, "workspace", json!({}), false).await?;
+    assert_eq!(fourth["dirty"], true);
+
+    // Committing invalidates via the branch ref and updates `head` + `dirty`.
+    git(workspace.path(), &["commit", "-m", "add staged"])?;
+    let fifth = crate::workflow::execute(&core, &id, "workspace", json!({}), false).await?;
+    assert_eq!(fifth["dirty"], false);
+    assert_ne!(fifth["head"], third["head"]);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_cache_invalidates_on_git_mutations_ttl_force_and_explicit_invalidate()
+-> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir()?;
+    let workspace = tempfile::tempdir()?;
+    git(workspace.path(), &["init", "-b", "main"])?;
+    git(
+        workspace.path(),
+        &["commit", "--allow-empty", "-m", "fixture"],
+    )?;
+    let cwd =
+        river_pilot_installer::ipc::strip_windows_verbatim(fs_err::canonicalize(workspace.path())?)
+            .to_string_lossy()
+            .into_owned();
+    let cache = crate::workflow::WorkspaceCache::default();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let probe = |force: bool, ttl: Duration| {
+        let probes = probes.clone();
+        let cwd_ref = cwd.clone();
+        let cache = &cache;
+        let root_path = root.path();
+        async move {
+            cache
+                .inspect_with(root_path, &cwd_ref, force, ttl, || async {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    inspect_workspace(&Machine, &crate::credentials::Operation::new(), &cwd_ref)
+                        .await
+                })
+                .await
+        }
+    };
+
+    let ttl = Duration::from_secs(15);
+    let w1 = probe(false, ttl).await?;
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    assert_eq!(w1.branch.as_deref(), Some("main"));
+
+    // Unchanged state hits cache.
+    let w2 = probe(false, ttl).await?;
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    assert_eq!(w2.head, w1.head);
+
+    // Explicit invalidation forces a re-probe.
+    cache.invalidate(&cwd);
+    let _ = probe(false, ttl).await?;
+    assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+    // `force = true` bypasses cache.
+    let _ = probe(true, ttl).await?;
+    assert_eq!(probes.load(Ordering::SeqCst), 3);
+
+    // TTL expiry forces a re-probe.
+    let _ = probe(false, Duration::ZERO).await?;
+    assert_eq!(probes.load(Ordering::SeqCst), 4);
+
+    // External branch checkout invalidates immediately even within TTL.
+    git(workspace.path(), &["checkout", "-b", "feature"])?;
+    let w_branch = probe(false, ttl).await?;
+    assert_eq!(probes.load(Ordering::SeqCst), 5);
+    assert_eq!(w_branch.branch.as_deref(), Some("feature"));
+
+    // Staging a file invalidates immediately via `.git/index`.
+    fs_err::write(workspace.path().join("change.txt"), "data\n")?;
+    git(workspace.path(), &["add", "change.txt"])?;
+    let w_dirty = probe(false, ttl).await?;
+    assert_eq!(probes.load(Ordering::SeqCst), 6);
+    assert!(w_dirty.dirty);
+    Ok(())
 }

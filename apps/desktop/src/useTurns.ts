@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { DaemonCapabilities } from './hooks';
 import { hostInvoke } from './provisional';
-import { type Entry, rowsStore, useRows } from './rows';
+import { answeredQuestionId, type Entry, rowsStore, useRows } from './rows';
 import type { TurnEntry } from './transcriptView';
 import type { Item } from './types';
 
@@ -17,6 +17,8 @@ export const TRANSCRIPT_ROWS = 'transcript_rows';
 const CHUNK_BYTES = 60 * 1024;
 /** The threads whose rows stay held after the window leaves them, most recently read first. */
 export const KEPT_THREADS = 64;
+/** Maximum number of recent `turns` rows retained per thread when unshown or pinned at the bottom. */
+export const MAX_RETAINED_TURN_ROWS = 50;
 
 /** How far a thread's rows are read, newest first. */
 interface Paging {
@@ -32,8 +34,22 @@ interface Paging {
   failedLatest?: boolean;
   /** The views showing the thread: a thread one shows is never let go. */
   shown: number;
+  /** Views showing this thread that are pinned at the bottom and eligible for live tail trimming. */
+  pinned: number;
+  /**
+   * Row cap while shown and pinned: starts at `MAX_RETAINED_TURN_ROWS`, expands if `fill()` or
+   * the initial page loads more rows while pinned so viewport-fill never fights trimming, and
+   * resets to `MAX_RETAINED_TURN_ROWS` when the window leaves the thread.
+   */
+  shownCap: number;
   /** The questions the read rows' answers reply to, which may lie in rows not read. */
   related: Item[];
+  /**
+   * Question IDs whose consumed answer row was trimmed out of the held window:
+   * prevents retained resolved questions (in `related` or the transcript cache)
+   * from synthesizing duplicate answers at the transcript tail.
+   */
+  consumedAnswers: ReadonlySet<string>;
   /** The thread's latest reply or notification, as its newest page named it. */
   latestReplyId?: string | null;
 }
@@ -70,6 +86,51 @@ export function turnsFirstReadPending(threadId: string): boolean {
     state.resets === rowsStore.resets() &&
     (!!state.request || state.error !== undefined)
   );
+}
+
+const noConsumedAnswers: ReadonlySet<string> = new Set();
+
+function applyTrim(threadId: string, state: Paging, maxRows: number): boolean {
+  const trimmed = rowsStore.trimTurns(threadId, maxRows);
+  if (!trimmed) return false;
+  state.before = trimmed.floor;
+  let nextConsumed: Set<string> | undefined;
+  for (const entries of trimmed.dropped) {
+    for (const entry of entries) {
+      const questionId = answeredQuestionId(entry);
+      if (questionId && !state.consumedAnswers.has(questionId)) {
+        (nextConsumed ??= new Set(state.consumedAnswers)).add(questionId);
+      }
+    }
+  }
+  if (nextConsumed) state.consumedAnswers = nextConsumed;
+  if (state.related.length) {
+    const filtered = state.related.filter(
+      (item) => item.state === 'pending' || trimmed.keepIds.has(item.id),
+    );
+    if (filtered.length !== state.related.length) state.related = filtered;
+  }
+  return true;
+}
+
+function trimThread(threadId: string, state: Paging, maxRows: number): boolean {
+  if (!state.loaded || state.request || state.resets !== rowsStore.resets()) return false;
+  if (!applyTrim(threadId, state, maxRows)) return false;
+  changed();
+  return true;
+}
+
+/** Trims held `turns` rows for unshown threads and shown threads whose views are all pinned. */
+function trimHeldThreads() {
+  const resets = rowsStore.resets();
+  for (const [threadId, state] of paging) {
+    if (!state.loaded || state.request || state.resets !== resets) continue;
+    if (state.shown === 0) {
+      trimThread(threadId, state, MAX_RETAINED_TURN_ROWS);
+    } else if (state.pinned >= state.shown) {
+      trimThread(threadId, state, state.shownCap);
+    }
+  }
 }
 
 /** Lets go of the rows of threads past `KEPT_THREADS`, least recently read first, none on screen. */
@@ -126,13 +187,20 @@ function read(
         const kept = latest && state.loaded;
         const floor = (kept ? state.before : page.before) ?? -Infinity;
         if (state.full) rowsStore.settleTurns(threadId, page.entries, floor, page.asOf ?? Infinity);
-        else rowsStore.apply({ entries: page.entries, through: 0 });
+        else {
+          rowsStore.floorTurns(threadId, floor);
+          rowsStore.apply({ entries: page.entries, through: 0 });
+        }
         if (!kept) state.before = page.before ?? null;
         state.loaded = true;
         if (page.latestReplyId !== undefined) state.latestReplyId = page.latestReplyId;
         if (page.related?.length) {
           const known = new Set(state.related.map((item) => item.id));
           state.related = [...state.related, ...page.related.filter((item) => !known.has(item.id))];
+        }
+        if (state.shown > 0 && !latest && (!older || state.pinned >= state.shown)) {
+          const heldCount = rowsStore.get().turns.get(threadId)?.size ?? 0;
+          if (heldCount > state.shownCap) state.shownCap = heldCount;
         }
       },
       (error: unknown) => {
@@ -150,6 +218,10 @@ function read(
     )
     .finally(() => {
       state.request = undefined;
+      if (paging.get(threadId) === state && state.shown === 0 && state.loaded) {
+        state.shownCap = MAX_RETAINED_TURN_ROWS;
+        applyTrim(threadId, state, MAX_RETAINED_TURN_ROWS);
+      }
       changed();
     });
   changed();
@@ -177,6 +249,7 @@ let refreshing: (() => void) | undefined;
 function open(threadId: string, full: boolean): Paging {
   refreshing ??= rowsStore.onChanges((changes) => {
     if (changes.everything) refresh();
+    else if (changes.touched.has('turns')) trimHeldThreads();
   });
   let state = current(threadId, full);
   if (state) {
@@ -189,13 +262,34 @@ function open(threadId: string, full: boolean): Paging {
       loaded: false,
       before: null,
       shown: 0,
+      pinned: 0,
+      shownCap: MAX_RETAINED_TURN_ROWS,
       related: [],
+      consumedAnswers: noConsumedAnswers,
     };
   }
   paging.set(threadId, state);
   rowsStore.holdTurns(threadId);
   if (full && !state.loaded) rowsStore.floorTurns(threadId, Infinity);
   return state;
+}
+
+/**
+ * Marks a mounted `useTurns` view as pinned at the bottom so live tail appends
+ * keep the held window bounded to `shownCap` rows without disturbing scrolled-up readers.
+ */
+export function useTurnsPinned(threadId: string, pinned: boolean, full = false) {
+  const resets = useSyncExternalStore(rowsStore.subscribe, rowsStore.resets);
+  useEffect(() => {
+    if (!pinned) return;
+    const state = current(threadId, full);
+    if (!state) return;
+    state.pinned += 1;
+    if (state.pinned >= state.shown) trimThread(threadId, state, state.shownCap);
+    return () => {
+      state.pinned = Math.max(0, state.pinned - 1);
+    };
+  }, [threadId, pinned, full, resets]);
 }
 
 /** Forgets every thread's paging: for tests. */
@@ -217,6 +311,8 @@ export interface TurnRows {
   error?: string;
   /** The questions the read rows' answers reply to, read whole with them. */
   related: Item[];
+  /** Question IDs whose consumed answer rows were trimmed out of the held window. */
+  consumedAnswers: ReadonlySet<string>;
   /** The thread's latest reply or notification, from a whole read; null for none. */
   latestReplyId?: string | null;
   /**
@@ -235,6 +331,7 @@ const idle: Omit<TurnRows, 'loadOlder'> = {
   before: null,
   hasEarlier: false,
   related: noRelated,
+  consumedAnswers: noConsumedAnswers,
 };
 
 /**
@@ -249,7 +346,12 @@ const idle: Omit<TurnRows, 'loadOlder'> = {
  * refuses, such as for a thread so new it has no turn rows yet, paints
  * nothing: the item load, which reports its own failures, shows the thread.
  */
-export function useTurns(threadId: string, wanted: boolean, full = false): TurnRows {
+export function useTurns(
+  threadId: string,
+  wanted: boolean,
+  full = false,
+  pinned = false,
+): TurnRows {
   const capabilities = useContext(DaemonCapabilities);
   const reading = wanted && capabilities.includes(PULL);
   const resets = useSyncExternalStore(rowsStore.subscribe, rowsStore.resets);
@@ -262,10 +364,15 @@ export function useTurns(threadId: string, wanted: boolean, full = false): TurnR
     else if (state.failedLatest && !state.request) void read(threadId, state, undefined, true);
     evict();
     return () => {
-      state.shown -= 1;
+      state.shown = Math.max(0, state.shown - 1);
+      if (state.shown === 0) {
+        state.shownCap = MAX_RETAINED_TURN_ROWS;
+        trimThread(threadId, state, MAX_RETAINED_TURN_ROWS);
+      }
       evict();
     };
   }, [threadId, reading, full, resets]);
+  useTurnsPinned(threadId, reading && pinned, full);
   const rows = useRows((rows) => (reading ? rows.turns.get(threadId) : undefined));
   const entries = useMemo(
     () =>
@@ -296,6 +403,7 @@ export function useTurns(threadId: string, wanted: boolean, full = false): TurnR
     hasEarlier: state.loaded && state.before !== null,
     error: state.error,
     related: state.related,
+    consumedAnswers: state.consumedAnswers,
     latestReplyId: state.latestReplyId,
     loadOlder,
   };

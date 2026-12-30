@@ -1013,6 +1013,9 @@ pub struct Inbound {
     /// allowing surgical `river-pilot-transcript-stale` invalidations for
     /// inherited fork history instead of falling back to `DataMsg::Rebase`.
     pub stale_reset: bool,
+    /// Whether the far end's data hello offered `link::DATA_ZSTD`: this
+    /// daemon accepts, and the connection is zstd past each end's hello.
+    pub data_zstd: bool,
     /// Whether an incoming peer advertised `link::WINDOWS_PATHS` in its hello
     /// (populated for both bidirectional peers and `one_way_peer` shared links).
     pub peer_supports_windows_paths: bool,
@@ -1020,6 +1023,7 @@ pub struct Inbound {
     pub peer_supports_thread_flags: bool,
     /// Specific thread flags the peer advertised support for in its hello.
     pub peer_supported_flags: std::collections::BTreeSet<String>,
+    pub peer_supports_warp_orders: bool,
     /// Per-session direct frames (e.g. shared-mode `open_url` bound to a sole
     /// isolated `SHARED_CLIENT` session so no broadcast subscriber can receive it).
     pub direct_frames: Mutex<Option<mpsc::UnboundedReceiver<Arc<str>>>>,
@@ -1046,9 +1050,11 @@ impl Inbound {
             delta_rev: false,
             delta_tool: false,
             stale_reset: false,
+            data_zstd: false,
             peer_supports_windows_paths: true,
             peer_supports_thread_flags: false,
             peer_supported_flags: std::collections::BTreeSet::new(),
+            peer_supports_warp_orders: false,
             direct_frames: Mutex::new(None),
             fallback_event_prefix: None,
             closing: None,
@@ -1063,6 +1069,7 @@ impl Inbound {
         let peer_supports_windows_paths = calls.can(crate::link::WINDOWS_PATHS);
         let peer_supports_thread_flags = calls.can(crate::link::THREAD_FLAGS);
         let peer_supported_flags = calls.supported_flags();
+        let peer_supports_warp_orders = calls.can(crate::warps::WARP_STANDING_ORDERS_CAPABILITY);
         Self {
             actor: Actor::Peer(host.to_owned()),
             audience: Audience::Peer,
@@ -1076,9 +1083,11 @@ impl Inbound {
             delta_rev: false,
             delta_tool: false,
             stale_reset: false,
+            data_zstd: false,
             peer_supports_windows_paths,
             peer_supports_thread_flags,
             peer_supported_flags,
+            peer_supports_warp_orders,
             direct_frames: Mutex::new(None),
             fallback_event_prefix: None,
         }
@@ -1572,6 +1581,7 @@ where
                             require_simulator_probe: inbound.require_simulator_probe,
                             peer_supports_thread_flags: inbound.peer_supports_thread_flags,
                             peer_supported_flags: inbound.peer_supported_flags.clone(),
+                            peer_supports_warp_orders: inbound.peer_supports_warp_orders,
                         };
                         let shared_client = inbound.shared_client;
                         match clients.claim(key.clone(), request.name(), parks, &out) {
@@ -1692,8 +1702,8 @@ pub enum Feed<S> {
 /// once this daemon's own calls can travel on it.
 #[expect(clippy::too_many_arguments, reason = "one connection's whole context")]
 pub async fn data<R, W>(
-    mut lines: Lines<BufReader<R>>,
-    mut writer: W,
+    lines: Lines<BufReader<R>>,
+    writer: W,
     hello: Hello,
     core: &Core,
     clients: &Arc<Clients>,
@@ -1714,6 +1724,10 @@ where
                 .is_some_and(|calls| calls.can(crate::link::WINDOWS_PATHS));
         require_windows_host_peer_capability(cfg!(windows), true, supports, host)?;
     }
+    let zstd = inbound.data_zstd;
+    // The client writes nothing past its hello until it reads this one.
+    let mut lines = super::conn::zstd_lines(lines, zstd)
+        .context("starting the data connection's zstd stream")?;
     let client = hello.client.clone();
     let closed = inbound.closed();
     tokio::pin!(closed);
@@ -1737,11 +1751,19 @@ where
     let labels = reply_labels.clone();
     let mut direct_frames = inbound.direct_frames.lock().take();
     let fallback_prefix = inbound.fallback_event_prefix;
-    let hello = filter_hello_capabilities(hello, inbound.shared_client);
+    let mut hello = filter_hello_capabilities(hello, inbound.shared_client);
+    if zstd {
+        hello.capabilities.push(super::DATA_ZSTD.to_owned());
+    }
     let hello_line = encode(&Line::<DataMsg>::Hello(hello));
     let writing = tokio::spawn(async move {
+        let mut writer = super::conn::ZstdWriter::new(writer);
         writer.write_all(hello_line.as_bytes()).await?;
         writer.write_all(b"\n").await?;
+        writer.flush().await?;
+        if zstd {
+            writer.start()?;
+        }
         let mut window = Window::new();
         let mut stats = stats_enabled.then(LaneStats::default);
         let mut prefer_frames = false;
@@ -1817,6 +1839,7 @@ where
             }
             writer.write_all(line.as_bytes()).await?;
             writer.write_all(b"\n").await?;
+            writer.flush().await?;
         }
         writer.shutdown().await
     });
@@ -1851,6 +1874,7 @@ where
             let is_peer = audience == Audience::Peer || matches!(inbound.actor, Actor::Peer(_));
             let peer_supports_flags = inbound.peer_supports_thread_flags;
             let peer_supported_flags = inbound.peer_supported_flags.clone();
+            let peer_supports_warp_orders = inbound.peer_supports_warp_orders;
             let calls = inbound.calls.clone();
             let core = core.clone();
             let mut flag_filter = PeerFlagFilter::new(core.state.host.clone());
@@ -1888,7 +1912,12 @@ where
                         line
                     };
                     let line = if audience == Audience::Peer {
-                        strip_shared_warps(line)
+                        let line = strip_shared_warps(line);
+                        if !peer_supports_warp_orders {
+                            strip_ordered_warps(line)
+                        } else {
+                            line
+                        }
                     } else {
                         line
                     };
@@ -1981,6 +2010,7 @@ where
                             require_simulator_probe: inbound.require_simulator_probe,
                             peer_supports_thread_flags: inbound.peer_supports_thread_flags,
                             peer_supported_flags: inbound.peer_supported_flags.clone(),
+                            peer_supports_warp_orders: inbound.peer_supports_warp_orders,
                         };
                         let shared_client = inbound.shared_client;
                         let runtime = core.runtime();
@@ -3089,6 +3119,30 @@ pub fn strip_shared_warps(line: Arc<str>) -> Arc<str> {
         && let Some(warps) = payload.as_array_mut()
     {
         warps.retain(|warp| warp["sharedHost"].is_null());
+        if let Ok(encoded) = serde_json::to_string(&frame) {
+            return encoded.into();
+        }
+    }
+    line
+}
+
+pub fn strip_ordered_warps(line: Arc<str>) -> Arc<str> {
+    if !line.starts_with(r#"{"event":"river-pilot-warps""#)
+        || !line.contains(r#""standingOrders":"#)
+    {
+        return line;
+    }
+    let Ok(mut frame) = serde_json::from_str::<Frame>(&line) else {
+        return line;
+    };
+    if let Frame::Event { payload, .. } = &mut frame
+        && let Some(warps) = payload.as_array_mut()
+    {
+        warps.retain(|warp| {
+            warp["standingOrders"]
+                .as_str()
+                .is_none_or(|orders| orders.trim().is_empty())
+        });
         if let Ok(encoded) = serde_json::to_string(&frame) {
             return encoded.into();
         }
@@ -4896,6 +4950,21 @@ mod line_limit_tests {
             }
             let _ = writing.await?;
         }
+        Ok(())
+    }
+
+    /// On a zstd data connection the limit holds on the decoded lines: a
+    /// small frame that expands past it fails the read at the limit.
+    #[tokio::test]
+    async fn a_zstd_frame_expanding_past_the_receive_limit_fails_at_the_limit() -> Result<()> {
+        let limit = 64 * 1024;
+        let bomb = zstd::encode_all(&vec![b'x'; 256 * limit][..], 1)?;
+        assert!(bomb.len() < limit, "{} bytes", bomb.len());
+        let mut lines = super::super::conn::zstd_lines(BufReader::new(&bomb[..]).lines(), true)?;
+        let mut partial = Vec::new();
+        let result = next_line_with_limit(&mut lines, &mut partial, &Inbound::app(), limit).await;
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(partial.is_empty());
         Ok(())
     }
 }

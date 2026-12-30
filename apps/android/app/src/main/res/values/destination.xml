@@ -21,6 +21,4 @@
     <string name="destination_use_folder">Use this folder</string>
     <string name="destination_open_folder">Open folder</string>
     <string name="destination_default">Default</string>
-    <string name="destination_reset_model">Computer’s default</string>
-    <string name="destination_use_model">Use for draft</string>
 </resources>

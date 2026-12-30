@@ -1,5 +1,5 @@
-import { listen } from '@tauri-apps/api/event';
 import { report } from './report';
+import { listenHere } from './windowEvents';
 
 /** A touchpad pinch on Linux, as the host forwards it (`pinch.rs`). */
 export const TOUCHPAD_PINCH_EVENT = 'river-pilot-touchpad-pinch';
@@ -69,7 +69,7 @@ export function pinchReplayer(
 export function replayTouchpadPinches(): () => void {
   const replay = pinchReplayer();
   const stop = Promise.resolve()
-    .then(() => listen<TouchpadPinch>(TOUCHPAD_PINCH_EVENT, ({ payload }) => replay(payload)))
+    .then(() => listenHere<TouchpadPinch>(TOUCHPAD_PINCH_EVENT, ({ payload }) => replay(payload)))
     .catch((error: unknown) => {
       void report(error);
       return undefined;

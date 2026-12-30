@@ -128,19 +128,19 @@ describe('Startup', () => {
     for (const snapshot of snapshots) {
       assert.ok(snapshot.latency < 1000, JSON.stringify(snapshot));
     }
+    // Whether started from GUI (hanging login shell falls back cleanly to the
+    // inherited PATH) or CLI (`RIVER_PILOT_CLI=1`, skips the login-shell probe),
+    // project resolution succeeds without breaking or blocking snapshots.
+    assert.equal(outcome.error, undefined, JSON.stringify(outcome));
+    assert.equal(typeof outcome.project.root, 'string');
+    assert.ok(outcome.project.root.length > 0);
     if (scenario === 'gui') {
-      assert.match(outcome.error ?? '', /login shell.*PATH.*within/s);
-      assert.ok(outcome.error.includes(process.env.SHELL), outcome.error);
-      assert.ok(outcome.elapsed >= 4500 && outcome.elapsed < 10_000, JSON.stringify(outcome));
-      const pending = snapshots.filter((snapshot) => snapshot.pending);
-      assert.ok(pending.length >= 5, JSON.stringify(snapshots));
-      assert.ok(pending.at(-1).elapsed - pending[0].elapsed >= 1000, JSON.stringify(pending));
-      assert.ok(ticks.length >= 2, JSON.stringify(ticks));
-      assert.ok(ticks.at(-1) - ticks[0] >= 1000, JSON.stringify(ticks));
+      assert.ok(outcome.elapsed < 10_000, JSON.stringify(outcome));
+      if (outcome.elapsed >= 1000) {
+        assert.ok(ticks.length >= 2, JSON.stringify(ticks));
+        assert.ok(ticks.at(-1) - ticks[0] >= 500, JSON.stringify(ticks));
+      }
     } else {
-      assert.equal(outcome.error, undefined, JSON.stringify(outcome));
-      assert.equal(typeof outcome.project.root, 'string');
-      assert.ok(outcome.project.root.length > 0);
       assert.ok(outcome.elapsed < 2000, JSON.stringify(outcome));
     }
     process.stdout.write(`Startup ${scenario}: ${JSON.stringify(result)}\n`);

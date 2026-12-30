@@ -554,6 +554,11 @@ impl Transports {
         })
     }
 
+    /// Every paired phone's transport key.
+    pub(crate) fn ids(&self) -> Vec<String> {
+        self.by_transport.lock().keys().cloned().collect()
+    }
+
     /// Whether `transport` is a paired phone's transport key.
     pub fn knows(&self, transport: &str) -> bool {
         self.by_transport.lock().contains_key(transport)
@@ -578,6 +583,8 @@ impl Transports {
         let moved = by_transport
             .insert(transport.to_owned(), device.to_owned())
             .filter(|previous| previous != device);
+        drop(by_transport);
+        crate::relay_access::look_again();
         if let Some(previous) = &moved {
             warn!(
                 from = %previous,
@@ -591,11 +598,13 @@ impl Transports {
     /// Forgets `device`'s transport key.
     pub fn forget(&self, device: &str) {
         self.by_transport.lock().retain(|_, owner| owner != device);
+        crate::relay_access::look_again();
     }
 
     /// Forgets every transport key.
     pub fn clear(&self) {
         self.by_transport.lock().clear();
+        crate::relay_access::look_again();
     }
 }
 

@@ -4,7 +4,7 @@
 # no code special-cases this preset.
 id = "river"
 name = "River"
-description = "Use Kimi 3.1 Pro and DeepSeek V4.1 Flash 1214 on River."
+description = "Kimi 3.1 Pro and DeepSeek V4.1 Flash 1214 on River."
 connect = "sign-in"
 signIn = "river"
 firstRun = true
@@ -44,6 +44,9 @@ gateway = true
 # request may be sent again, so River Pilot waits it out as an outage. A 503
 # without it, such as one from the load balancer in front, keeps four tries.
 repeatableHeader = "x-river-repeatable"
+# How the signed-in account gets each listed model: a promotion and when it
+# ends, and whether its use is included or paid as used.
+modelOfferField = "river_offer"
 # Where someone whose account River blocked can appeal.
 appealUrl = "https://services.river.ai/river-pilot/appeal"
 # Where to get River Pilot's phone apps, linked from the window's phone button:
@@ -130,6 +133,12 @@ checkoutSubscriptionUrl = "https://services.river.ai/billing/v1/checkout/subscri
 changeSubscriptionUrl = "https://services.river.ai/billing/v1/subscription/change"
 checkoutTopupUrl = "https://services.river.ai/billing/v1/checkout/topup"
 portalUrl = "https://services.river.ai/billing/v1/portal"
+spendLimitUrl = "https://services.river.ai/billing/v1/spend-limit"
+autoReloadUrl = "https://services.river.ai/billing/v1/auto-reload"
+autoReloadSetupUrl = "https://services.river.ai/billing/v1/auto-reload/setup"
+refundRequestsUrl = "https://services.river.ai/billing/v1/credits/refund-requests"
+# The support page the phone apps link to as well.
+supportUrl = "https://www.river.ai/support"
 product = "river_pilot"
 minClientVersionHeader = "X-River-Min-Client-Version"
 

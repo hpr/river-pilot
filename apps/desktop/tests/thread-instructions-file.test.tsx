@@ -49,16 +49,16 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function render(loaded: object) {
+async function render(loaded: object, shown: Thread = thread) {
   vi.mocked(workflow).mockImplementation(async (_id, operation) =>
     operation === 'thread_instructions' ? loaded : {},
   );
   await act(async () => {
-    root.render(<ThreadInstructions thread={thread} openDocument={() => {}} />);
+    root.render(<ThreadInstructions thread={shown} openDocument={() => {}} />);
   });
 }
 
-it('shows a file-backed thread its path and loaded contents without an editor', async () => {
+it('shows a file-backed thread its path and loaded contents, with no editor for the file', async () => {
   await render({
     file: 'roles/captain.md',
     path: '/code/repo/roles/captain.md',
@@ -69,8 +69,10 @@ it('shows a file-backed thread its path and loaded contents without an editor', 
   expect(container.querySelector('.instructions-file code')?.textContent).toBe(
     '/code/repo/roles/captain.md',
   );
-  expect(container.querySelector('.instruction-preview h1')?.textContent).toBe('Captain');
-  expect(container.querySelector('textarea')).toBeNull();
+  expect(container.querySelector('.thread-instructions .instruction-preview h1')?.textContent).toBe(
+    'Captain',
+  );
+  expect(container.querySelector('.thread-instructions textarea')).toBeNull();
   expect(container.querySelector('[role="alert"]')).toBeNull();
   const button = [...container.querySelectorAll('button')].find(
     (element) => element.textContent === 'Use text instructions',
@@ -93,5 +95,31 @@ it('shows an unreadable instructions file as an error naming the path', async ()
     error,
   });
   expect(container.querySelector('[role="alert"]')?.textContent).toBe(error);
-  expect(container.querySelector('.instruction-preview')).toBeNull();
+  expect(container.querySelector('.thread-instructions .instruction-preview')).toBeNull();
+});
+
+it('saves standing orders beside the file, against the orders it last saw', async () => {
+  localStorage.clear();
+  await render(
+    { file: 'roles/captain.md', path: '/code/repo/roles/captain.md', text: 'Rules', error: null },
+    { ...thread, standingOrders: 'Schwerpunkt: land block 3' },
+  );
+  const orders = container.querySelector('.thread-standing-orders');
+  expect(orders?.querySelector('.instruction-preview')?.textContent).toContain(
+    'Schwerpunkt: land block 3',
+  );
+  await act(async () => orders?.querySelector<HTMLButtonElement>('.document-view-toggle')?.click());
+  const editor = orders?.querySelector('textarea');
+  expect(editor?.value).toBe('Schwerpunkt: land block 3');
+  await act(async () => {
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    setValue?.call(editor, 'Schwerpunkt: land block 4');
+    editor?.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => orders?.querySelector<HTMLButtonElement>('button[type="submit"]')?.click());
+  expect(workflow).toHaveBeenCalledWith('captain', 'set_thread_instructions', {
+    previous: 'Schwerpunkt: land block 3',
+    previous_file: 'roles/captain.md',
+    instructions: 'Schwerpunkt: land block 4',
+  });
 });

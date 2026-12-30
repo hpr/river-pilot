@@ -264,7 +264,9 @@ impl Store {
             if self.deleted(&thread.id)? {
                 continue;
             }
-            for subscriber in self.watchers(&thread.id)? {
+            for subscriber in
+                self.watchers_of(&thread.id, crate::delegation::WatchEvent::Disconnected)?
+            {
                 match per_subscriber
                     .iter_mut()
                     .find(|(known, _)| *known == subscriber)
@@ -299,6 +301,8 @@ impl Store {
                 delegate: watched[0].delegate,
                 review: false,
                 pr_status: None,
+                watch_event: Some(crate::delegation::WatchEvent::Disconnected),
+                mandatory: false,
             };
             tx.execute("DELETE FROM peer_inbox WHERE recipient=?1 AND consumed=0 AND json_extract(body,'$.from')=?2 AND json_extract(body,'$.kind')='watch'", params![subscriber, from])?;
             tx.execute(

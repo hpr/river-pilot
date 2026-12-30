@@ -441,6 +441,38 @@ it('heads an error with what the service said, ahead of its detail', async () =>
   expect(error.querySelector('.error-detail')?.textContent).toBe(`${said}\n\n${detail}`);
 });
 
+it('shows a plain context-limit headline and keeps provider text in expanded details', async () => {
+  const thread = { ...makeThread('thread'), status: 'failed' as const };
+  const headline =
+    "This conversation is too long for this model — the thread's instructions take up most of it. Shorten them, or pick a model with a bigger context window.";
+  const provider =
+    'responses: HTTP 400 Bad Request: {"error":{"code":"context_length_exceeded","message":"The request exceeds the model\'s context limit. Reduce the input or requested output length.","type":"invalid_request_error"}}';
+  const items: Item[] = [
+    { ...message(thread.id, 1), kind: 'error', text: `${headline}\n\n${provider}` },
+  ];
+  const transcripts = createTranscriptCache(async () => ({
+    threadId: thread.id,
+    items,
+    before: null,
+  }));
+  await render(thread, transcripts);
+  const error = container.querySelector<HTMLDetailsElement>('.message.error details')!;
+  expect(error.open).toBe(false);
+  const shownHeadline = error.querySelector('.error-headline')?.textContent ?? '';
+  expect(shownHeadline).toBe(headline);
+  expect(shownHeadline).not.toContain('responses:');
+  expect(shownHeadline).not.toContain('HTTP 400');
+  expect(shownHeadline).not.toContain('context_length_exceeded');
+  expect(shownHeadline).not.toContain('Durable::');
+  expect(error.querySelector('.error-detail')).toBeNull();
+  await act(async () => {
+    error.open = true;
+    error.dispatchEvent(new Event('toggle'));
+  });
+  const shownDetail = error.querySelector('.error-detail')?.textContent ?? '';
+  expect(shownDetail).toContain(provider);
+});
+
 it('loads only the preceding pages needed for a saved reading position', async () => {
   const thread = {
     ...makeThread(),

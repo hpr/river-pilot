@@ -1,7 +1,49 @@
 import { memo, useContext, useState } from 'react';
+import { ThreadRepositories } from './githubRepositories';
 import { Actions } from './hooks';
-import { alertSummary } from './threadAlerts';
+import { Markdown } from './Markdown';
+import { alertSummary, WORDLESS_ALERT } from './threadAlerts';
 import type { Item } from './types';
+
+/** Each alert's summary: the banner renders with every change to its thread's messages. */
+const summaries = new WeakMap<Item, string>();
+function summaryOf(alert: Item): string {
+  let summary = summaries.get(alert);
+  if (summary === undefined) summaries.set(alert, (summary = alertSummary(alert.text)));
+  return summary;
+}
+
+/** An alert's text as one flowing line, with its bold, code and links. */
+function AlertText({
+  alert,
+  summary,
+  cwd,
+  openDocument,
+}: {
+  alert: Item;
+  summary: string;
+  cwd?: string;
+  openDocument?(path: string): void;
+}) {
+  const references = useContext(ThreadRepositories);
+  return (
+    <span className="thread-alert-text markdown" dir="auto">
+      {summary === WORDLESS_ALERT ? (
+        summary
+      ) : (
+        <Markdown
+          inline
+          text={alert.text}
+          at={alert.at}
+          threadId={alert.threadId}
+          cwd={cwd}
+          openDocument={openDocument}
+          {...references}
+        />
+      )}
+    </span>
+  );
+}
 
 /**
  * Surfaces undismissed `system` alerts that are not already visible as the
@@ -10,10 +52,15 @@ import type { Item } from './types';
  */
 export const ThreadAlertBanner = memo(function ThreadAlertBanner({
   alerts,
+  cwd,
+  openDocument,
   onJump,
   fail,
 }: {
   alerts: readonly Item[];
+  /** The thread's working directory, which the files an alert links are under. */
+  cwd?: string;
+  openDocument?(path: string): void;
   /** Scrolls to and highlights a transcript alert item by ID. */
   onJump?(id: string): void;
   fail(error: unknown): void;
@@ -92,10 +139,10 @@ export const ThreadAlertBanner = memo(function ThreadAlertBanner({
     </svg>
   );
 
-  // Single alert: compact one-row strip matching `ThreadNotice`.
+  // Single alert: a compact strip matching `ThreadNotice`, taller when its text needs it.
   if (alerts.length === 1) {
     const alert = alerts[0];
-    const summary = alertSummary(alert.text);
+    const summary = summaryOf(alert);
     const pending = pendingIds.has(alert.id);
     return (
       <div className="thread-notice-slot">
@@ -106,10 +153,10 @@ export const ThreadAlertBanner = memo(function ThreadAlertBanner({
           data-alert-id={alert.id}
         >
           {diamond}
-          <p className="thread-notice-text" title={alert.text || summary}>
-            <strong>Alert:</strong>
-            <span> {summary}</span>
-          </p>
+          <div className="thread-notice-text">
+            <strong>Alert:</strong>{' '}
+            <AlertText alert={alert} summary={summary} cwd={cwd} openDocument={openDocument} />
+          </div>
           <div className="thread-alert-actions">
             {onJump && (
               <button
@@ -166,13 +213,18 @@ export const ThreadAlertBanner = memo(function ThreadAlertBanner({
         </div>
         <ul className="thread-alert-list">
           {alerts.map((alert) => {
-            const summary = alertSummary(alert.text);
+            const summary = summaryOf(alert);
             const pending = pendingIds.has(alert.id);
             return (
               <li key={alert.id} className="thread-alert-row" data-alert-id={alert.id}>
-                <span className="thread-alert-row-text" title={alert.text || summary}>
-                  {summary}
-                </span>
+                <div className="thread-alert-row-text">
+                  <AlertText
+                    alert={alert}
+                    summary={summary}
+                    cwd={cwd}
+                    openDocument={openDocument}
+                  />
+                </div>
                 <div className="thread-alert-actions">
                   {onJump && (
                     <button

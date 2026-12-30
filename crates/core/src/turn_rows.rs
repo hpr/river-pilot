@@ -13,7 +13,7 @@
 //! thing said in a thread is found without reading its rows of tool calls.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -85,6 +85,60 @@ pub(crate) enum Change {
 /// One fold at a time: the projector and a reader's first `turns` call
 /// may both ask for the same thread.
 pub(crate) static FOLDING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// The threads whose rows a fold or a cleanup is writing, in one or more
+/// holds of the store lock (`Writing`).
+static WRITING: parking_lot::Mutex<BTreeSet<String>> = parking_lot::Mutex::new(BTreeSet::new());
+/// Woken when a thread leaves `WRITING`.
+static WRITTEN: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// Names a thread in `WRITING` from before its write's first hold until
+/// after its last.
+pub(crate) struct Writing(String);
+
+impl Writing {
+    pub(crate) fn start(thread: &str) -> Self {
+        WRITING.lock().insert(thread.to_owned());
+        Self(thread.to_owned())
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.lock().remove(&self.0);
+        WRITTEN.notify_all();
+    }
+}
+
+/// Runs `read` in a snapshot of the reader that holds no thread of
+/// `threads` half written: it waits for such a write to finish, and one
+/// that starts later commits nothing before the snapshot. A write of any
+/// other thread never holds it up. The reader is never held while waiting.
+pub(crate) fn read_whole<T>(
+    core: &Core,
+    threads: &[String],
+    read: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    let wanted = |writing: &BTreeSet<String>| threads.iter().any(|thread| writing.contains(thread));
+    loop {
+        {
+            let mut writing = WRITING.lock();
+            while wanted(&writing) {
+                WRITTEN.wait(&mut writing);
+            }
+        }
+        let reader = core.state.reader.lock();
+        let writing = WRITING.lock();
+        if wanted(&writing) {
+            continue;
+        }
+        let snapshot = reader.conn.unchecked_transaction()?;
+        log::head(&snapshot)?;
+        drop(writing);
+        let conn: &Connection = &snapshot;
+        return read(conn);
+    }
+}
 
 #[derive(Default)]
 struct CatchUpQueue {
@@ -483,6 +537,7 @@ fn write(
     at: At,
     mut pause: impl FnMut(),
 ) -> Result<()> {
+    let _writing = Writing::start(thread);
     let mut chunks = changes.chunks(WRITES).peekable();
     let mut clear = chunks.len() > 1;
     loop {
@@ -593,6 +648,7 @@ fn hold_guarded(
 /// writes its rows before this removes them, not after.
 pub(crate) fn forget(core: &Core, thread: &str) -> Result<()> {
     let _folding = FOLDING.lock();
+    let _writing = Writing::start(thread);
     core.state.store.lock_fair(|store| {
         store
             .conn

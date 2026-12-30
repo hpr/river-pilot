@@ -58,6 +58,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -110,6 +111,7 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
         connected = connection == ConnectionState.Open,
         queuesStart = store.threadStarts::queues,
         queuesSends = recipient != null && store.queuesSends(recipient.key),
+        switchingModel = recipient != null && switchingModel(store, recipient.key),
     )
     val attached = draftState.attachments
     val attacher = if (draftState.ready && options != null) {
@@ -204,12 +206,8 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
         onRemove = { draftState.attachments = draftState.attachments - it },
         draftProblem = { MessageDraftProblem(draftState) },
         listFolder = store::listFolder,
-        modelPicker = { target, close ->
-            ModelPicker(model, target.host, null, target.settings, onDismiss = close,
-                reset = { choose(target.withModel(null)) }) { picked ->
-                choose(target.withModel(picked))
-                true
-            }
+        modelMenu = { target, expanded, close, pill ->
+            DraftModelMenu(model, target, expanded, close, onChoose = { choose(target.withModel(it)) }, button = pill)
         },
         retryStorage = if (storageProblem) ({ store.threadStarts.retryStorage() }) else null,
         pending = pending,
@@ -244,6 +242,8 @@ internal class NewMessageDestination(
     private val connected: Boolean,
     private val queuesStart: (String) -> Boolean,
     private val queuesSends: Boolean,
+    /** The recipient awaits a model change, and takes no message until it settles. */
+    val switchingModel: Boolean = false,
 ) {
     val host = hosts.firstOrNull { it.id == options?.host }
     val warp = host?.warps?.firstOrNull { it.id == options?.warp }
@@ -260,7 +260,7 @@ internal class NewMessageDestination(
 
     fun sendable(editor: NewMessageEditor): Boolean {
         val ready = if (recipientId == null) canStart && (options?.warp == null || warp != null || editor.attempted)
-            else recipient != null && editor.attachments.isEmpty() && (recipient.hostOnline && connected || queuesSends)
+            else recipient != null && !switchingModel && editor.attachments.isEmpty() && (recipient.hostOnline && connected || queuesSends)
         return ready && !editor.locked && editor.canSubmit && editor.attacher?.busy != true && (editor.text.isNotBlank() || editor.attachments.isNotEmpty())
     }
 }
@@ -280,7 +280,8 @@ internal fun NewMessageDestination.NewMessageContent(
     onRemove: (Attachment) -> Unit,
     draftProblem: @Composable () -> Unit,
     listFolder: suspend (String, String?) -> RemoteFolder,
-    modelPicker: @Composable (NewThreadOptions, () -> Unit) -> Unit,
+    /** Wraps the model pill in its menu: the draft, whether it is open, and what closes it. */
+    modelMenu: @Composable (NewThreadOptions, Boolean, () -> Unit, @Composable () -> Unit) -> Unit,
     retryStorage: (() -> Unit)?,
     pending: List<QueuedThread>,
     queuedStart: @Composable (QueuedThread, String) -> Unit,
@@ -302,8 +303,9 @@ internal fun NewMessageDestination.NewMessageContent(
     var focusEditor by remember { mutableStateOf(false) }
     var warpMenu by remember { mutableStateOf(initialPanel == NewMessagePanel.Warps) }
     val creation = options?.takeIf { recipientId == null && host != null && canStart }
+    val keyboard = LocalSoftwareKeyboardController.current
     val legacy = host?.snapshot != null && host.snapshot?.capabilities?.newThreads != true
-    var models by remember(creation?.host) { mutableStateOf(initialPanel == NewMessagePanel.Models) }
+    var models by remember(creation?.host, online) { mutableStateOf(initialPanel == NewMessagePanel.Models) }
     PilotSheet(onDismiss, expandable = true, locked = starting, fillViewport = true, containerColor = RiverPilotPalette.page) {
         BoxWithConstraints(Modifier.fillMaxWidth().imePadding()) {
             val editorLimit = (maxHeight * 0.5f).coerceAtLeast(RiverPilotMetrics.touchTarget)
@@ -408,6 +410,11 @@ internal fun NewMessageDestination.NewMessageContent(
                                     }
                                     if (status != null) Text(status, Modifier.testTag("new-message-status"), style = MaterialTheme.typography.bodySmall)
                                 }
+                                if (switchingModel) Text(
+                                    stringResource(R.string.model_switching),
+                                    Modifier.testTag("new-message-status"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
                                 Spacer(Modifier.size(7.dp))
                                 var focused by remember { mutableStateOf(false) }
                                 ComposerSurface(focused) {
@@ -444,12 +451,14 @@ internal fun NewMessageDestination.NewMessageContent(
                                             Box(Modifier.weight(1f).padding(horizontal = 2.dp)) {
                                                 if (creation != null && (creation.settings != null || online && host?.snapshot?.capabilities?.modelSettings == true)) {
                                                     val settings = creation.settings
-                                                    ComposerModelPill(
-                                                        label = composerModelLabel(settings?.model.orEmpty(), settings?.effort, settings?.contextWindow, stringResource(R.string.destination_default_model)),
-                                                        enabled = !locked && online,
-                                                        onClick = { models = true },
-                                                        tag = "new-thread-model",
-                                                    )
+                                                    modelMenu(creation, models && !locked && online, { models = false }) {
+                                                        ComposerModelPill(
+                                                            label = composerModelLabel(settings?.model.orEmpty(), settings?.effort, settings?.contextWindow, stringResource(R.string.destination_default_model)),
+                                                            enabled = !locked && online,
+                                                            onClick = { keyboard?.hide(); models = true },
+                                                            tag = "new-thread-model",
+                                                        )
+                                                    }
                                                 }
                                             }
                                             ComposerSendButton(
@@ -537,5 +546,4 @@ internal fun NewMessageDestination.NewMessageContent(
             }
         }
     }
-    if (models && creation != null) modelPicker(creation) { models = false }
 }

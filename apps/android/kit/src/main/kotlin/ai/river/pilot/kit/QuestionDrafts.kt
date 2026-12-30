@@ -54,6 +54,8 @@ class QuestionDrafts(
     fun explain(host: String, item: Item, question: String, prompt: String) {
         val key = key(host, item)
         if (flow.value[key]?.explanations?.containsKey(question) == true) return
+        // The explanation is a turn, and must not run on a model being replaced.
+        if (store.isModelChangePending(ThreadKey(host, item.threadId))) return
         val request = UUID.randomUUID().toString()
         update(key) { it.copy(explanations = it.explanations + (question to request)) }
         store.send(host, item.threadId, prompt, request)

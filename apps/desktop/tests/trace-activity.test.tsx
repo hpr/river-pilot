@@ -3,6 +3,9 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { groupWork, WorkContent } from '../src/WorkBlock';
+import { Markdown } from '../src/Markdown';
+import { Reasoning } from '../src/Trace';
+import * as streamingMarkdownMod from '../src/streamingMarkdown';
 import { applyTranscriptEvent } from '../src/transcripts';
 import type { Item } from '../src/types';
 
@@ -137,4 +140,79 @@ it('labels hosted web search and code execution rows', async () => {
   expect(text).toContain('latest rust');
   expect(text).toContain('https://blog.rust-lang.org/');
   expect(text).toContain('Ran code');
+});
+
+it('uses incremental streaming markdown for an expanded running reasoning block and matches a full parse on completion', async () => {
+  const spy = vi.spyOn(streamingMarkdownMod, 'streamingMarkdown');
+  try {
+    const at = '2026-12-28T21:18:00Z';
+    const prelude = '*Reasoning step.*\n\n'.repeat(130);
+    const makeReasoning = (text: string, state: Item['state']): Item => ({
+      id: 'reason-1',
+      threadId: 'thread',
+      kind: 'reasoning',
+      state,
+      text,
+      at,
+    });
+
+    await act(async () => root.render(<Reasoning items={[makeReasoning(prelude, 'running')]} />));
+    // Collapsed by default: no markdown mounted yet.
+    expect(spy).toHaveBeenCalledTimes(0);
+
+    const details = container.querySelector<HTMLDetailsElement>('.reasoning-trace')!;
+    await act(async () => {
+      details.open = true;
+      details.dispatchEvent(new Event('toggle'));
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // Streaming updates reuse the same incremental renderer, and settling to complete
+    // produces output identical to a fresh non-streaming full parse.
+    const finalText = prelude + 'Final **reasoning** conclusion.';
+    await act(async () => root.render(<Reasoning items={[makeReasoning(finalText, 'running')]} />));
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    await act(async () =>
+      root.render(<Reasoning items={[makeReasoning(finalText, 'complete')]} />),
+    );
+    expect(spy).toHaveBeenCalledTimes(1);
+    const streamedHtml = container.querySelector('.reasoning-text')!.innerHTML;
+
+    const fullHost = document.createElement('div');
+    document.body.append(fullHost);
+    const fullRoot = createRoot(fullHost);
+    try {
+      await act(async () => fullRoot.render(<Markdown text={finalText} at={at} />));
+      expect(streamedHtml).toBe(fullHost.innerHTML);
+    } finally {
+      await act(async () => fullRoot.unmount());
+      fullHost.remove();
+    }
+
+    // Collapsing and re-opening a completed reasoning block mounts cleanly without streaming.
+    spy.mockClear();
+    await act(async () => {
+      details.open = false;
+      details.dispatchEvent(new Event('toggle'));
+    });
+    expect(container.querySelector('.reasoning-text')).toBeNull();
+    await act(async () => {
+      details.open = true;
+      details.dispatchEvent(new Event('toggle'));
+    });
+    expect(spy).toHaveBeenCalledTimes(0);
+    expect(container.querySelector('.reasoning-text')!.innerHTML).toBe(streamedHtml);
+
+    // A reasoning block that mounts already completed does not allocate a streaming cache.
+    spy.mockClear();
+    await act(async () =>
+      root.render(
+        <Reasoning items={[{ ...makeReasoning(finalText, 'complete'), id: 'reason-done' }]} />,
+      ),
+    );
+    expect(spy).toHaveBeenCalledTimes(0);
+  } finally {
+    spy.mockRestore();
+  }
 });

@@ -587,6 +587,7 @@ export type LocalAction = Extract<
       | 'move_thread'
       | 'set_persistent'
       | 'set_delegate'
+      | 'set_code_mode'
       | 'set_flag'
       | 'set_instructions'
       | 'open_document'
@@ -609,6 +610,7 @@ export function isLocalAction(action: Action): action is LocalAction {
     case 'move_thread':
     case 'set_persistent':
     case 'set_delegate':
+    case 'set_code_mode':
     case 'set_flag':
     case 'set_instructions':
     case 'open_document':
@@ -706,6 +708,10 @@ export function applyIntent(state: Snapshot, action: LocalAction): Snapshot {
     case 'set_delegate':
       return patch((thread) =>
         thread.delegate === action.delegate ? thread : { ...thread, delegate: action.delegate },
+      );
+    case 'set_code_mode':
+      return patch((thread) =>
+        !!thread.codeMode === action.codeMode ? thread : { ...thread, codeMode: action.codeMode },
       );
     case 'set_flag':
       return patch((thread) => {
@@ -1127,6 +1133,8 @@ export function touchedFields(action: Action): (keyof Thread)[] {
       return ['persistent'];
     case 'set_delegate':
       return ['delegate'];
+    case 'set_code_mode':
+      return ['codeMode'];
     case 'set_flag':
       return ['flags'];
     case 'set_instructions':
@@ -1142,13 +1150,16 @@ export function touchedFields(action: Action): (keyof Thread)[] {
 
 /** Deferred intents are kept per host: an edit made against an unreachable
  * host A must never be submitted to host B. */
-function storageKey(host: string | undefined): string {
+export function deferredKey(host: string | undefined): string {
   return `river-pilot-pending-intents:${host ?? 'local'}`;
 }
 
 /** Intents that could not reach the host, kept for replay after a reconnect. */
-export function loadDeferred(storage: Storage, host: string | undefined): Intent[] {
-  return readJsonArray(storage, storageKey(host)).filter(
+export function loadDeferred(
+  storage: Pick<Storage, 'getItem'>,
+  host: string | undefined,
+): Intent[] {
+  return readJsonArray(storage, deferredKey(host)).filter(
     (entry): entry is Intent =>
       entry !== null &&
       typeof entry === 'object' &&
@@ -1160,9 +1171,13 @@ export function loadDeferred(storage: Storage, host: string | undefined): Intent
   );
 }
 
-export function saveDeferred(storage: Storage, host: string | undefined, intents: Intent[]) {
-  if (intents.length) storage.setItem(storageKey(host), JSON.stringify(intents));
-  else storage.removeItem(storageKey(host));
+export function saveDeferred(
+  storage: Pick<Storage, 'setItem' | 'removeItem'>,
+  host: string | undefined,
+  intents: Intent[],
+) {
+  if (intents.length) storage.setItem(deferredKey(host), JSON.stringify(intents));
+  else storage.removeItem(deferredKey(host));
 }
 
 /** A readable one-line reason for an inline refusal note. */
@@ -1211,6 +1226,7 @@ function editName(action: Action): string {
     move_thread: 'move',
     set_persistent: 'persistence change',
     set_delegate: 'delegation change',
+    set_code_mode: 'Code Mode change',
     set_flag: 'flag change',
     set_instructions: 'instructions change',
     open_document: 'document change',

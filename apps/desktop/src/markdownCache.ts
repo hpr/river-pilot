@@ -8,9 +8,9 @@ import { remarkPlanIds } from './planIds';
 import { remarkPrLinks } from './prLinks';
 
 /** Maximum number of parsed chat Markdown HAST trees kept in the module LRU cache. */
-export const MARKDOWN_CACHE_MAX_ENTRIES = 512;
+export const MARKDOWN_CACHE_MAX_ENTRIES = 4096;
 /** Maximum estimated heap bytes retained by the chat Markdown HAST LRU cache. */
-export const MARKDOWN_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+export const MARKDOWN_CACHE_MAX_BYTES = 24 * 1024 * 1024;
 /** Largest single entry allowed into the cache so one huge message never flushes warm threads. */
 export const MARKDOWN_CACHE_MAX_ENTRY_BYTES = 1 * 1024 * 1024;
 /** Maximum number of compiled `remarkPrLinks` processors kept warm across active threads. */

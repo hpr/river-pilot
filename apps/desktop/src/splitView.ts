@@ -219,6 +219,8 @@ export interface PaneReveal {
   threadId: string;
   itemId?: string;
   needId?: string;
+  /** Where the chat was being read when a step comes back to it; null at its latest. */
+  openAt?: NonNullable<Thread['scrollAnchor']> | null;
   nonce: string;
 }
 

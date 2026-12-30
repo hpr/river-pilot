@@ -123,7 +123,7 @@ describe('First working folder', () => {
     await back.click();
     await continueButton().waitForDisplayed();
     await back.click();
-    const resume = $('.welcome-setup .row').$('button=Continue');
+    const resume = $('.welcome-setup').$('button=Continue');
     await resume.waitForDisplayed();
     await browser.saveScreenshot(join(process.env.RIVER_PILOT_TEST_RESULTS, 'connect.png'));
     await resume.click();

@@ -149,6 +149,7 @@ fn populate(store: &mut Store) -> Result<()> {
         color: 3,
         style: Default::default(),
         shared_host: None,
+        standing_orders: None,
     })?;
     for (id, title) in [
         (SHIP, "River Pilot iOS: first-class native client"),
@@ -173,6 +174,7 @@ fn populate(store: &mut Store) -> Result<()> {
         arguments: json!({"command": "swift test", "description": "Run RiverPilotKit tests"}),
         output: Some("Executed 24 tests, with 0 failures".into()),
         exit_code: None,
+        exec_trace: None,
     });
     store.event(&json!({"kind":"item","threadId":SHIP,"item":tool}))?;
     store.event(&json!({"kind":"item","threadId":SHIP,"item":item("a1", SHIP, ItemKind::Assistant, ItemState::Complete, "Done. `RelayClient` reconnects with jittered backoff.\n\n```swift\nlet relay = RelayClient(url: relayURL)\n```\n\n- re-sends `snapshot` on every connect\n- pins ISRG roots")}))?;
@@ -182,6 +184,7 @@ fn populate(store: &mut Store) -> Result<()> {
         arguments: json!({"query": "Origin"}),
         output: None,
         exit_code: None,
+        exec_trace: None,
     });
     store.event(&json!({"kind":"item","threadId":SHIP,"item":running}))?;
     store.event(&json!({"kind":"tools","threadId":SHIP,"running":["t2"],"waiting":true}))?;
@@ -268,6 +271,7 @@ fn sidebar_order_fixture() -> Result<Value> {
         color: 0,
         style: Default::default(),
         shared_host: None,
+        standing_orders: None,
     })?;
     for (id, title) in [(SHIP, "A"), (REVIEW, "A-child"), (JANITOR, "B"), (c, "C")] {
         let mut thread = owner.create(id, title, workspace())?;
@@ -391,6 +395,7 @@ fn fixtures(store: &Store) -> Result<Vec<(&'static str, Value)>> {
                 arguments: json!({"command": "cargo test -p river-pilot-relay"}),
                 output: None,
                 exit_code: None,
+                exec_trace: None,
             });
             runtime(
                 SHIP,
@@ -406,6 +411,7 @@ fn fixtures(store: &Store) -> Result<Vec<(&'static str, Value)>> {
                 arguments: json!({"command": "cargo test -p river-pilot-relay"}),
                 output: Some("test result: ok. 19 passed".into()),
                 exit_code: None,
+                exec_trace: None,
             });
             runtime(
                 SHIP,
@@ -455,6 +461,7 @@ fn fixtures(store: &Store) -> Result<Vec<(&'static str, Value)>> {
                     )),
                     input_id: "u1".into(),
                     priority: crate::notify::Priority::Urgent,
+                    alert_text: None,
                 }
             )
         ),
@@ -561,6 +568,7 @@ fn fixtures(store: &Store) -> Result<Vec<(&'static str, Value)>> {
                     color: 7,
                     style: Default::default(),
                     shared_host: None,
+                    standing_orders: None,
                 }
             ])
         ),

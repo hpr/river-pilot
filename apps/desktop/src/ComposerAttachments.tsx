@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useContext } from 'react';
+import { memo, useContext } from 'react';
 import { isPicture, isVideo, localPreview, pathReference } from './attachmentPreviews';
 import type { AttachmentFilePreview } from './filePreviews';
 import { FileHost, Files } from './hooks';
@@ -25,7 +25,7 @@ export interface Upload {
  * that cannot be shown), each with a button that takes it out. A file
  * still uploading shows dimmed with a spinner.
  */
-export function ComposerAttachments({
+export const ComposerAttachments = memo(function ComposerAttachments({
   attachments,
   uploading,
   locked,
@@ -131,4 +131,4 @@ export function ComposerAttachments({
       ))}
     </ul>
   );
-}
+});

@@ -44,12 +44,14 @@ use tracing::{info, warn};
 use crate::{
     app::Core,
     phone_approval::{AllowError, Transports},
+    phone_endpoint::EndpointState,
     phone_identity::Identity,
-    phone_iroh::Lines,
+    phone_iroh::{Lines, Reach},
     phone_pairing::{
         Offers, PATH_DIRECT, PATH_RELAYED, PATH_WSS, PairedPhone, Refusal, clean_name,
     },
     phone_server::{CLOSE_AGAIN, CLOSE_NOT_PAIRED, Hangup, REMOVED, Server, Sockets},
+    relay_access::{self, Held},
 };
 
 /// How soon a listener that could not start tries again.
@@ -279,7 +281,7 @@ pub(crate) fn configure_locked(core: &Core) {
                 config.connections.as_ref(),
                 config.phones_moved,
             ),
-            config.connections.clone(),
+            relay_access::read(&config),
             config.shared_daemon.enabled,
         )
     };
@@ -315,16 +317,27 @@ pub(crate) fn configure_locked(core: &Core) {
     let team_on = !shared_daemon
         && !core.state.peers.is_shared()
         && crate::team_sharing::team_iroh_wanted(core);
-    let needs = (phones_on || ssh_inbound || ssh_outbound || team_on).then(|| {
+    let chosen = connections.unwrap_or_default();
+    let settings = crate::relay_access::usable(chosen.clone());
+    let mut now = crate::phone_endpoint::needs();
+    if let Some(now) = &mut now {
+        now.settings = settings.clone();
+    }
+    let needs = (phones_on || ssh_inbound || ssh_outbound || team_on).then_some(
         crate::phone_endpoint::EndpointNeeds {
-            settings: connections.unwrap_or_default(),
+            settings,
             phones: phones_on,
             ssh_inbound,
             ssh_outbound,
             team: team_on,
-        }
-    });
-    crate::phone_endpoint::want(core, needs);
+        },
+    );
+    // If only the settings change, that can wait.
+    let waits = now == needs && crate::relay_access::holds(&chosen);
+    if !waits || !crate::phone_endpoint::hold(core) {
+        crate::phone_endpoint::want(core, needs);
+    }
+    crate::relay_access::look_again();
     crate::team_sharing::sync_directory_reconcile_worker(core);
     CONTROL.listen.send_if_modified(|current| {
         let changed = *current != listen;
@@ -395,15 +408,21 @@ pub(crate) async fn supervise(core: Core) {
     }
     migrate(&core, None).await;
     log_migration_notice(&core);
+    configure(&core);
+    crate::relay_access::resume(&core).await;
     let duplicate_key_watcher = watch_duplicate_key(&core);
     let endpoint_supervisor = tokio::spawn(crate::phone_endpoint::supervise(core.clone()));
+    // Not before the settings are in: without them it would sign this computer
+    // off.
+    let relay_access = tokio::spawn(crate::relay_access::keep(core.clone()));
     #[cfg(test)]
     {
         let mut tasks = TEST_TASKS.lock();
         tasks.push(duplicate_key_watcher.abort_handle());
         tasks.push(endpoint_supervisor.abort_handle());
+        tasks.push(relay_access.abort_handle());
     }
-    struct AbortOnDrop([tokio::task::JoinHandle<()>; 2]);
+    struct AbortOnDrop([tokio::task::JoinHandle<()>; 3]);
     impl Drop for AbortOnDrop {
         fn drop(&mut self) {
             for handle in &self.0 {
@@ -411,8 +430,7 @@ pub(crate) async fn supervise(core: Core) {
             }
         }
     }
-    let _children = AbortOnDrop([duplicate_key_watcher, endpoint_supervisor]);
-    configure(&core);
+    let _children = AbortOnDrop([duplicate_key_watcher, endpoint_supervisor, relay_access]);
     let mut listen = CONTROL.listen.subscribe();
     loop {
         let wanted = listen.borrow_and_update().clone();
@@ -1405,7 +1423,7 @@ pub fn phones(core: &Core) -> Result<Vec<Phone>> {
 /// the migration notice is still to show, the duplicate-key warning, and
 /// the paired phones.
 pub fn status(core: &Core) -> Result<Value> {
-    let (setting, connections, moving) = {
+    let (setting, connections, moving, hosted) = {
         let config = core.state.config.lock();
         let connections = match (&config.connections, &config.phones_moving) {
             (Some(c), _) => Some(Connections {
@@ -1428,6 +1446,7 @@ pub fn status(core: &Core) -> Result<Value> {
             config.phones.clone(),
             connections,
             config.phones_moving.clone(),
+            config.hosted_relays,
         )
     };
     let closed = core
@@ -1447,6 +1466,7 @@ pub fn status(core: &Core) -> Result<Value> {
         "listener": *CONTROL.listener.lock(),
         "notice": notice_path(core).exists().then_some("relays"),
         "duplicateKey": duplicate_key,
+        "hosted": relay_access::status(hosted),
         // This daemon turns phones off by itself once none is paired
         // (`rest`). A window keeps the switch for one that does not say so.
         "rests": true,
@@ -1726,7 +1746,7 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
         }
         "phone_addresses" => Ok(json!({"addresses": addresses().await})),
         "phone_pair" => {
-            let offer = blocking(Box::new(pair)).await?;
+            let offer = make_code(core, pair).await?;
             // A window turns phones on for its code, and off again after it.
             if params["rest"] == true
                 && let Some(id) = offer["offer"].as_str()
@@ -1744,7 +1764,12 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
         }
         "phone_pair_state" => {
             let offer = text("offer", "An offer id")?;
-            Ok(json!(CONTROL.offers.state(&offer)))
+            let mut state = json!(CONTROL.offers.state(&offer));
+            if relay_access::offered() && state["state"] == "open" {
+                // The one the link names may be gone by now.
+                state["relay"] = json!(crate::phone_endpoint::home_relay());
+            }
+            Ok(state)
         }
         "phone_pair_cancel" => {
             let offer = text("offer", "An offer id")?;
@@ -1944,19 +1969,20 @@ fn validate_peer_offer(
 fn mint_peer_offer(
     core: &Core,
     offers: &Offers,
-    ready: Option<(String, crate::phone_iroh::Reach)>,
+    ready: impl FnOnce() -> Option<(String, Reach)>,
     from: &str,
     via: String,
     key: crate::phone_pairing::ValidatedP256Key,
     name: String,
 ) -> Result<Value> {
-    let (id, reach) = ready.with_context(|| {
-        format!("Phones cannot connect to {name} yet; wait until its connection is ready")
-    })?;
-    let offer = while_on(core, || {
-        offers.open_for_device_if(from, via, key, || {
+    let (id, reach, offer) = while_on(core, || {
+        let (id, reach) = ready().with_context(|| {
+            format!("Phones cannot connect to {name} yet; wait until its connection is ready")
+        })?;
+        let offer = offers.open_for_device_if(from, via, key, || {
             !(core.state.peers.is_shared() || core.state.config.lock().shared_daemon.enabled)
-        })
+        })?;
+        Ok((id, reach, offer))
     })?;
     let link = link_v2(
         &id,
@@ -1977,22 +2003,8 @@ fn mint_peer_offer(
 
 pub(crate) async fn pair_for_peer(core: &Core, from: &str, public_key: &str) -> Result<Value> {
     let (c, f, k) = (core.clone(), from.to_owned(), public_key.to_owned());
-    type Made = Result<Value, (String, Option<RestLater>)>;
-    let (name, rest_later) = match tokio::task::spawn_blocking(move || -> Result<Made> {
+    let (name, rest_later) = tokio::task::spawn_blocking(move || -> Result<_> {
         let (via, key, name, phones) = validate_peer_offer(&c, &f, &k)?;
-        if phones == Some(true)
-            && let Some(ready) = crate::phone_endpoint::ready_for_pairing()
-        {
-            return Ok(Ok(mint_peer_offer(
-                &c,
-                &CONTROL.offers,
-                Some(ready),
-                &f,
-                via,
-                key,
-                name,
-            )?));
-        }
         let mut rest_later = None;
         if phones.is_none() {
             let device = key.device_id();
@@ -2029,34 +2041,33 @@ pub(crate) async fn pair_for_peer(core: &Core, from: &str, public_key: &str) -> 
                 );
             }
         }
-        Ok(Err((name, rest_later)))
+        Ok((name, rest_later))
     })
     .await
-    .context("phone_pair_offer task ended")??
-    {
-        Ok(offer) => return Ok(offer),
-        Err(waits) => waits,
-    };
-    let ready =
-        crate::phone_endpoint::wait_for_pairing_ready(river_pilot_net::endpoint::STEP_DEADLINE)
-            .await
-            .with_context(|| {
-                format!("Phones cannot connect to {name} yet; wait until its connection is ready")
-            })?;
-    let (c, f, k) = (core.clone(), from.to_owned(), public_key.to_owned());
-    tokio::task::spawn_blocking(move || {
+    .context("phone_pair_offer task ended")??;
+    crate::phone_endpoint::wait_for_pairing_ready(river_pilot_net::endpoint::STEP_DEADLINE)
+        .await
+        .with_context(|| {
+            format!("Phones cannot connect to {name} yet; wait until its connection is ready")
+        })?;
+    let (from, public_key) = (from.to_owned(), public_key.to_owned());
+    make_code(core, move |core, held| {
         // Kept until the code is open, which then keeps phones on.
-        let _rest_later = rest_later;
-        pair_for_peer_with(&c, &CONTROL.offers, Some(ready), &f, &k)
+        let _rest_later = &rest_later;
+        let ready = || {
+            let (id, mut reach) = crate::phone_endpoint::ready_for_pairing()?;
+            reach.relays = linked(held, &reach).relays;
+            Some((id, reach))
+        };
+        pair_for_peer_with(core, &CONTROL.offers, ready, &from, &public_key)
     })
     .await
-    .context("phone_pair_offer task ended")?
 }
 
 pub(crate) fn pair_for_peer_with(
     core: &Core,
     offers: &Offers,
-    ready: Option<(String, crate::phone_iroh::Reach)>,
+    ready: impl FnOnce() -> Option<(String, Reach)>,
     from: &str,
     public_key: &str,
 ) -> Result<Value> {
@@ -2071,17 +2082,63 @@ pub(crate) fn pair_for_peer_with(
 /// Why no code is made now.
 const PHONES_OFF: &str = "Phones are turned off or not ready yet: run `river-pilot-daemon phones enable`, and wait until phones can connect";
 
+/// Opens a pairing code with `open`, which reads the relays its link names as it
+/// does ([`while_on`]). Hosted relays may ask for a pass, and on a first pairing
+/// this computer registers for it, which restarts its endpoint: that is waited
+/// for, and until it is connected to one of them.
+async fn make_code(
+    core: &Core,
+    open: impl Fn(&Core, &Held) -> Result<Value> + Send + Sync + 'static,
+) -> Result<Value> {
+    use crate::phone_endpoint::{home_relay, snapshot, wait_for_pairing_ready};
+    let ready = || wait_for_pairing_ready(river_pilot_net::endpoint::STEP_DEADLINE);
+    // Whoever makes the link says so if the endpoint is not ready.
+    let hosted = relay_access::applies(core) && ready().await.is_ok();
+    let held = Arc::new(match hosted {
+        true => relay_access::hold().await,
+        false => Held::new(None),
+    });
+    let open = Arc::new(open);
+    // Iroh takes up to five seconds to choose a relay. Without one the link
+    // has no pass. A phone that asked through a linked computer waits for
+    // fifteen seconds in all.
+    let until = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let needs_relay = || held.has_pass() && relay_access::registered();
+        let connected = async {
+            while ready().await.is_ok() && needs_relay() && home_relay().is_none() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let late = !hosted || tokio::time::timeout_at(until, connected).await.is_err();
+        let (core, held, open) = (core.clone(), held.clone(), open.clone());
+        let opened = tokio::task::spawn_blocking(move || open(&core, &held)).await?;
+        // The settings can change up to the moment it opens.
+        if opened.is_ok() || late || snapshot().0 != EndpointState::Starting {
+            return opened;
+        }
+    }
+}
+
+fn linked(held: &Held, reach: &Reach) -> relay_access::Linked {
+    held.link(
+        &reach.relays,
+        crate::phone_endpoint::home_relay().as_deref(),
+    )
+}
+
 /// Opens a pairing code and the link a phone scans, with its QR code as SVG
 /// for a window and as text for a terminal. Only the Iroh path pairs: the
 /// link is a version 2 one, naming this computer's endpoint id.
-fn pair(core: &Core) -> Result<Value> {
-    let Some((id, reach)) = crate::phone_endpoint::ready_for_pairing() else {
-        bail!("{PHONES_OFF}");
-    };
-    let offer = while_on(core, || CONTROL.offers.open())?;
+fn pair(core: &Core, held: &Held) -> Result<Value> {
+    let (id, reach, linked, offer) = while_on(core, || {
+        let (id, reach) = crate::phone_endpoint::ready_for_pairing().context(PHONES_OFF)?;
+        let linked = linked(held, &reach);
+        Ok((id, reach, linked, CONTROL.offers.open()?))
+    })?;
     let link = link_v2(
         &id,
-        &reach.relays,
+        &linked.relays,
         &reach.lookup,
         &reach.addrs,
         &offer.code,
@@ -2098,6 +2155,8 @@ fn pair(core: &Core) -> Result<Value> {
         "text": qr_text(&link)?,
         "expiresAt": offer.expires_at,
         "remaining": remaining,
+        "relay": linked.relay,
+        "directOnly": linked.direct_only,
     }))
 }
 

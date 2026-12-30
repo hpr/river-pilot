@@ -139,14 +139,19 @@ pub enum TestInput {
         to_x: f64,
         to_y: f64,
         width: f64,
+        /// The mouse button as GDK numbers it: 8 and 9 are a mouse's side buttons.
+        #[serde(default = "primary_button")]
+        button: u32,
     },
     /// A press and release of the key GDK names `key` (`e`, `Return`),
-    /// with Control and Shift held as asked, which GTK hands to the
+    /// with Control, Shift and Alt held as asked, which GTK hands to the
     /// window's focus, the web view (`frame_keys.rs`).
     Key {
         key: String,
         ctrl: bool,
         shift: bool,
+        #[serde(default)]
+        alt: bool,
     },
 }
 
@@ -179,8 +184,20 @@ fn deliver(view: &webkit2gtk::WebView, input: &TestInput) -> Result<()> {
             to_x,
             to_y,
             width,
-        } => return deliver_drag(view, (*x, *y), (*to_x, *to_y), *width),
-        TestInput::Key { key, ctrl, shift } => return deliver_key(view, key, *ctrl, *shift),
+            button,
+        } => return deliver_drag(view, (*x, *y), (*to_x, *to_y), *width, *button),
+        TestInput::Key {
+            key,
+            ctrl,
+            shift,
+            alt,
+        } => {
+            let mut held = gdk::ModifierType::empty();
+            held.set(gdk::ModifierType::CONTROL_MASK, *ctrl);
+            held.set(gdk::ModifierType::SHIFT_MASK, *shift);
+            held.set(gdk::ModifierType::MOD1_MASK, *alt);
+            return deliver_key(view, key, held);
+        }
         TestInput::FontDpi { dpi } => {
             let settings = gtk::Settings::default().context("no GTK settings")?;
             // GTK counts it in 1024ths of a dot per inch.
@@ -271,7 +288,12 @@ fn deliver(view: &webkit2gtk::WebView, input: &TestInput) -> Result<()> {
     Ok(())
 }
 
-/// A drag of the primary mouse button from `from` to `to`, in the page's
+#[cfg(feature = "desktop-test")]
+fn primary_button() -> u32 {
+    1
+}
+
+/// A drag of the mouse button `button` from `from` to `to`, in the page's
 /// CSS pixels of a page `width` of them wide: a press, the pointer's moves
 /// with the button held, and the release, queued as a mouse's are.
 #[cfg(feature = "desktop-test")]
@@ -280,6 +302,7 @@ fn deliver_drag(
     from: (f64, f64),
     to: (f64, f64),
     width: f64,
+    button: u32,
 ) -> Result<()> {
     use gtk::glib::translate::ToGlibPtrMut;
 
@@ -299,6 +322,12 @@ fn deliver_drag(
         let (root_x, root_y) = target.root_coords(x as i32, y as i32);
         (x, y, f64::from(root_x), f64::from(root_y))
     };
+    // GDK marks only its first five buttons as held.
+    let held = if button == 1 {
+        gdk::ffi::GDK_BUTTON1_MASK
+    } else {
+        0
+    };
     let mut events = Vec::new();
     for (kind, step) in [
         (gdk::EventType::ButtonPress, 0),
@@ -306,10 +335,10 @@ fn deliver_drag(
     ] {
         let (x, y, x_root, y_root) = at(step);
         let mut event = gdk::Event::new(kind);
-        let button = event
+        let press = event
             .downcast_mut::<gdk::EventButton>()
             .context("a new button event")?;
-        let raw: *mut gdk::ffi::GdkEventButton = button.to_glib_none_mut().0;
+        let raw: *mut gdk::ffi::GdkEventButton = press.to_glib_none_mut().0;
         // SAFETY: `raw` is the new event's own button record. The window
         // reference given here is the event's, which freeing it drops.
         unsafe {
@@ -319,12 +348,8 @@ fn deliver_drag(
             (*raw).y = y;
             (*raw).x_root = x_root;
             (*raw).y_root = y_root;
-            (*raw).button = 1;
-            (*raw).state = if step == 0 {
-                0
-            } else {
-                gdk::ffi::GDK_BUTTON1_MASK
-            };
+            (*raw).button = button;
+            (*raw).state = if step == 0 { 0 } else { held };
         }
         events.push(event);
     }
@@ -345,7 +370,7 @@ fn deliver_drag(
             (*raw).y = y;
             (*raw).x_root = x_root;
             (*raw).y_root = y_root;
-            (*raw).state = gdk::ffi::GDK_BUTTON1_MASK;
+            (*raw).state = held;
         }
         events.push(event);
     }
@@ -361,7 +386,7 @@ fn deliver_drag(
 /// A press and release of the key GDK names `name`, with Control and Shift
 /// held as asked, queued as a keyboard's are.
 #[cfg(feature = "desktop-test")]
-fn deliver_key(view: &webkit2gtk::WebView, name: &str, ctrl: bool, shift: bool) -> Result<()> {
+fn deliver_key(view: &webkit2gtk::WebView, name: &str, held: gdk::ModifierType) -> Result<()> {
     use gtk::glib::translate::ToGlibPtrMut;
 
     let target = view.window().context("the web view is not realized")?;
@@ -381,13 +406,6 @@ fn deliver_key(view: &webkit2gtk::WebView, name: &str, ctrl: bool, shift: bool) 
         .first()
         .map(gdk::KeymapKey::keycode)
         .context("no key on the keyboard types it")?;
-    let mut state = 0;
-    if ctrl {
-        state |= gdk::ffi::GDK_CONTROL_MASK;
-    }
-    if shift {
-        state |= gdk::ffi::GDK_SHIFT_MASK;
-    }
     for kind in [gdk::EventType::KeyPress, gdk::EventType::KeyRelease] {
         let mut event = gdk::Event::new(kind);
         let key = event
@@ -399,7 +417,7 @@ fn deliver_key(view: &webkit2gtk::WebView, name: &str, ctrl: bool, shift: bool) 
         unsafe {
             (*raw).window = target.to_glib_full();
             (*raw).time = gtk::current_event_time();
-            (*raw).state = state;
+            (*raw).state = held.bits();
             (*raw).keyval = *keyval;
             (*raw).hardware_keycode = u16::try_from(keycode).context("a key code")?;
         }

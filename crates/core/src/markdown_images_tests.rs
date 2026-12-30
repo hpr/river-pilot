@@ -492,6 +492,7 @@ async fn capture_preserves_confinement_privacy_and_protected_roots() -> Result<(
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     let withheld_err = handle_in_with_session_policy(
         &core,
@@ -545,6 +546,7 @@ async fn capture_preserves_confinement_privacy_and_protected_roots() -> Result<(
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+        peer_supports_warp_orders: false,
     };
     let allowed = handle_in_with_session_policy(
         &core,

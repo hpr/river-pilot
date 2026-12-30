@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{
         Arc,
@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    model::{Delegation, Placement, Setup, SetupState, Status, Workspace},
+    model::{Delegation, Placement, Setup, SetupState, Status, Thread, Workspace},
     questions::Answer,
-    store::Store,
+    store::{CacheSizes, Store, cache_sizes},
 };
 
 /// A store dropped inside a hand-written savepoint closes without SQLite
@@ -7065,6 +7065,7 @@ fn warp(id: &str, name: &str) -> crate::warps::Warp {
         color: 0,
         style: Default::default(),
         shared_host: None,
+        standing_orders: None,
     }
 }
 
@@ -9878,14 +9879,14 @@ async fn sqlite_pragmas_and_reader_pool_size_are_configured() -> Result<()> {
     };
     assert_eq!(
         pragmas(&store.conn)?,
-        (crate::store::WRITER_CACHE_SIZE_KIB, 2, 0),
-        "writer connection must use 64 MiB cache_size, MEMORY temp_store, and mmap_size=0"
+        (crate::store::writer_cache_size_kib(), 2, 0),
+        "writer connection must use the writer cache_size, MEMORY temp_store, and mmap_size=0"
     );
     let reader = store.archive_reader()?;
     assert_eq!(
         pragmas(&reader.conn)?,
-        (crate::store::READER_CACHE_SIZE_KIB, 2, 0),
-        "archive_reader connection must use 16 MiB cache_size, MEMORY temp_store, and mmap_size=0"
+        (crate::store::reader_cache_size_kib(), 2, 0),
+        "archive_reader connection must use the reader cache_size, MEMORY temp_store, and mmap_size=0"
     );
     drop(reader);
     drop(store);
@@ -9896,8 +9897,8 @@ async fn sqlite_pragmas_and_reader_pool_size_are_configured() -> Result<()> {
         count += 1;
         assert_eq!(
             pragmas(&conn.conn)?,
-            (crate::store::READER_CACHE_SIZE_KIB, 2, 0),
-            "each reader pool connection must use 16 MiB cache_size, MEMORY temp_store, and mmap_size=0"
+            (crate::store::reader_cache_size_kib(), 2, 0),
+            "each reader pool connection must use the reader cache_size, MEMORY temp_store, and mmap_size=0"
         );
         Ok(())
     })?;
@@ -10148,5 +10149,314 @@ async fn thread_unread_items_upgrades_existing_db_online_without_blocking_open()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     assert_eq!(rows, vec![(live_thread, 3, "old-unread-keep".to_owned())]);
+    Ok(())
+}
+
+#[test]
+fn sqlite_page_caches_scale_with_physical_memory() {
+    const GIB: u64 = 1 << 30;
+    let mib = |writer: i64, reader: i64| CacheSizes {
+        writer_kib: writer << 10,
+        reader_kib: reader << 10,
+    };
+    for (gib, writer, reader) in [
+        (8, 64, 16),
+        (16, 64, 16),
+        (32, 64, 16),
+        (128, 256, 64),
+        (256, 512, 128),
+        (512, 512, 128),
+    ] {
+        assert_eq!(
+            cache_sizes(Some(gib * GIB), None),
+            mib(writer, reader),
+            "{gib} GiB"
+        );
+    }
+    assert_eq!(cache_sizes(None, None), mib(64, 16));
+    assert_eq!(cache_sizes(Some(8 * GIB), Some("1024")), mib(1024, 256));
+    assert_eq!(cache_sizes(Some(8 * GIB), Some("8")), mib(16, 4));
+    assert_eq!(cache_sizes(Some(8 * GIB), Some("100000")), mib(4096, 1024));
+    for invalid in ["", "lots", "1.5", "64MiB", " 64"] {
+        assert_eq!(
+            cache_sizes(Some(256 * GIB), Some(invalid)),
+            mib(512, 128),
+            "{invalid:?}"
+        );
+    }
+}
+
+/// Inserts a copy of `template` per `(id, position)` straight into the
+/// table, in one transaction.
+fn insert_thread_rows(
+    store: &Store,
+    template: &Thread,
+    rows: impl IntoIterator<Item = (String, i64)>,
+) -> Result<()> {
+    let tx = store.conn.unchecked_transaction()?;
+    for (id, position) in rows {
+        let mut thread = template.clone();
+        thread.id = id;
+        thread.position = position;
+        tx.execute(
+            "INSERT INTO threads VALUES(?1,?2)",
+            params![thread.id, serde_json::to_string(&thread)?],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The cached threads equal a fresh read of the table in SQL's order.
+fn assert_thread_cache_matches_table(store: &Store) -> Result<()> {
+    let table: Vec<Value> = store
+        .conn
+        .prepare("SELECT body FROM threads ORDER BY json_extract(body,'$.position'),id")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .map(|body| {
+            Ok(serde_json::to_value(serde_json::from_str::<Thread>(
+                &body?,
+            )?)?)
+        })
+        .collect::<Result<_>>()?;
+    let cached: Vec<Value> = store.with_threads(|threads| {
+        threads
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<Vec<Value>>>()
+    })??;
+    assert_eq!(cached, table);
+    Ok(())
+}
+
+/// Where each cached thread's id string lives: a thread parsed again from
+/// its row moves, one left alone stays.
+fn thread_id_addresses(store: &Store) -> Result<HashMap<String, usize>> {
+    store.with_threads(|threads| {
+        threads
+            .iter()
+            .map(|thread| (thread.id.clone(), thread.id.as_ptr().addr()))
+            .collect()
+    })
+}
+
+/// The ids whose cached thread was parsed again since `before`.
+fn reparsed(store: &Store, before: &HashMap<String, usize>) -> Result<Vec<String>> {
+    let mut moved: Vec<String> = thread_id_addresses(store)?
+        .into_iter()
+        .filter(|(id, address)| before.get(id) != Some(address))
+        .map(|(id, _)| id)
+        .collect();
+    moved.sort();
+    Ok(moved)
+}
+
+fn cached_title(store: &Store, id: &str) -> Result<String> {
+    store
+        .with_threads(|threads| {
+            threads
+                .iter()
+                .find(|thread| thread.id == id)
+                .map(|thread| thread.title.clone())
+        })?
+        .with_context(|| format!("thread {id} is not cached"))
+}
+
+#[test]
+fn thread_cache_rereads_changed_rows_in_sql_order() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+    let template = store.thread(&id)?;
+    insert_thread_rows(
+        &store,
+        &template,
+        [
+            ("c", 5),
+            ("a", 5),
+            ("b", -3),
+            ("d", 0),
+            ("e", 5),
+            ("ab", i64::MAX),
+        ]
+        .map(|(id, position)| (id.to_owned(), position)),
+    )?;
+    assert_thread_cache_matches_table(&store)?;
+
+    let before = thread_id_addresses(&store)?;
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.title','Renamed','$.status','running') WHERE id='d'",
+        [],
+    )?;
+    assert_eq!(cached_title(&store, "d")?, "Renamed");
+    assert_eq!(reparsed(&store, &before)?, ["d"]);
+    assert_thread_cache_matches_table(&store)?;
+
+    for (id, position) in [("e", 4), ("b", 5), ("ab", i64::MIN), ("a", 0)] {
+        let before = thread_id_addresses(&store)?;
+        store.conn.execute(
+            "UPDATE threads SET body=json_set(body,'$.position',?2) WHERE id=?1",
+            params![id, position],
+        )?;
+        assert_thread_cache_matches_table(&store)?;
+        assert_eq!(reparsed(&store, &before)?, [id]);
+    }
+
+    let before = thread_id_addresses(&store)?;
+    insert_thread_rows(&store, &template, [("aa".to_owned(), 5)])?;
+    assert_thread_cache_matches_table(&store)?;
+    assert_eq!(reparsed(&store, &before)?, ["aa"]);
+
+    store.conn.execute("DELETE FROM threads WHERE id='c'", [])?;
+    assert_thread_cache_matches_table(&store)?;
+    assert!(reparsed(&store, &before)?.iter().all(|id| id == "aa"));
+    Ok(())
+}
+
+#[test]
+fn thread_cache_reads_back_savepoint_rollbacks() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+    let retitle = |store: &Store, title: &str| {
+        store.conn.execute(
+            "UPDATE threads SET body=json_set(body,'$.title',?2) WHERE id=?1",
+            params![id, title],
+        )
+    };
+    store.atomically("outer", |store| {
+        retitle(store, "Outer")?;
+        assert_eq!(cached_title(store, &id)?, "Outer");
+        let inner = store.atomically("inner", |store| -> Result<()> {
+            retitle(store, "Inner")?;
+            assert_eq!(cached_title(store, &id)?, "Inner");
+            anyhow::bail!("roll back the inner savepoint")
+        });
+        assert!(inner.is_err());
+        assert_eq!(cached_title(store, &id)?, "Outer");
+        assert_thread_cache_matches_table(store)
+    })?;
+    assert_eq!(cached_title(&store, &id)?, "Outer");
+    assert_thread_cache_matches_table(&store)?;
+
+    store.conn.execute_batch("SAVEPOINT raw")?;
+    retitle(&store, "Raw")?;
+    assert_eq!(cached_title(&store, &id)?, "Raw");
+    store.conn.execute_batch("ROLLBACK TO raw; RELEASE raw")?;
+    assert_eq!(cached_title(&store, &id)?, "Outer");
+    assert_thread_cache_matches_table(&store)?;
+    Ok(())
+}
+
+#[test]
+fn thread_cache_reloads_after_another_connection_commits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+    let template = store.thread(&id)?;
+    insert_thread_rows(&store, &template, (0..10).map(|n| (format!("t{n}"), n)))?;
+    let reader = store.archive_reader()?;
+    let before = thread_id_addresses(&store)?;
+    let reader_before = thread_id_addresses(&reader)?;
+    let other = rusqlite::Connection::open(root.path().join("threads.sqlite"))?;
+    other.execute(
+        "UPDATE threads SET body=json_set(body,'$.title','Elsewhere') WHERE id='t3'",
+        [],
+    )?;
+    assert_eq!(cached_title(&store, "t3")?, "Elsewhere");
+    assert_eq!(reparsed(&store, &before)?.len(), before.len());
+    assert_thread_cache_matches_table(&store)?;
+    assert_eq!(cached_title(&reader, "t3")?, "Elsewhere");
+    assert_eq!(
+        reparsed(&reader, &reader_before)?.len(),
+        reader_before.len()
+    );
+
+    let reader_before = thread_id_addresses(&reader)?;
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.title','Writer') WHERE id='t4'",
+        [],
+    )?;
+    assert_eq!(cached_title(&reader, "t4")?, "Writer");
+    assert_eq!(
+        reparsed(&reader, &reader_before)?.len(),
+        reader_before.len()
+    );
+    assert_thread_cache_matches_table(&reader)?;
+    Ok(())
+}
+
+#[test]
+fn thread_cache_rereads_one_row_of_seven_thousand_and_reloads_past_256() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+    let template = store.thread(&id)?;
+    insert_thread_rows(
+        &store,
+        &template,
+        (0..7000).map(|n| (format!("t{n:04}"), 7000 - n)),
+    )?;
+    let all = thread_id_addresses(&store)?.len();
+    assert_eq!(all, 7001);
+
+    let before = thread_id_addresses(&store)?;
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.status','running') WHERE id='t1234'",
+        [],
+    )?;
+    assert_eq!(reparsed(&store, &before)?, ["t1234"]);
+
+    let before = thread_id_addresses(&store)?;
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.title','Batch') WHERE id IN (SELECT id FROM threads WHERE id LIKE 't%' ORDER BY id LIMIT 256)",
+        [],
+    )?;
+    assert_eq!(reparsed(&store, &before)?.len(), 256);
+    assert_thread_cache_matches_table(&store)?;
+
+    let before = thread_id_addresses(&store)?;
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.title','Overflow') WHERE id IN (SELECT id FROM threads WHERE id LIKE 't%' ORDER BY id LIMIT 257)",
+        [],
+    )?;
+    assert_eq!(reparsed(&store, &before)?.len(), all);
+    assert_thread_cache_matches_table(&store)?;
+    Ok(())
+}
+
+#[test]
+fn enriched_running_placeholder_persists_as_placeholder_item_and_stays_unfinished_on_fork()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+    let call = river_pilot_harness::Item::FunctionCall(river_pilot_harness::item::FunctionCall {
+        kind: river_pilot_harness::item::FunctionCallTag::FunctionCall,
+        call_id: "slow_1".into(),
+        name: "bash".into(),
+        arguments: json!({"command": "sleep 30", "description": "Long build"}).to_string(),
+        id: None,
+        native_step: None,
+    });
+    let placeholder_text =
+        river_pilot_harness::context::running_placeholder("slow_1", Some("Long build"));
+    let placeholder = river_pilot_harness::Item::function_call_output("slow_1", &placeholder_text);
+
+    crate::agent::persist_item(&mut store, &id, &call)?;
+    crate::agent::persist_item(&mut store, &id, &placeholder)?;
+    let kind: String = store.conn.query_row(
+        "SELECT json_extract(body,'$.kind') FROM events WHERE thread_id=?1 ORDER BY seq DESC LIMIT 1",
+        rusqlite::params![&id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(kind, crate::agent::PLACEHOLDER_ITEM);
+
+    let forked = store.fork(&id, None)?;
+    let forked_history = serde_json::to_string(&store.history(&forked.id)?.active)?;
+    assert!(
+        forked_history.contains("source thread") || forked_history.contains("unfinished"),
+        "fork must keep unfinished-call warning for enriched placeholder: {forked_history}"
+    );
     Ok(())
 }

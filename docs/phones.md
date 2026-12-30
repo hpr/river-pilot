@@ -78,10 +78,16 @@ free yet, Settings says so and the daemon tries again after 250 ms, then at
 twice the wait each time up to 30 seconds, until the endpoint starts or the
 settings change. No other failed start is retried on a timer.
 
-Changing the relays or lookup tells every connected phone the new ones
-first, then restarts the endpoint; phones come back at once. Turning phones
-off closes every phone's connection with 4004, ends any pairing waiting for
-Allow, and closes every open code. Pairings stay.
+A change of these settings restarts the endpoint. Connected phones first
+hear where this computer will be, for at most 5 seconds, and come back at
+once. They are told its old addresses beside the new ones, in case a new
+port is taken and changed back. Without a relay, a phone follows a new port
+or address only if it is connected as that changes, and the port is not 0:
+the next one is not known yet then. If you change these settings twice within
+a few seconds, a phone may have to be paired again. Phones keep what they are
+told, so none is ever told that there is neither a relay nor an address.
+Turning phones off closes every phone's connection with 4004, ends any
+pairing waiting for Allow, and closes every open code. Pairings stay.
 
 Headless: `river-pilot-daemon phones enable [--relays …] [--lookup …] [--listen …]
 [--port …]`, and `river-pilot-daemon phones disable`.

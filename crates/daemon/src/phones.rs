@@ -559,8 +559,7 @@ pub fn phones(dirs: &Dirs, args: PhonesArgs) -> Result<()> {
                         Ok(())
                     }
                     None => bail!(
-                        "Phones are allowed in the settings, but the daemon did not confirm within {} seconds that they can connect. `river-pilot-daemon phones` shows when they can.",
-                        SETTLE.as_secs()
+                        "Phones are allowed in the settings, but the daemon did not confirm in time that they can connect. `river-pilot-daemon phones` shows when they can."
                     ),
                 };
             }
@@ -602,8 +601,7 @@ pub fn phones(dirs: &Dirs, args: PhonesArgs) -> Result<()> {
                     Ok(())
                 }
                 None => bail!(
-                    "Phones are allowed in the settings, but the daemon did not confirm within {} seconds that they can connect. `river-pilot-daemon phones` shows when they can.",
-                    SETTLE.as_secs()
+                    "Phones are allowed in the settings, but the daemon did not confirm in time that they can connect. `river-pilot-daemon phones` shows when they can."
                 ),
             }
         }
@@ -633,8 +631,7 @@ pub fn phones(dirs: &Dirs, args: PhonesArgs) -> Result<()> {
                     Ok(())
                 }
                 None => bail!(
-                    "Phones are turned off in the settings, but the daemon did not confirm within {} seconds that they stopped, so phones may still connect. `river-pilot-daemon phones` shows when they stop.",
-                    SETTLE.as_secs()
+                    "Phones are turned off in the settings, but the daemon did not confirm in time that they stopped, so phones may still connect. `river-pilot-daemon phones` shows when they stop."
                 ),
             }
         }
@@ -691,7 +688,7 @@ fn list_or_word(text: &str, words: &[&str]) -> Value {
 }
 
 /// How long `enable` and `disable` wait for the listener to say how the
-/// change went.
+/// change went, unless the daemon says that it is still at it.
 const SETTLE: Duration = Duration::from_secs(10);
 
 struct Daemon {
@@ -779,14 +776,16 @@ impl Daemon {
     }
 
     /// Reads the status until `done` says it shows the change: the status
-    /// that does, or `None` when `SETTLE` passes first. The deadline is
-    /// absolute: each read runs on its own thread and is abandoned at the
-    /// deadline, however the daemon dribbles its answer, and an answer that
-    /// comes later is not taken.
+    /// that does, or `None` once `SETTLE` has passed, or `SETTLES_WITHIN`
+    /// while the daemon says that it is still at it. Each read runs on its own
+    /// thread and is abandoned then, and after `SETTLE` at the latest, however
+    /// the daemon dribbles its answer. An answer that comes later is not taken.
     fn settle(&self, done: impl Fn(&Value) -> bool) -> Result<Option<Value>> {
-        let deadline = std::time::Instant::now() + SETTLE;
+        let started = std::time::Instant::now();
+        let mut limit = SETTLE;
         loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let asked = std::time::Instant::now();
+            let left = limit.saturating_sub(started.elapsed()).min(SETTLE);
             if left < Duration::from_millis(1) {
                 return Ok(None);
             }
@@ -800,18 +799,16 @@ impl Daemon {
             });
             match rx.recv_timeout(left) {
                 Ok(Ok(status)) if done(&status) => return Ok(Some(status)),
-                Ok(Ok(_)) => {}
-                Ok(Err(_)) if std::time::Instant::now() >= deadline => return Ok(None),
+                Ok(Ok(status)) if endpoint_settled(&status) => limit = SETTLE,
+                Ok(Ok(_)) => limit = river_pilot_core::phone_endpoint::SETTLES_WITHIN,
+                Ok(Err(_)) if asked.elapsed() >= left => return Ok(None),
                 Ok(Err(error)) => return Err(error),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(None),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     bail!("the status call to the daemon ended without an answer")
                 }
             }
-            std::thread::sleep(
-                Duration::from_millis(100)
-                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
-            );
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -844,7 +841,14 @@ pub(crate) fn describe(status: &Value) -> String {
                 endpoint["id"].as_str().unwrap_or_default(),
                 endpoint["port"]
             ));
+            let hosted = &status["hosted"];
             let relays = match &connections["relays"] {
+                _ if hosted["chosen"] == true && hosted["without"].is_null() => {
+                    "River Pilot's relays".to_owned()
+                }
+                _ if hosted["chosen"] == true => {
+                    "n0.computer's public relays, for now. River Pilot's relays are chosen; Settings → Phones says why they are not used".to_owned()
+                }
                 Value::String(word) if word == "public" => "n0.computer's public relays".to_owned(),
                 Value::String(word) if word == "none" => {
                     "none: phones reach it directly only (same network or VPN)".to_owned()

@@ -29,10 +29,15 @@ const answered = new Set<string>();
 let changes = 0;
 const changedAt = new Map<string, number>();
 
-/** Shows the states of the accounts answered for that are offered, or on. */
+/**
+ * Shows the states of the accounts answered for that are offered, on, or have
+ * something to say (`notice`). So one that is shown may be neither offered nor
+ * on: only an `offered` one may be asked about.
+ */
 function publish() {
   offers = [...states.values()].filter(
-    (offer) => answered.has(offer.account) && (offer.offered || offer.enabled),
+    (offer) =>
+      answered.has(offer.account) && (offer.offered || offer.enabled || Boolean(offer.notice)),
   );
   for (const listener of listeners) listener();
 }
@@ -199,8 +204,14 @@ export async function setSharing(offer: SharingOffer, enabled: boolean): Promise
   if (answer.offer) acceptChange(answer.offer);
   else if (!answer.changed) {
     // Taken, but not read back: as answered, until the read this asks for
-    // says more.
-    acceptChange({ ...offer, enabled, asked: true });
+    // says more. What the service said of the state before no longer holds.
+    acceptChange({
+      ...offer,
+      enabled,
+      asked: true,
+      notice: undefined,
+      stoppedOnUpgrade: undefined,
+    });
     void refreshSharing();
   }
   return answer.changed;

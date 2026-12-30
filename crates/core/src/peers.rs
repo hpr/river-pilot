@@ -53,6 +53,11 @@ pub trait Session: Send + Sync {
     fn connection(&self) -> u64 {
         0
     }
+    /// Counts the link's data connections, as `connection` counts its
+    /// control ones: the data half drops and opens again on its own.
+    fn data_connection(&self) -> u64 {
+        0
+    }
     /// How long the peer that opened this link has sent nothing over it,
     /// its pings included. `None` for a link this daemon dialed, which
     /// pings the peer itself and stops being `connected` when the peer
@@ -177,6 +182,10 @@ impl Session for Link {
 
     fn connection(&self) -> u64 {
         Link::connection(self)
+    }
+
+    fn data_connection(&self) -> u64 {
+        Link::data_connection(self)
     }
 
     fn woke(&self) -> Option<Duration> {
@@ -803,6 +812,9 @@ impl Peer {
     }
 }
 
+#[cfg(test)]
+type Look = Box<dyn FnOnce(&Core) + Send>;
+
 /// Every linked peer, by host id. A dialed host is listed before its id is
 /// known under `dialing`, so the interface can show it connecting.
 #[derive(Default)]
@@ -825,6 +837,9 @@ pub struct Peers {
     /// Hosts whose daemon answered but refused the link (shared mode,
     /// identity mismatch, or duplicate-host conflict), by name, with why.
     pub refused: Mutex<HashMap<String, String>>,
+    /// Looks once when a new link is about to be accepted or refused.
+    #[cfg(test)]
+    pub undecided: Mutex<Option<Look>>,
     /// Hosts running an older daemon from before hosts (`!understands_hosts`)
     /// that need a River Pilot update, by name, with why. Kept separate from
     /// `refused` so the UI offers Update River Pilot instead of labeling them
@@ -1072,6 +1087,51 @@ impl Peers {
 
     pub fn get(&self, host: &str) -> Option<Arc<Peer>> {
         self.by_host.lock().get(host).cloned()
+    }
+
+    pub(crate) fn personal_peer_host_ids(&self) -> Vec<String> {
+        self.by_host
+            .lock()
+            .values()
+            .filter(|peer| !peer.is_shared())
+            .map(|peer| peer.host.clone())
+            .collect()
+    }
+
+    pub(crate) fn unready_personal_peer_names(&self) -> Vec<String> {
+        let by_host = self.by_host.lock();
+        let connected_names: HashSet<String> = by_host
+            .values()
+            .filter(|peer| peer.session.connected())
+            .map(|peer| peer.name.clone())
+            .collect();
+        let shared_names: HashSet<String> = by_host
+            .values()
+            .filter(|peer| peer.is_shared())
+            .map(|peer| peer.name.clone())
+            .collect();
+        drop(by_host);
+        let mut names: Vec<String> = self
+            .dialing
+            .lock()
+            .iter()
+            .filter(|(name, link)| {
+                !link.is_remote_shared()
+                    && !shared_names.contains(*name)
+                    && !connected_names.contains(*name)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.extend(
+            self.outdated
+                .lock()
+                .keys()
+                .filter(|name| !shared_names.contains(*name))
+                .cloned(),
+        );
+        names.sort();
+        names.dedup();
+        names
     }
 
     pub fn by_name(&self, name: &str) -> Option<Arc<Peer>> {
@@ -2270,6 +2330,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::APPROVE_FOR_THREAD,
     link::LINKED_SIGN_IN,
     link::REQUEST_OUTCOMES,
+    link::CODE_MODE,
     link::PAGE_REPLY,
     link::CANONICAL_DOCUMENT_PATHS,
     link::RICH_HTML_BRIEFS,
@@ -2291,6 +2352,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     // refused.
     crate::simulator::lifecycle::LIFECYCLE_CAPABILITY,
     crate::simulator::permissions::CONSENT_CAPABILITY,
+    crate::warps::WARP_STANDING_ORDERS_CAPABILITY,
 ];
 
 /// What this daemon says it runs, in its hello and as it dials: every
@@ -2518,6 +2580,9 @@ fn dial_with_shared(
             require_simulator_probe: false,
             peer_supports_thread_flags: caps.iter().any(|cap| cap == crate::link::THREAD_FLAGS),
             peer_supported_flags: crate::link::supported_flags(&caps),
+            peer_supports_warp_orders: caps
+                .iter()
+                .any(|cap| cap == crate::warps::WARP_STANDING_ORDERS_CAPABILITY),
         };
         // Called as the call's line is read (`link::answer`): registered now,
         // the hash is found by the cancel behind it on the same connection.
@@ -2783,6 +2848,18 @@ impl Events for Sink {
                 .unwrap_or(true)
     }
 
+    /// Counts only while this is the link `host` is listed under: not from one
+    /// that was refused or replaced, nor from a shared daemon.
+    fn on_iroh_route(&self, host: &str, route: &link::wire::IrohRoute) {
+        let Some(client) = self.client.lock().clone() else {
+            return;
+        };
+        let session: Arc<dyn Session> = client.clone();
+        crate::iroh_hosts::learn_route(&self.core, &self.name, route, || {
+            !client.is_remote_shared() && self.core.state.peers.listed(host, &session)
+        });
+    }
+
     /// The far end said it is a shared daemon: remembered so at once, before
     /// anything is copied from it, and moved to `shared-hosts.toml`. A
     /// shared daemon that may not be that host (`check_shared_host_identity`)
@@ -2985,7 +3062,11 @@ impl Sink {
         let upgrade_status = state.get("migration").is_some()
             || (state["state"] == "incompatible" && state["refused"] != true);
         if !stopped && (connected || upgrade_status) {
-            self.core.state.peers.refused.lock().remove(&self.name);
+            // A host that names itself stays refused until it is accepted below:
+            // this link may be refused as well.
+            if !connected || state["daemon"]["host"].as_str().is_none() {
+                self.core.state.peers.refused.lock().remove(&self.name);
+            }
             self.core.state.peers.outdated.lock().remove(&self.name);
         }
         if !stopped
@@ -3063,7 +3144,13 @@ impl Sink {
                     );
                 }
             }
-            if !listed {
+            if listed {
+                self.core.state.peers.refused.lock().remove(&self.name);
+            } else {
+                #[cfg(test)]
+                if let Some(look) = self.core.state.peers.undecided.lock().take() {
+                    look(&self.core);
+                }
                 match self
                     .core
                     .state
@@ -3071,6 +3158,7 @@ impl Sink {
                     .register_dialed(&self.name, &client, id)
                 {
                     Ok(true) => {
+                        self.core.state.peers.refused.lock().remove(&self.name);
                         *self.host.lock() = Some(id.to_owned());
                         show_selection(&self.core, id, &client);
                     }
@@ -3710,6 +3798,26 @@ pub(crate) async fn receive_outbox_with_policy(
                         sender_flags.into_iter().collect();
                     policy.require_thread_flags(actor, &sender_set)?;
                 }
+                if event.kind == crate::delegation::PeerKind::Watch
+                    && !event.mandatory
+                    && let Some(watch_event) = event.watch_event.or_else(|| {
+                        crate::delegation::WatchEvent::from_digest_text(&event.text, &event.from)
+                    })
+                    && !(watch_event == crate::delegation::WatchEvent::Stalled
+                        && store.is_active_request_caller(&event.from, recipient)?)
+                    && !if event.text.starts_with("Model gateway") {
+                        store.watch_allows_gateway_digest(
+                            recipient,
+                            &event.from,
+                            &event.text,
+                            watch_event,
+                        )?
+                    } else {
+                        store.watch_allows_digest(recipient, &event.from, watch_event)?
+                    }
+                {
+                    return Ok(json!({"id": id, "filtered": true}));
+                }
                 // Commit durably under `FULL` before acknowledging: on `Ok`,
                 // the remote sender permanently deletes its outbox row, so a
                 // receiver power cut cannot drop an acknowledged peer event.
@@ -3725,6 +3833,22 @@ pub(crate) async fn receive_outbox_with_policy(
             crate::delegation::emit_peers(core, recipient, std::slice::from_ref(&event));
             core.state.agent.wake_peer(core, recipient)?;
             Ok(json!({"id": id, "event": event.id}))
+        }
+        "warp_orders_ready" => {
+            let mut visited: HashSet<String> = body["visited"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            crate::warps::require_mesh_supports_warp_orders(core, &mut visited).await?;
+            core.state
+                .store
+                .lock()
+                .with_durable_commit(|store| crate::store::fence_warp_orders_conn(&store.conn))?;
+            Ok(json!({"id": id, "ready": true}))
         }
         "watch" => match core
             .state

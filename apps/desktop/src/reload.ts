@@ -1,9 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { flushDrafts } from './composerDrafts';
 import { closeAllTaggedBrowserTabs } from './linkActions';
 import { saveBeforeExit } from './quit';
 import { report } from './report';
+import { listenHere } from './windowEvents';
 
 /** Reloads the page, dropping anything not yet on disk. */
 export function reloadNow() {
@@ -35,7 +35,7 @@ export function listenForReload(
   reload: () => void = reloadNow,
   flush: () => Promise<void> = flushDrafts,
 ) {
-  return listen('river-pilot-reload', () => {
+  return listenHere('river-pilot-reload', () => {
     void invoke('reload_heard').catch(() => {});
     reloadAfterSaving(reload, flush).catch((error: unknown) => {
       void report(error);

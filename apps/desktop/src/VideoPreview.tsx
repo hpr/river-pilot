@@ -291,7 +291,7 @@ function VideoLightbox({
       return;
     }
     const video = videoRef.current;
-    if (!video) return;
+    if (!video || event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key === ' ' && event.target === dialogRef.current) {
       event.preventDefault();
       if (video.paused) void video.play().catch(() => {});

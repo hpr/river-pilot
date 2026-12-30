@@ -77,7 +77,12 @@ it('enables a command only when the window can run it', () => {
   expect(command('swap_panes').enabled).toBe(false);
   expect(command('swap_panes', context({ split: true })).enabled).toBe(true);
   const running = context({ thread: thread({ status: 'running' }) });
-  expect(command('cycle_effort', running).enabled).toBe(false);
+  const waiting = context({ thread: thread({ status: 'waiting' }) });
+  for (const id of ['cycle_effort', 'cycle_context', 'cycle_favorite_model']) {
+    expect(command(id, none).enabled).toBe(false);
+    expect(command(id, running).enabled).toBe(true);
+    expect(command(id, waiting).enabled).toBe(true);
+  }
   expect(
     command('toggle_split', context({ thread: thread({ placement: 'retired' }) })).enabled,
   ).toBe(false);

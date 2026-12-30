@@ -354,6 +354,46 @@ class ThreadAlertsTest {
     }
 
     @Test
+    fun tappedNotificationReplacesPriorTabAndStackSoBackLeadsToTheThreadList() {
+        model.alerts.choose(true)
+        refresh(row)
+        refresh(waiting)
+        val firstTap = shadowOf(notes.single().notification.contentIntent).savedIntent
+        model.start()
+        settle { model.store.host(pair.hostId)?.hasCurrentSnapshot == true }
+        val other = ThreadKey(pair.hostId, "other-thread")
+        val target = ThreadKey(pair.hostId, row.id)
+        model.open(other)
+        model.select(AppTab.Docs)
+        model.openPlan(pair.hostId, "plan-1")
+        model.alerts.open(firstTap)
+        settle { model.route == target }
+        assertEquals(AppTab.Threads, model.selectedTab)
+        model.back()
+        assertEquals(AppTab.Threads, model.selectedTab)
+        assertNull(model.currentRoute)
+        model.select(AppTab.Docs)
+        assertEquals(AppRoute.Plan(pair.hostId, "plan-1"), model.currentRoute)
+
+        // Even when the notified thread is already on top of another thread, Back goes to the list.
+        checkNotNull(app.getSystemService(NotificationManager::class.java)).cancelAll()
+        model.alerts.background()
+        model.alerts.paused()
+        refresh(row)
+        refresh(waiting)
+        val secondTap = shadowOf(notes.single().notification.contentIntent).savedIntent
+        model.select(AppTab.Threads)
+        model.open(other)
+        model.open(target)
+        model.alerts.open(secondTap)
+        settle { !model.retains(other) }
+        assertEquals(target, model.route)
+        model.back()
+        assertEquals(AppTab.Threads, model.selectedTab)
+        assertNull(model.currentRoute)
+    }
+
+    @Test
     fun newerNavigationWinsWhileAColdTapIsWaitingForTheFirstSnapshot() {
         model.alerts.choose(true)
         refresh(row)

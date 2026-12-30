@@ -317,6 +317,7 @@ fn events_archive_zero_row_limit_percentile_and_corrupt_bounds() -> Result<()> {
         rows: 3,
         bytes: 100,
         stored: 50,
+        reclaimed: 0,
         holds: vec![
             Duration::from_millis(1),
             Duration::from_millis(5),
@@ -462,6 +463,7 @@ fn overflow_and_utf8_truncation_guards_never_panic() -> Result<()> {
         changed_files: None,
         checks: Vec::new(),
         expected_checks: Vec::new(),
+        required_checks_error: None,
         reviews: vec![Review {
             author: "alice".into(),
             state: "APPROVED".into(),
@@ -859,6 +861,7 @@ async fn loopback_listener_binds_and_link_read_lines_enforces_cap() -> Result<()
     let mut arriving_states = Vec::new();
     read_lines(
         &input[..],
+        &std::sync::atomic::AtomicBool::new(false),
         || true,
         |partial| arriving_states.push(partial),
         |line| {
@@ -1175,6 +1178,7 @@ fn fuzz_parsers_and_sanitizers_never_panic_or_hang() {
             rows: 1,
             bytes: 1,
             stored: 1,
+            reclaimed: 0,
             holds: vec![Duration::from_micros(rng.next_u64() % 1_000_000)],
         };
         let _ = report.hold_percentile(p);

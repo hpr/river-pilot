@@ -1518,11 +1518,13 @@ async fn old_peer_without_artifact_sharing_capability_unaffected_and_incompatibl
         require_simulator_probe: false,
         peer_supports_thread_flags: false,
         peer_supported_flags: BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     let compatible_policy = CallPolicy {
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+        peer_supports_warp_orders: false,
     };
     let peer_actor = Actor::Peer("legacy-peer".into());
 
@@ -2438,6 +2440,7 @@ async fn peer_and_shared_client_and_agent_file_shares_confined_to_workspace() ->
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     let peer_err = handle_in_with_policy(
         &core,
@@ -3951,6 +3954,7 @@ async fn unicode_entities_explicit_cwd_offline_reconcile_caller_auth_and_nontext
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+        peer_supports_warp_orders: false,
     };
     assert!(
         handle_in_with_policy(
@@ -4197,6 +4201,7 @@ async fn peer_artifact_preflight_errors_unified_and_cross_thread_reshare_disclos
         require_simulator_probe: false,
         peer_supports_thread_flags: false,
         peer_supported_flags: BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     for (kind, target_ref) in [
         ("plan", priv_plan_id.as_str()),
@@ -5851,6 +5856,7 @@ async fn unthreaded_outside_workspace_share_hidden_and_inaccessible_to_peer_and_
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+        peer_supports_warp_orders: false,
     };
 
     // Both `Actor::Peer` and `SharedClient` MUST receive `"Not available on this host"` for
@@ -6690,6 +6696,7 @@ async fn cross_link_share_approval_executes_on_owner_while_peer_and_shared_clien
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+        peer_supports_warp_orders: false,
     };
     let all_ops: [(&str, Value); 8] = [
         ("share_providers", json!({})),
@@ -10946,6 +10953,7 @@ async fn peer_artifact_shares_end_to_end_forwards_all_four_ops_and_keeps_local_o
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+        peer_supports_warp_orders: false,
     };
     let (hub_to_owner_calls, _) = register_stub_peer(
         &hub,
@@ -11268,11 +11276,13 @@ async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Re
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+        peer_supports_warp_orders: false,
     };
     let no_flags_policy = CallPolicy {
         require_simulator_probe: false,
         peer_supports_thread_flags: false,
         peer_supported_flags: BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
 
     // Admit personal peer `hub` on `owner`, plus live-shared and remembered-shared peers.
@@ -12415,6 +12425,7 @@ async fn peer_created_shares_preserve_owning_computer_guarantees() -> Result<()>
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::from(["private".to_owned(), TEST_ISOLATED_FLAG.to_owned()]),
+        peer_supports_warp_orders: false,
     };
     register_stub_peer(
         &hub,
@@ -12810,6 +12821,7 @@ async fn peer_artifact_shares_upload_deadline_covers_slow_uploads_and_requires_c
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+        peer_supports_warp_orders: false,
     };
     let seen_requires = Arc::new(Mutex::new(Vec::new()));
     hub.state.peers.register(Arc::new(crate::peers::Peer::new(
@@ -12923,6 +12935,7 @@ async fn shared_client_data_stream_suppresses_share_events_in_events_and_tail_mo
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         };
         let core_clone = core.clone();
         let clients_clone = clients.clone();
@@ -13173,6 +13186,7 @@ async fn peer_revoke_and_list_reauthorize_after_mid_flight_private_or_delegation
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+        peer_supports_warp_orders: false,
     };
     register_stub_peer(
         &owner,
@@ -13872,6 +13886,7 @@ async fn a_linked_computer_asks_first_and_the_owner_checks() -> Result<()> {
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+        peer_supports_warp_orders: false,
     };
     let shares = crate::link::PEER_ARTIFACT_SHARES.to_owned();
     let preview = crate::link::PEER_SHARE_PREVIEW.to_owned();

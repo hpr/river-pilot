@@ -411,8 +411,8 @@ describe('sidebar thread row file drop', () => {
     rowAButton.focus();
     expect(document.activeElement).toBe(rowAButton);
 
+    // Every navigation is saved, so what is saved changes with any.
     const historyBefore = sessionStorage.getItem(NAVIGATION_KEY);
-    expect(historyBefore).not.toBeNull();
     await act(async () => {
       drag('drop', rowAButton, [new File(['img'], 'only-pic.png', { type: 'image/png' })]);
     });

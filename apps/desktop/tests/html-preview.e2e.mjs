@@ -662,7 +662,7 @@ describe('HTML file preview', () => {
     );
   });
 
-  it('unmounts hidden HTML preview tabs and skips post-load iframe hash entries on both button and native Back', async () => {
+  it('unmounts hidden HTML preview tabs, and Back leaves a page whatever its own links did', async () => {
     await startProbeListener();
     const firstThread = randomUUID();
     const secondThread = randomUUID();
@@ -737,14 +737,18 @@ describe('HTML file preview', () => {
       }
     };
 
-    // 1. Title-bar Back skips both post-load iframe fragment entries in one action.
+    // 1. Title-bar Back leaves the page in one step, though its links moved within it twice.
     await openAndPushHashes();
     await $('button[aria-label="Back"]').click();
     await frame().waitForExist({ reverse: true });
 
-    // 2. Native browser Back (`window.history.back()`) skips both post-load fragment entries too.
+    // 2. So does a mouse's side button, which the web view offers the page as wry sends it.
     await openAndPushHashes();
-    await browser.execute(() => window.history.back());
+    await browser.execute((selector) => {
+      const release = new MouseEvent('mouseup', { button: 3, bubbles: true, cancelable: true });
+      document.querySelector(selector).dispatchEvent(release);
+      if (!release.defaultPrevented) window.history.back();
+    }, FRAME);
     await frame().waitForExist({ reverse: true });
 
     // 3. Switching to another document tab unmounts the hidden HTML preview iframe completely.

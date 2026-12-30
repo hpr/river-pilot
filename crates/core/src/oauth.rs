@@ -3197,6 +3197,10 @@ impl SessionAuth for PinnedAuth {
 }
 
 impl Account for Session {
+    fn sign_in(&self) -> u64 {
+        self.epoch()
+    }
+
     fn ready(&self) -> bool {
         !self.retired() && self.status().ready
     }

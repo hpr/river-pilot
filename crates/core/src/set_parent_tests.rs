@@ -315,12 +315,12 @@ fn a_move_under_a_shared_thread_is_refused() -> Result<()> {
         target_kind: ShareTargetKind::Thread,
         target_id: chief.clone(),
         host_ids: vec![host.clone()],
-        audience_kind: AudienceKind::Peers,
+        audience_kind: AudienceKind::Emails,
         permission: SharePermission::Read,
         writes_paused: false,
         acl: vec![AclRecipient {
-            kind: RecipientKind::Peer,
-            id: "peer".into(),
+            kind: RecipientKind::Email,
+            id: "peer@example.com".into(),
         }],
     })?;
     let error = store.set_parent(&worker, &captain).unwrap_err();

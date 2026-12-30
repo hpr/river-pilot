@@ -437,16 +437,101 @@ import Testing
         }
     }
 
-    @Test func taskItemsAreTakenApart() {
-        let blocks = MarkdownParser.blocks("- [x] done\n- [ ] todo\n- plain")
-        guard case .list(_, _, let items) = blocks.first, case .paragraph(_, let first) = items[0].first,
-            case .paragraph(_, let second) = items[1].first, case .paragraph(_, let third) = items[2].first
-        else {
-            Issue.record("no list")
+    @Test func taskItemsParseAllThreeStatesAndLeavePlainBulletsAlone() {
+        let blocks = MarkdownParser.blocks("""
+            - [x] Done lowercase
+            - [X] Done uppercase
+            - [/] In progress step
+            - [ ] Todo step
+            - plain bullet
+            - see [/] here
+            - [/]no-space
+            - [/]
+            - [ ] keep [/] as written
+            - ☑ literal ballot box
+            """)
+        guard case .list(_, false, let items) = blocks.first, items.count == 10 else {
+            Issue.record("unexpected list: \(blocks)")
             return
         }
-        #expect(MarkdownParser.task(first)! == (true, "done"))
-        #expect(MarkdownParser.task(second)! == (false, "todo"))
-        #expect(MarkdownParser.task(third) == nil)
+        func firstParagraph(_ item: MarkdownListItem) -> String? {
+            guard case .paragraph(_, let inline) = item.blocks.first else { return nil }
+            return inline
+        }
+        #expect(items.map(\.task) == [.done, .done, .inProgress, .todo, nil, nil, nil, nil, .todo, nil])
+        #expect(items.map(firstParagraph) == [
+            "Done lowercase",
+            "Done uppercase",
+            "In progress step",
+            "Todo step",
+            "plain bullet",
+            "see [/] here",
+            "[/]no-space",
+            "[/]",
+            "keep [/] as written",
+            "☑ literal ballot box",
+        ])
+        #expect(MarkdownTaskState.done.accessibilityLabel == "Done")
+        #expect(MarkdownTaskState.inProgress.accessibilityLabel == "In progress")
+        #expect(MarkdownTaskState.todo.accessibilityLabel == "To do")
+    }
+
+    @Test func taskItemsPreserveFormattingLinksNestingAndOrderedLists() {
+        let blocks = MarkdownParser.blocks("""
+            1. [x] **Merge:** done
+            2. [/] **Building:** [PR #12](https://example.com/pr/12) with `swift test`
+               - [x] Unit tests
+               - [/] [Simulator run](https://example.com/ci)
+               - [ ] Snapshot check
+            3. [ ]\tRelease to staging
+            """)
+        guard case .list(_, true, let items) = blocks.first, items.count == 3 else {
+            Issue.record("unexpected ordered task list: \(blocks)")
+            return
+        }
+        #expect(items.map(\.task) == [.done, .inProgress, .todo])
+        guard case .paragraph(_, let p0) = items[0].blocks.first,
+            case .paragraph(_, let p1) = items[1].blocks.first,
+            case .list(_, false, let nested) = items[1].blocks.last,
+            case .paragraph(_, let p2) = items[2].blocks.first
+        else {
+            Issue.record("unexpected structure: \(items)")
+            return
+        }
+        #expect(p0 == "**Merge:** done")
+        #expect(p1 == "**Building:** [PR #12](https://example.com/pr/12) with `swift test`")
+        #expect(p2 == "Release to staging")
+        #expect(nested.map(\.task) == [.done, .inProgress, .todo])
+        guard case .paragraph(_, let n1) = nested[1].blocks.first else {
+            Issue.record("missing nested paragraph")
+            return
+        }
+        #expect(n1 == "[Simulator run](https://example.com/ci)")
+    }
+
+    @Test func streamingTaskPrefixesParseCleanlyWithoutDroppingContent() {
+        let full = "- [x] Done\n- [/] Running [link](https://example.com)\n- [ ] Next"
+        for count in 1...full.count {
+            let prefix = String(full.prefix(count))
+            let blocks = MarkdownParser.blocks(prefix)
+            #expect(!blocks.isEmpty)
+        }
+        // As soon as the first character after `[/] ` arrives, the item becomes `.inProgress`.
+        guard case .list(_, false, let partial) = MarkdownParser.blocks("- [/] M").first,
+            let item = partial.first, case .paragraph(_, let text) = item.blocks.first
+        else {
+            Issue.record("expected partial in-progress item")
+            return
+        }
+        #expect(item.task == .inProgress)
+        #expect(text == "M")
+    }
+
+    @Test func hasTaskListMatchesTaskMarkersAndNothingElse() {
+        #expect(MarkdownParser.hasTaskList("Where things stand:\n\n- [x] Merge\n- [ ] Build"))
+        #expect(MarkdownParser.hasTaskList("1. [/] Build"))
+        #expect(MarkdownParser.hasTaskList("  + [X]\tDone"))
+        #expect(!MarkdownParser.hasTaskList("- a list\n- [link](https://example.com)"))
+        #expect(!MarkdownParser.hasTaskList("- [/]no-space"))
     }
 }

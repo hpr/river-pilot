@@ -10,6 +10,7 @@ import {
 } from './mentionedPrs';
 import { PrDescription } from './PrDescription';
 import { hasPrDiffstat, PrDiffstat } from './PrDiffstat';
+import { hasPrFetchError } from './prMergeTokens';
 import { CopyValue } from './ThreadHeader';
 import { showToast } from './Toast';
 import './thread-prs.css';
@@ -220,13 +221,20 @@ function inspectorStatusPill(
   if (pr.isDraft) return { tone: 'draft', label: 'Draft' };
   // What stands in the way comes before what passed.
   const blocker = mergeBlocker(pr);
-  if (blocker?.kind === 'conflict' && !pr.error) {
+  const isHardBlocker =
+    blocker &&
+    !hasPrFetchError(pr) &&
+    blocker.label !== 'Status unavailable' &&
+    blocker.label !== 'Required checks unknown';
+  if (isHardBlocker && blocker.kind === 'conflict') {
     return {
       tone: 'failed',
       label: blocker.label === 'Conflicts' ? 'Blocked by conflicts' : blocker.label,
     };
   }
-  if (blocker?.kind === 'behind') return { tone: 'pending', label: 'Behind base' };
+  if (isHardBlocker && blocker.kind === 'behind') {
+    return { tone: 'pending', label: 'Behind base' };
+  }
   if (pr.readyToMerge) return { tone: 'passed', label: 'Ready to merge' };
   if (pr.checks === 'failed') {
     const count = pr.checkDetails?.filter((c) => c.state === 'failed').length ?? 0;
@@ -246,6 +254,7 @@ function inspectorStatusPill(
   }
   if (pr.checks === 'passed') return { tone: 'passed', label: 'Checks passed' };
   if (pr.checks === 'cancelled') return { tone: 'unknown', label: 'Checks cancelled' };
+  if (pr.checks === 'unknown') return { tone: 'unknown', label: 'Required checks unknown' };
   return { tone: 'unknown', label: 'Open' };
 }
 
@@ -301,8 +310,15 @@ export function mergeBlocker(
       title: pr.mergeQueue.reason ? pr.mergeQueue.reason.replaceAll('_', ' ') : undefined,
     };
   }
-  if (pr.error) {
-    return { kind: 'conflict', label: 'Status unavailable', title: pr.error };
+  if (hasPrFetchError(pr)) {
+    return { kind: 'conflict', label: 'Status unavailable', title: pr.error! };
+  }
+  if (pr.requiredChecksError) {
+    return {
+      kind: 'conflict',
+      label: 'Required checks unknown',
+      title: pr.requiredChecksError,
+    };
   }
   return null;
 }
@@ -320,6 +336,7 @@ function checkStats(pr: MentionedPullRequest) {
   const restCount = rest.length;
   let summaryText: string;
   let tone: 'passed' | 'pending' | 'failed' | 'muted';
+  const requiredUnknown = Boolean(pr.requiredChecksError || pr.checks === 'unknown');
   if (list.length > 0) {
     if (
       passed.length > 0 &&
@@ -328,10 +345,16 @@ function checkStats(pr: MentionedPullRequest) {
       cancelled.length === 0 &&
       skipped.length === 0
     ) {
-      summaryText = passed.length === 1 ? '1 check passed' : `All ${passed.length} checks passed`;
-      tone = 'passed';
+      if (requiredUnknown) {
+        summaryText = `${passed.length === 1 ? '1 check passed' : `${passed.length} checks passed`} · Required checks unknown`;
+        tone = 'muted';
+      } else {
+        summaryText = passed.length === 1 ? '1 check passed' : `All ${passed.length} checks passed`;
+        tone = 'passed';
+      }
     } else if (
       pr.checks === 'passed' &&
+      !requiredUnknown &&
       active.length &&
       active.every((c) => c.required === false)
     ) {
@@ -348,18 +371,19 @@ function checkStats(pr: MentionedPullRequest) {
       if (cancelled.length) parts.push(`${cancelled.length} cancelled`);
       if (passed.length) parts.push(`${passed.length} passed`);
       if (skipped.length) parts.push(`${skipped.length} skipped`);
+      if (requiredUnknown) parts.push('Required checks unknown');
       summaryText = parts.join(' · ') || 'No checks reported';
       tone = failed.length
         ? 'failed'
         : pending.length
           ? 'pending'
-          : cancelled.length
+          : cancelled.length || requiredUnknown
             ? 'muted'
             : passed.length
               ? 'passed'
               : 'muted';
     }
-  } else if (pr.checks === 'passed') {
+  } else if (pr.checks === 'passed' && !requiredUnknown) {
     summaryText = 'All required checks passed';
     tone = 'passed';
   } else if (pr.checks === 'failed') {
@@ -370,6 +394,9 @@ function checkStats(pr: MentionedPullRequest) {
     tone = 'pending';
   } else if (pr.checks === 'cancelled') {
     summaryText = 'Checks cancelled';
+    tone = 'muted';
+  } else if (requiredUnknown) {
+    summaryText = 'Required checks unknown';
     tone = 'muted';
   } else {
     summaryText = 'No checks reported';

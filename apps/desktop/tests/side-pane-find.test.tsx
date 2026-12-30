@@ -687,11 +687,17 @@ describe('side-pane search across Briefs, Rich HTML, Markdown, Changes, and ifra
       '0+ results',
     );
 
-    // Clicking back into the iframe and pressing Escape closes the open workspace find bar.
+    // Clicking back into the iframe and pressing Escape closes the open workspace find bar, but
+    // not when the press drops a half-typed word in an input method.
     await act(async () => {
       iframe.focus();
       deliverPagePreview({ kind: 'interact', session, at: Date.now() });
-      deliverPagePreview({ kind: 'escape', session });
+      deliverPagePreview({ kind: 'escape', session, composing: true, key_code: 27 });
+      deliverPagePreview({ kind: 'escape', session, composing: false, key_code: 229 });
+    });
+    expect(container.querySelector('.document-pane .chat-find')).not.toBeNull();
+    await act(async () => {
+      deliverPagePreview({ kind: 'escape', session, composing: false, key_code: 27 });
     });
     expect(container.querySelector('.document-pane .chat-find')).toBeNull();
     expect(posted.some((m) => m.type === 'river-pilot.findClear')).toBe(true);

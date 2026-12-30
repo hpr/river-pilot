@@ -6,7 +6,7 @@ import {
   SWIPE_GAP_MS,
   type SwipeWheel,
 } from '../src/swipeNavigation';
-import type { NavigationDirection } from '../src/navigationInputs';
+import type { NavigationDirection } from '../src/navigation';
 
 const wheel = (deltaX: number, patch: Partial<SwipeWheel> = {}): SwipeWheel => ({
   deltaX,

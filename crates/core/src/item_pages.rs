@@ -59,13 +59,29 @@ fn listed(conn: &Connection, thread: &str) -> Result<()> {
 /// nor its `text`, which repeats the output after the call's name and
 /// arguments.
 pub fn headers(conn: &Connection, args: ItemsArgs) -> Result<Value> {
+    headers_with_live(conn, None, args)
+}
+
+pub(crate) fn headers_with_live(
+    conn: &Connection,
+    live: Option<&crate::store::LiveRunningItems>,
+    args: ItemsArgs,
+) -> Result<Value> {
     listed(conn, &args.thread_id)?;
-    stored_headers(conn, args)
+    stored_headers_with_live(conn, live, args)
 }
 
 /// [`headers`] of a thread the caller already found, whether or not this
 /// host lists it: a linked host's thread, as this host holds its items.
 pub(crate) fn stored_headers(conn: &Connection, args: ItemsArgs) -> Result<Value> {
+    stored_headers_with_live(conn, None, args)
+}
+
+fn stored_headers_with_live(
+    conn: &Connection,
+    live: Option<&crate::store::LiveRunningItems>,
+    args: ItemsArgs,
+) -> Result<Value> {
     let limit = bytes(args.limit_bytes);
     let mut items = Vec::new();
     let mut held = 0;
@@ -151,12 +167,25 @@ pub(crate) fn stored_headers(conn: &Connection, args: ItemsArgs) -> Result<Value
             break;
         }
         let body: String = row.get(1)?;
-        let item = serde_json::from_str(&body).with_context(|| {
+        let mut item: Value = serde_json::from_str(&body).with_context(|| {
             format!(
                 "decoding the item at seq {seq} of thread {}",
                 args.thread_id
             )
         })?;
+        if let Some(live) = live {
+            let output_bytes = item.pointer("/tool/outputBytes").and_then(Value::as_u64);
+            live.resolve(Some(&args.thread_id), std::slice::from_mut(&mut item));
+            if let Some(tool) = item.get_mut("tool").and_then(Value::as_object_mut) {
+                let bytes = tool
+                    .remove("output")
+                    .and_then(|v| v.as_str().map(|s| s.len() as u64))
+                    .or(output_bytes);
+                if let Some(bytes) = bytes {
+                    tool.insert("outputBytes".into(), json!(bytes));
+                }
+            }
+        }
         let header = turns::entry(item, seq);
         held += header.to_string().len();
         items.push(header);
@@ -170,6 +199,14 @@ pub(crate) fn stored_headers(conn: &Connection, args: ItemsArgs) -> Result<Value
 /// is the SHA-256 of the part's whole bytes, as `files::Document::hash` is
 /// of a file's: chunks that carry one `hash` were cut from the same bytes.
 pub fn body(conn: &Connection, args: BodyArgs) -> Result<Value> {
+    body_with_live(conn, None, args)
+}
+
+pub(crate) fn body_with_live(
+    conn: &Connection,
+    live: Option<&crate::store::LiveRunningItems>,
+    args: BodyArgs,
+) -> Result<Value> {
     listed(conn, &args.thread_id)?;
     let path = match args.part {
         Part::Text => "$.text",
@@ -177,12 +214,39 @@ pub fn body(conn: &Connection, args: BodyArgs) -> Result<Value> {
     };
     let mut whole: Option<Option<String>> = conn
         .query_row(
-            "SELECT iif(json_valid(body),json_extract(body,?3),NULL) FROM items
-                WHERE thread_id=?1 AND id=?2",
+            "SELECT iif(json_valid(body),json_extract(body,?3),NULL),
+                    iif(json_valid(body),json_extract(body,'$.state'),NULL),
+                    iif(json_valid(body) AND json_type(body,'$.rev')='integer',json_extract(body,'$.rev'),NULL),
+                    iif(json_valid(body),json_extract(body,'$.originThreadId'),NULL)
+                FROM items WHERE thread_id=?1 AND id=?2",
             params![args.thread_id, args.item_id, path],
-            |row| row.get(0),
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
         )
-        .optional()?;
+        .optional()?
+        .map(|(text, state, rev, origin_thread_id)| {
+            if matches!(args.part, Part::Text)
+                && state.as_deref() == Some("running")
+                && let Some(live) = live
+            {
+                let mut probe = json!({
+                    "id": args.item_id,
+                    "state": "running",
+                    "rev": rev,
+                    "originThreadId": origin_thread_id,
+                    "text": text.as_deref().unwrap_or_default(),
+                });
+                live.resolve(Some(&args.thread_id), std::slice::from_mut(&mut probe));
+                return probe["text"].as_str().map(str::to_owned);
+            }
+            text
+        });
     if whole.is_none() {
         for (ancestor_id, upper, _) in crate::fork::inherited_chain_conn(conn, &args.thread_id)?
             .into_iter()

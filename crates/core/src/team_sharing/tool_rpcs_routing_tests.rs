@@ -318,11 +318,6 @@ async fn team_share_tool_registration_actions_widening_and_delegate_cap() -> Res
     let dir = tempfile::tempdir()?;
     let core = crate::projector_tests::core(dir.path())?;
     enable_hosted_stub(&core, "test-team-share-reg-dir")?;
-    let peer_99 = river_pilot_net::SecretKey::generate().public();
-    let mut peers = super::TeamPeersConfig::default();
-    peers.upsert(peer_99, "Peer 99", Vec::new(), Vec::new(), 1)?;
-    peers.save(dir.path(), &core.state.host)?;
-    let peer_99_id = peer_99.to_string();
     let tid = create_thread(&mut core.state.store.lock(), dir.path(), "Normal Thread")?;
     let delegate_tid = create_thread(
         &mut core.state.store.lock(),
@@ -583,16 +578,16 @@ async fn team_share_tool_registration_actions_widening_and_delegate_cap() -> Res
             "op": "share",
             "target_kind": "warp",
             "target_id": peer_warp,
-            "audience_kind": "peers",
+            "audience_kind": "emails",
             "permission": "read",
-            "acl": [{"kind": "peer", "id": peer_99_id}]
+            "acl": [{"kind": "email", "id": "peer99@example.com"}]
         }),
         false,
     )
     .await;
     assert!(
-        peer_prompt.contains("Peer Read Warp") && peer_prompt.contains(&peer_99_id),
-        "peers warp prompt must name warp and peer recipient: {peer_prompt}"
+        peer_prompt.contains("Peer Read Warp") && peer_prompt.contains("peer99@example.com"),
+        "emails warp prompt must name warp and recipient: {peer_prompt}"
     );
     assert!(peer_denied.is_err());
     assert!(
@@ -1911,6 +1906,7 @@ async fn p2_toctou_version_mismatch_and_peer_approval_refusal() -> Result<()> {
         shared,
         os: None,
         home: None,
+        iroh: None,
     };
     assert!(
         crate::link::serve::filter_hello_capabilities(make_hello(false), false)
@@ -3756,6 +3752,7 @@ async fn team_sharing_management_capability_handshake_personal_vs_shared() -> Re
             shared: shared_daemon,
             os: None,
             home: None,
+            iroh: None,
         };
         let serving = tokio::spawn(async move {
             let mut inbound = Inbound::app();
@@ -10043,14 +10040,7 @@ async fn team_share_tool_availability_requires_paired_peer_hosted_directory_or_e
         .hosted_directory_enabled = false;
     assert!(!has_team_share(&core));
 
-    // 4. Pairing a peer -> present.
-    let peer_ep = river_pilot_net::SecretKey::generate().public();
-    let mut peers = super::TeamPeersConfig::default();
-    peers.upsert(peer_ep, "Alice", Vec::new(), Vec::new(), 1)?;
-    peers.save(dir.path(), &core.state.host)?;
-    assert!(has_team_share(&core));
-
-    // 5. Existing local share keeps team_share available even after all peers are unpaired.
+    // 4. Existing local share keeps team_share available even while hosted is off.
     let (share, _) = rpcs::upsert_live(
         &core,
         None,
@@ -10059,18 +10049,17 @@ async fn team_share_tool_availability_requires_paired_peer_hosted_directory_or_e
             target_kind: ShareTargetKind::Thread,
             target_id: caller.clone(),
             host_ids: vec![core.state.host.clone()],
-            audience_kind: AudienceKind::Peers,
+            audience_kind: AudienceKind::Emails,
             permission: SharePermission::Read,
             writes_paused: false,
             acl: vec![super::AclRecipient {
-                kind: super::RecipientKind::Peer,
-                id: peer_ep.to_string(),
+                kind: super::RecipientKind::Email,
+                id: "alice@example.com".into(),
             }],
         },
         None,
     )
     .await?;
-    super::peers_config::remove_peers_file(dir.path())?;
     assert!(
         has_team_share(&core),
         "existing share must keep team_share available so it can be listed and revoked"
@@ -10184,154 +10173,7 @@ async fn team_share_refuses_unreachable_org_emails_and_unpaired_peers_before_app
         .team_sharing
         .hosted_directory_enabled = false;
 
-    // 3. Unpaired peer fails visibly naming the peer, without prompting or creating sqlite.
-    let unpaired = river_pilot_net::SecretKey::generate().public().to_string();
-    let unpaired_err = tokio::time::timeout(
-        Duration::from_secs(2),
-        run_team_share(
-            &core,
-            &tid,
-            json!({
-                "op": "share",
-                "target_kind": "thread",
-                "target_id": tid,
-                "audience_kind": "peers",
-                "permission": "read",
-                "acl": [{"kind": "peer", "id": unpaired}]
-            }),
-        ),
-    )
-    .await
-    .expect("unpaired peer share must fail immediately without prompting")
-    .expect_err("unpaired peer share must fail");
-    let unpaired_msg = unpaired_err.to_string();
-    assert!(
-        unpaired_msg.contains(&unpaired) && unpaired_msg.contains("not paired"),
-        "expected error naming unpaired peer, got: {unpaired_msg}"
-    );
-    assert!(core.state.store.lock().pending_approval(&tid)?.is_none());
-    assert!(!dir.path().join("team-sharing.sqlite").exists());
-
-    // 4. Pair peer_a and peer_b: sharing with peer_a + unpaired refuses before prompt;
-    //    sharing with paired [peer_a, peer_b] succeeds; adding unpaired via update refuses;
-    //    unpairing peer_b still allows narrowing, pausing, and revoking the existing share!
-    let peer_a = river_pilot_net::SecretKey::generate().public();
-    let peer_b = river_pilot_net::SecretKey::generate().public();
-    let mut peers = super::TeamPeersConfig::default();
-    peers.upsert(peer_a, "Alice", Vec::new(), Vec::new(), 1)?;
-    peers.upsert(peer_b, "Bob", Vec::new(), Vec::new(), 2)?;
-    peers.save(dir.path(), &core.state.host)?;
-
-    let mixed_err = tokio::time::timeout(
-        Duration::from_secs(2),
-        run_team_share(
-            &core,
-            &tid,
-            json!({
-                "op": "share",
-                "target_kind": "thread",
-                "target_id": tid,
-                "audience_kind": "peers",
-                "permission": "read",
-                "acl": [
-                    {"kind": "peer", "id": peer_a.to_string()},
-                    {"kind": "peer", "id": unpaired}
-                ]
-            }),
-        ),
-    )
-    .await
-    .expect("mixed peer share must fail immediately without prompting")
-    .expect_err("share including an unpaired peer must fail");
-    assert!(mixed_err.to_string().contains(&unpaired));
-
-    let (_, created) = run_team_share_with_human_decision(
-        &core,
-        &tid,
-        json!({
-            "op": "share",
-            "target_kind": "thread",
-            "target_id": tid,
-            "audience_kind": "peers",
-            "permission": "write",
-            "acl": [
-                {"kind": "peer", "id": peer_a.to_string()},
-                {"kind": "peer", "id": peer_b.to_string()}
-            ]
-        }),
-        true,
-    )
-    .await;
-    let share_id = created?["share"]["id"].as_str().unwrap().to_owned();
-
-    // Trying to add an unpaired peer on update must fail visibly without prompting.
-    let add_unpaired_err = tokio::time::timeout(
-        Duration::from_secs(2),
-        run_team_share(
-            &core,
-            &tid,
-            json!({
-                "op": "update",
-                "id": share_id,
-                "acl": [
-                    {"kind": "peer", "id": peer_a.to_string()},
-                    {"kind": "peer", "id": peer_b.to_string()},
-                    {"kind": "peer", "id": unpaired}
-                ]
-            }),
-        ),
-    )
-    .await
-    .expect("adding unpaired peer must fail immediately without prompting")
-    .expect_err("adding unpaired peer on update must fail");
-    assert!(add_unpaired_err.to_string().contains(&unpaired));
-
-    // After unpairing both peers, widening (`read -> write` or `pause_writes(false)`) MUST fail
-    // visibly before prompting, while narrowing, pausing writes, and revoking still work cleanly.
-    super::peers_config::remove_peers_file(dir.path())?;
-    let narrowed = run_team_share(
-        &core,
-        &tid,
-        json!({
-            "op": "update",
-            "id": share_id,
-            "permission": "read",
-            "acl": [{"kind": "peer", "id": peer_a.to_string()}]
-        }),
-    )
-    .await?;
-    assert_eq!(narrowed["share"]["acl"].as_array().unwrap().len(), 1);
-    assert_eq!(narrowed["share"]["permission"], "read");
-
-    let widen_unpaired_err = tokio::time::timeout(
-        Duration::from_secs(2),
-        run_team_share(
-            &core,
-            &tid,
-            json!({
-                "op": "update",
-                "id": share_id,
-                "permission": "write"
-            }),
-        ),
-    )
-    .await
-    .expect("widening existing Peers share with unpaired peer must fail immediately")
-    .expect_err("widening Peers share after unpairing peer must fail");
-    assert!(widen_unpaired_err.to_string().contains("not paired"));
-
-    let paused = run_team_share(
-        &core,
-        &tid,
-        json!({"op": "pause_writes", "id": share_id, "paused": true}),
-    )
-    .await?;
-    assert_eq!(paused["share"]["writesPaused"], true);
-    let revoked = run_team_share(&core, &tid, json!({"op": "revoke", "id": share_id})).await?;
-    assert_eq!(revoked["revoked"]["targetId"], tid);
-
-    // 5. PauseWrites(paused=false) refuses unreachable Emails share when hosted is off AND
-    //    unreachable Peers share whose peer was removed (leaving empty or unpaired ACL).
+    // 3. PauseWrites(paused=false) refuses unreachable Emails share when hosted is off.
     let (paused_email_share, _) = rpcs::upsert_live(
         &core,
         None,
@@ -10365,106 +10207,7 @@ async fn team_share_refuses_unreachable_org_emails_and_unpaired_peers_before_app
     assert!(resume_email_err.to_string().contains("Hosted team sharing"));
     rpcs::revoke_live(&core, &paused_email_share.id).await?;
 
-    let (paused_peer_share, _) = rpcs::upsert_live(
-        &core,
-        None,
-        UpsertShareInput {
-            id: Some("paused-peer-unreachable".into()),
-            target_kind: ShareTargetKind::Thread,
-            target_id: tid.clone(),
-            host_ids: vec![core.state.host.clone()],
-            audience_kind: AudienceKind::Peers,
-            permission: SharePermission::Write,
-            writes_paused: true,
-            acl: vec![super::AclRecipient {
-                kind: super::RecipientKind::Peer,
-                id: peer_a.to_string(),
-            }],
-        },
-        None,
-    )
-    .await?;
-    let resume_peer_err = tokio::time::timeout(
-        Duration::from_secs(2),
-        run_team_share(
-            &core,
-            &tid,
-            json!({"op": "pause_writes", "id": paused_peer_share.id, "paused": false}),
-        ),
-    )
-    .await
-    .expect("resuming paused peers share with unpaired peer must fail immediately")
-    .expect_err("resuming paused peers share when peer is unpaired must fail");
-    assert!(resume_peer_err.to_string().contains("not paired"));
-    // Removing the peer via DB cleanup leaves acl == [] and must also refuse unpause before prompting.
-    TeamSharingDb::open(dir.path(), &core.state.host)?
-        .remove_peer_acl_and_routes(&peer_a.to_string())?;
-    let resume_empty_acl_err = tokio::time::timeout(
-        Duration::from_secs(2),
-        run_team_share(
-            &core,
-            &tid,
-            json!({"op": "pause_writes", "id": paused_peer_share.id, "paused": false}),
-        ),
-    )
-    .await
-    .expect("resuming paused peers share with empty ACL must fail immediately")
-    .expect_err("resuming paused peers share with empty ACL must fail");
-    assert!(
-        resume_empty_acl_err
-            .to_string()
-            .contains("No paired teammates")
-    );
-    rpcs::revoke_live(&core, &paused_peer_share.id).await?;
-
-    // 6. TOCTOU across ask_human: unpairing a peer while approval is pending fails closed on approve!
-    let mut peers2 = super::TeamPeersConfig::default();
-    peers2.upsert(peer_a, "Alice", Vec::new(), Vec::new(), 3)?;
-    peers2.save(dir.path(), &core.state.host)?;
-    let (c_toctou, t_toctou, p_toctou) = (core.clone(), tid.clone(), peer_a.to_string());
-    let toctou_task = tokio::spawn(async move {
-        run_team_share(
-            &c_toctou,
-            &t_toctou,
-            json!({
-                "op": "share",
-                "target_kind": "thread",
-                "target_id": t_toctou,
-                "audience_kind": "peers",
-                "permission": "read",
-                "acl": [{"kind": "peer", "id": p_toctou}]
-            }),
-        )
-        .await
-    });
-    let toctou_req = wait_for_pending_approval(&core, &tid).await;
-    // Unpair peer while approval card is waiting for the user.
-    super::peers_config::remove_peers_file(dir.path())?;
-    run_action(
-        &core,
-        Actor::User,
-        Action::Approve {
-            id: tid.clone(),
-            request: toctou_req,
-            allow: true,
-            for_thread: false,
-            answers: Default::default(),
-        },
-    )
-    .await?;
-    let toctou_err = toctou_task
-        .await?
-        .expect_err("approving stale prompt after peer unpair must fail closed");
-    assert!(toctou_err.to_string().contains("not paired"));
-    assert!(
-        TeamSharingDb::open_if_exists_read_only(dir.path())?
-            .and_then(|d| d.get_share_by_target(ShareTargetKind::Thread, &tid).ok())
-            .flatten()
-            .is_none(),
-        "stale approval after peer unpair must not persist a share"
-    );
-
-    // Same TOCTOU check for hosted_directory_enabled toggled off while Org approval is pending.
+    // 4. TOCTOU check for hosted_directory_enabled toggled off while Org approval is pending.
     enable_hosted_stub(&core, "test-toctou-hosted-dir")?;
     let (c_h, t_h) = (core.clone(), tid.clone());
     let hosted_toctou_task = tokio::spawn(async move {

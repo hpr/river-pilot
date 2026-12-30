@@ -83,6 +83,25 @@
     <string name="conversation_model">Model…</string>
     <string name="conversation_model_default">Model</string>
     <string name="conversation_choose_model">Choose model</string>
+    <string name="model_search_hint">Search models</string>
+    <string name="model_search_clear">Clear search</string>
+    <string name="model_busy_note">Applies from the next turn</string>
+    <string name="model_dismiss_error">Dismiss model error</string>
+    <string name="model_switching">This thread is changing model. Send when it’s done.</string>
+    <string name="model_loading">Loading models…</string>
+    <string name="model_load_failed">Couldn’t load models. Try again</string>
+    <string name="model_none">No model matches.</string>
+    <string name="model_effort">Reasoning effort</string>
+    <string name="model_window">Context window</string>
+    <string name="model_all">All models…</string>
+    <string name="model_all_title">All models</string>
+    <string name="model_pin">Pin %1$s</string>
+    <string name="model_pinned">Pinned</string>
+    <plurals name="model_show_older">
+        <item quantity="one">Show %1$d older model</item>
+        <item quantity="other">Show %1$d older models</item>
+    </plurals>
+    <string name="model_hide_older">Hide older models</string>
     <string name="conversation_attach_files">Attach files</string>
     <string name="attach_photos">Photos</string>
     <string name="attach_files">Files</string>

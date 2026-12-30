@@ -49,11 +49,28 @@ export function gatingChecks(pr: Pick<PullRequest, 'checks' | 'checkDetails'>): 
   return checks;
 }
 
+/**
+ * Whether `pr.error` represents a full PR fetch failure rather than the
+ * legacy compatibility mirror of `pr.requiredChecksError`.
+ */
+export function hasPrFetchError(pr: Pick<PullRequest, 'error' | 'requiredChecksError'>): boolean {
+  return Boolean(pr.error && pr.error !== pr.requiredChecksError);
+}
+
 export function prMergeTokens(pr: PullRequest): PrMergeToken[] {
   const queue = queueToken(pr);
-  const error: PrMergeToken[] = pr.error
-    ? [{ kind: 'error', tone: 'unknown', label: 'status unavailable', detail: pr.error }]
-    : [];
+  const error: PrMergeToken[] = hasPrFetchError(pr)
+    ? [{ kind: 'error', tone: 'unknown', label: 'status unavailable', detail: pr.error! }]
+    : pr.requiredChecksError
+      ? [
+          {
+            kind: 'error',
+            tone: 'unknown',
+            label: 'required checks unknown',
+            detail: pr.requiredChecksError,
+          },
+        ]
+      : [];
   if (queue && pr.mergeQueue?.state === 'queued') return [queue, ...error];
   if (pr.readyToMerge)
     return [

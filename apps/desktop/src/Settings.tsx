@@ -32,6 +32,7 @@ import {
   type HostAccess,
   type KeyAction,
   type ProviderConfig,
+  type ShownConnections,
   type Thread,
   type Warp,
 } from './types';
@@ -203,9 +204,11 @@ export function resolveSettingTarget(target: SettingsSectionInput): {
  */
 function connectionsShown(
   saved: ConnectionsConfig | null,
+  hosted: boolean | undefined,
   edits: ReadonlyMap<string, { value: unknown }>,
-): ConnectionsConfig {
-  const shown: ConnectionsConfig = { ...DEFAULT_CONNECTIONS, ...saved };
+): ShownConnections {
+  const shown: ShownConnections = { ...DEFAULT_CONNECTIONS, ...saved };
+  if (hosted) shown.relays = 'hosted';
   for (const key of ['phones', 'relays', 'lookup', 'listen', 'port', 'portMapping'] as const) {
     const edit = edits.get(`connections.${key}`);
     if (!edit) continue;
@@ -260,6 +263,8 @@ export function Settings({
     typeof target === 'object' && target.page === 'endpoints' && Boolean(target.addProvider);
   const [section, setSection] = useState<string>(resolvedInitial.page);
   const [addProvider, setAddProvider] = useState(() => wantsAddProvider(initial));
+  // The provider whose page shows in place of the provider list.
+  const [providerPage, setProviderPage] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   // A target chosen while Settings is open ends any search and turns the page.
   const [shownInitial, setShownInitial] = useState(initial);
@@ -268,6 +273,7 @@ export function Settings({
     setShownInitial(initial);
     setSection(resolvedInitial.page);
     setAddProvider(wantsAddProvider(initial));
+    setProviderPage(null);
     setQuery('');
   }
   // Typing stays on the next frame; the pages filter behind it.
@@ -275,6 +281,10 @@ export function Settings({
   const searching = searchTerms(filter).length > 0;
   if (!targetChanged && !searching && section !== 'endpoints' && addProvider) {
     setAddProvider(false);
+  }
+  // Leaving Providers leaves the page of one: coming back shows the list.
+  if (!targetChanged && !searching && section !== 'endpoints' && providerPage) {
+    setProviderPage(null);
   }
   const searchBox = useRef<HTMLInputElement>(null);
   const body = useRef<HTMLDivElement>(null);
@@ -361,6 +371,12 @@ export function Settings({
   const [edits, setEdits] = useState(new Map<string, { path: string[]; value: unknown }>());
   // The provider lists saved here that the host has not shown back yet.
   const providerEcho = useProviderEcho(config.providers);
+  // A save can finish before the next snapshot. Keep the choice visible to pending removals.
+  const [choice, setChoice] = useState<{ from: string; model: string } | null>(null);
+  if (choice && choice.from !== config.defaultModel) setChoice(null);
+  const defaultModel = String(
+    edits.get('defaultModel')?.value ?? choice?.model ?? config.defaultModel,
+  );
   const reviewer = String(edits.get('review.model')?.value ?? config.review.model);
   // A listed reviewer offers its own levels and shows a saved one it lacks
   // as the high it runs at; a nickname shows the saved level as it is.
@@ -435,6 +451,10 @@ export function Settings({
     pending.current.add(request);
     return request;
   };
+  const setDefaultModel = (model: string) => {
+    setChoice({ from: config.defaultModel, model });
+    return set(['defaultModel'], model);
+  };
   /**
    * Done: saves what is still being typed, waits for every save, and
    * closes; a change that did not save keeps Settings open to say so, and
@@ -471,8 +491,13 @@ export function Settings({
       if (!sent.current.has(edit)) void set(edit.path, edit.value);
     close();
   };
-  // Escape ends a search first, then closes.
-  useEscape(true, query ? endSearch : leave);
+  // The provider whose page shows, by the name its row has.
+  const pagedProvider =
+    !searching && section === 'endpoints'
+      ? config.providers.find((provider) => provider.id === providerPage)
+      : undefined;
+  // Escape ends a search first, then leaves a provider's page, then closes.
+  useEscape(true, query ? endSearch : pagedProvider ? () => setProviderPage(null) : leave);
   const text = (
     path: string[],
     current: string | number,
@@ -646,14 +671,41 @@ export function Settings({
         </div>
         <div className="settings-main">
           <div className="settings-head">
-            <h3>
-              {searching ? 'Search results' : (activeExt?.label ?? LABELS[activePage as Page])}
-            </h3>
+            {pagedProvider ? (
+              // Where the arrow goes back to, pressed as one thing with it: the provider's own
+              // name heads its page.
+              <h3 className="settings-back-title">
+                <button
+                  type="button"
+                  className="settings-back"
+                  aria-label="Back to Providers"
+                  title="Back to Providers"
+                  onClick={() => setProviderPage(null)}
+                >
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M10 3.5 5.5 8l4.5 4.5" />
+                  </svg>
+                  {LABELS[activePage as Page]}
+                </button>
+              </h3>
+            ) : (
+              <h3>
+                {searching ? 'Search results' : (activeExt?.label ?? LABELS[activePage as Page])}
+              </h3>
+            )}
             {!searching && section === 'endpoints' && (
               <div className="provider-tools" ref={setProviderTools} />
             )}
-            <button type="button" aria-label="Close settings" onClick={leave}>
-              ×
+            <button
+              type="button"
+              className="settings-close"
+              aria-label="Close settings"
+              onClick={leave}
+            >
+              {/* Drawn, not typed: a letter's cross sits off the middle of its square. */}
+              <svg viewBox="0 0 14 14" aria-hidden="true">
+                <path d="m3 3 8 8M11 3l-8 8" />
+              </svg>
             </button>
           </div>
           <div className="settings-body" ref={body}>
@@ -1021,8 +1073,8 @@ export function Settings({
                     <span>Model for new threads</span>
                     <select
                       data-search="defaultModel"
-                      value={String(edits.get('defaultModel')?.value ?? config.defaultModel)}
-                      onChange={(e) => set(['defaultModel'], e.target.value)}
+                      value={defaultModel}
+                      onChange={(e) => setDefaultModel(e.target.value)}
                     >
                       {modelOptions(config.defaultModel)}
                     </select>
@@ -1147,6 +1199,34 @@ export function Settings({
                       </p>
                     </>
                   )}
+                  {config.backgroundReplies && (
+                    <>
+                      <label
+                        className="check"
+                        data-search="backgroundReplies.fold persistent standing chief of staff captain routine background hide collapse quiet"
+                      >
+                        <input
+                          type="checkbox"
+                          aria-describedby="background-replies-help"
+                          checked={Boolean(
+                            edits.get('backgroundReplies.fold')?.value ??
+                            config.backgroundReplies.fold,
+                          )}
+                          onChange={(event) => {
+                            void set(['backgroundReplies', 'fold'], event.target.checked);
+                          }}
+                        />
+                        <span>Fold persistent threads’ replies to events</span>
+                      </label>
+                      <p className="muted" id="background-replies-help">
+                        What a persistent thread, such as a Chief of Staff or a warp captain, writes
+                        in a turn that only other threads, watch digests or ticks started folds into
+                        that turn’s work, where you can open it. Its notify_user messages and
+                        questions, and its replies once you write to it, always show. Applies to new
+                        replies.
+                      </p>
+                    </>
+                  )}
                 </SettingsGroup>
                 {config.webSearchMode && (
                   <SearchModeSettings
@@ -1229,6 +1309,18 @@ export function Settings({
                     )}
                   </SettingsGroup>
                 )}
+                <SettingsGroup title="Code Mode">
+                  {check(
+                    ['codeMode'],
+                    config.codeMode,
+                    'Enable Code Mode by default for new threads',
+                  )}
+                  <p className="muted">
+                    Gives threads a minimal top-level toolset plus a sandboxed JavaScript{' '}
+                    <code>exec</code> subprocess to compose tools and keep bulk data out of context.
+                    You can also toggle Code Mode per thread in the thread menu.
+                  </p>
+                </SettingsGroup>
                 <SettingsGroup title="Sidebar">
                   {check(['warpStyling'], config.warpStyling, 'Let agents style warps and threads')}
                   <p className="muted">
@@ -1272,6 +1364,9 @@ export function Settings({
                   }
                   adding={addProvider}
                   setAdding={setAddProvider}
+                  page={providerPage}
+                  setPage={setProviderPage}
+                  defaultModel={{ current: defaultModel, set: setDefaultModel }}
                   providers={
                     (edits.get('providers')?.value as ProviderConfig[] | undefined) ??
                     providerEcho.pending ??
@@ -1335,7 +1430,7 @@ export function Settings({
                     connections={
                       config.connections === undefined
                         ? undefined
-                        : connectionsShown(config.connections, edits)
+                        : connectionsShown(config.connections, config.hostedRelays, edits)
                     }
                     moving={config.phonesMoving ?? undefined}
                     moved={!!config.phonesMoved}

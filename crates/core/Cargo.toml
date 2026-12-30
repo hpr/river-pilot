@@ -58,6 +58,7 @@ toml_edit = "0.25.13"
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
 tonic-prost = "0.14"
 tracing = "0.1"
+unicode-segmentation = "1"
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
@@ -91,6 +92,8 @@ windows-sys = { version = "0.61.2", features = [
 [dev-dependencies]
 axum = "0.8"
 ctor = { version = "1", default-features = false }
+# The relays the phone tests go through.
+iroh-relay = { version = "=1.5.0", default-features = false, features = ["server"] }
 # Reads the colour profiles that `image_metadata` writes.
 moxcms = "0.8"
 river-pilot-net = { path = "../net", features = ["test-support"] }

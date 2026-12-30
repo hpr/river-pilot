@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::{
     app::{Core, Events, Install, NoopPlatform, State},
     config::Config,
-    delegation::{Caller, PeerKind, RequestState, WatchScope},
+    delegation::{Caller, PeerKind, RequestState, WatchEvent, WatchScope},
     model::{Delegation, Persistence, RuntimeEvent, Status, Workspace},
     nudge::MAX_NUDGES,
     store::Store,
@@ -1092,6 +1092,49 @@ fn idle_mid_merge_in_the_worktree_is_an_open_task() -> Result<()> {
     reply(&mut store, &id, "Aborted the merge.")?;
     assert!(store.thread(&id)?.nudge.is_none());
     assert!(!crate::nudge::unfinished_merge(root.path()));
+    Ok(())
+}
+
+#[test]
+fn a_stall_reaches_the_caller_and_only_the_watchers_whose_events_name_it() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let (parent, child) = family(&mut store)?;
+    let named = thread(&mut store, "Names stalled")?;
+    let unnamed = thread(&mut store, "Names failed")?;
+    for (watcher, event) in [
+        (&parent, WatchEvent::Failed),
+        (&named, WatchEvent::Stalled),
+        (&unnamed, WatchEvent::Failed),
+    ] {
+        store.subscribe_to(watcher, WatchScope::Thread, Some(&child), Some(vec![event]))?;
+    }
+    request(
+        &mut store,
+        &child,
+        Caller::Thread {
+            thread: parent.clone(),
+        },
+        "Drive PR #41 green and report.",
+    )?;
+    pr(&mut store, &child, "pending")?;
+    let previous = store.thread(&child)?.status;
+    reply(&mut store, &child, "Waiting on CI.")?;
+    let idle = RuntimeEvent::Status {
+        status: Status::Idle,
+        turn: false,
+        failed_on: None,
+    };
+    let mut recipients: Vec<String> = store
+        .watch_event(&child, previous, &idle)?
+        .into_iter()
+        .filter(|(_, event)| event.kind == PeerKind::Watch && event.text.contains("stalled"))
+        .map(|(recipient, _)| recipient)
+        .collect();
+    recipients.sort();
+    let mut expected = vec![parent, named];
+    expected.sort();
+    assert_eq!(recipients, expected);
     Ok(())
 }
 

@@ -2434,6 +2434,240 @@ async fn route(
     Ok(enabled["endpoint"]["id"].as_str().unwrap().parse()?)
 }
 
+/// The relays a linked computer names count only for the computer and the
+/// endpoint this one dials, and only if all can be used. Its addresses stay.
+#[tokio::test]
+async fn the_relays_a_linked_computer_names_are_saved() -> Result<()> {
+    use crate::{iroh_hosts::learn_route, link::wire::IrohRoute};
+    let _guard = crate::phones::lock_for_test().await;
+    let dir = tempfile::tempdir()?;
+    let core = test_core(dir.path())?;
+    let [mini, other] = [(); 2].map(|()| SecretKey::generate().public().to_string());
+    let dial = |host: &str, endpoint: &str| DialHost {
+        host: host.into(),
+        endpoint: endpoint.into(),
+        relays: vec!["https://by-hand.example.com/".into()],
+        addrs: vec!["192.0.2.1:7842".into()],
+        fallback_ssh: false,
+    };
+    IrohHosts::update_for(&core, |hosts| {
+        hosts.dial = vec![dial("mini", &mini), dial("other", &other)];
+        Ok((true, ()))
+    })?;
+    let route = |endpoint: &str, relays: &[&str]| IrohRoute {
+        endpoint: endpoint.into(),
+        relays: relays.iter().map(ToString::to_string).collect(),
+    };
+    let relays = ["https://a.example.com/", "https://b.example.com/"];
+    let before = IrohHosts::load()?;
+    let log = crate::phones_live_tests::OurLog::default();
+    let logged = tracing::subscriber::set_default(log.clone());
+    for (host, wrong) in [
+        ("mini", route(&other, &relays)),
+        ("nobody", route(&mini, &relays)),
+        ("mini", route(&mini, &[relays[0], "http://b.example.com/"])),
+        ("mini", route(&mini, &[])),
+    ] {
+        learn_route(&core, host, &wrong, || true);
+        assert_eq!(IrohHosts::load()?, before, "{host} {wrong:?}");
+    }
+
+    let mut said = route(&mini, &relays);
+    learn_route(&core, "mini", &said, || true);
+    drop(logged);
+    // It names the computer, never a relay or an endpoint, usable or not.
+    let log = log.0.lock().clone();
+    assert!(log.contains("a relay that cannot be used") && log.contains("saved the relays"));
+    assert!(
+        !log.contains("example.com") && !log.contains(&mini),
+        "{log}"
+    );
+    let expected = DialHost {
+        relays: said.relays.clone(),
+        ..dial("mini", &mini)
+    };
+    assert_eq!(IrohHosts::load()?.dial, [expected, dial("other", &other)]);
+
+    // The same again, in another order, writes nothing.
+    let file = crate::iroh_hosts::file();
+    let text = fs_err::read_to_string(&file)? + "# as it was\n";
+    fs_err::write(&file, &text)?;
+    said.relays.reverse();
+    learn_route(&core, "mini", &said, || true);
+    assert_eq!(fs_err::read_to_string(&file)?, text);
+    Ok(())
+}
+
+/// Dials `name`, a stand-in that says at each attempt that it is "mini-id", is
+/// `shared` or not, and uses `relay`. Gives how often it was dialled.
+fn dials(
+    core: &Core,
+    name: &str,
+    shared: bool,
+    endpoint: &str,
+    relay: &str,
+) -> Result<impl Fn() -> usize + use<>> {
+    let hello = json!({"hello": {
+        "role": "ROLE",
+        "client": "CLIENT",
+        "protocol": crate::link::wire::PROTOCOL,
+        "host": "mini-id",
+        "name": name,
+        "capabilities": ["hosts", "data_calls"],
+        "link_level": crate::link::wire::LINK_LEVEL,
+        "shared": shared,
+        "iroh": {"endpoint": endpoint, "relays": [relay]},
+    }});
+    let attempts = core.state.root.join(format!("attempts-{name}"));
+    fs_err::write(&attempts, "")?;
+    let script = format!(
+        r#"read -r line
+role=$(printf '%s' "$line" | sed -n 's/.*"role":"\([^"]*\)".*/\1/p')
+client=$(printf '%s' "$line" | sed -n 's/.*"client":"\([^"]*\)".*/\1/p')
+echo '{hello}' | sed "s/ROLE/$role/; s/CLIENT/$client/"
+[ "$role" = control ] && echo dialled >> '{attempts}'
+while read -r line; do :; done"#,
+        attempts = attempts.display()
+    );
+    let argv = vec!["/bin/sh".into(), "-c".into(), script];
+    let events = Arc::new(crate::link::serve::Broadcast::default());
+    crate::peers::dial(core, events, name, Transport::Command { argv });
+    Ok(move || fs_err::read_to_string(&attempts).map_or(0, |text| text.lines().count()))
+}
+
+/// Waits until it is so.
+fn waits_until(never: &str, so: impl Fn() -> bool) {
+    let limit = std::time::Instant::now() + Duration::from_secs(20);
+    while !so() {
+        assert!(std::time::Instant::now() < limit, "{never}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Which relays a computer uses counts only from the link it is listed under.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_link_of_now_says_which_relays_a_computer_uses() -> Result<()> {
+    let endpoint = SecretKey::generate().public().to_string();
+    let [old, new, by_hand] = ["old", "new", "by-hand"].map(|it| format!("https://{it}.example/"));
+    let dial = |relay: &str| DialHost {
+        host: "mini".into(),
+        endpoint: endpoint.clone(),
+        relays: vec![relay.into()],
+        addrs: Vec::new(),
+        fallback_ssh: true,
+    };
+    let saves = |core: &Core, relay: &str| {
+        IrohHosts::update_for(core, |hosts| {
+            hosts.dial = vec![dial(relay)];
+            Ok((true, ()))
+        })
+    };
+    let saved = || {
+        let relays = IrohHosts::load().unwrap().dial.remove(0).relays;
+        let name = relays[0].trim_start_matches("https://");
+        name.trim_end_matches(".example/").to_owned()
+    };
+    let linked = |core: &Core| core.state.peers.get("mini-id").is_some();
+    // It is refused while another one is linked under its id, and a shared
+    // daemon is linked one way.
+    for (taken, shared) in [(false, false), (true, false), (false, true)] {
+        let _guard = crate::phones::lock_for_test().await;
+        let dir = tempfile::tempdir()?;
+        let core = test_core(dir.path())?;
+        saves(&core, &old)?;
+        if taken {
+            drop(dials(&core, "other", false, &endpoint, &new)?);
+            waits_until("the other one never linked", || linked(&core));
+        }
+        let dialled = dials(&core, "mini", shared, &endpoint, &new)?;
+        if taken || shared {
+            // It says so before it hears of anything else, so by the time of the
+            // second link that was heard.
+            let mini = || core.state.peers.client("mini").unwrap();
+            waits_until("it was not dialled again", || {
+                if mini().connected() {
+                    mini().restart(crate::link::wire::Role::Control);
+                }
+                dialled() > 1
+            });
+            assert_eq!(saved(), "old", "{taken} {shared}");
+            assert_eq!(core.state.peers.refused.lock().contains_key("mini"), taken);
+        } else {
+            waits_until("it was not saved", || saved() == "new");
+            assert!(dialled() <= 1, "the first link is enough");
+        }
+        core.state.peers.hang_up("mini");
+        core.state.peers.hang_up("other");
+    }
+
+    // Someone names a relay while the link of before is about to save its own.
+    let _guard = crate::phones::lock_for_test().await;
+    let dir = tempfile::tempdir()?;
+    let core = test_core(dir.path())?;
+    saves(&core, &old)?;
+    let replaced = IrohHosts::update_for(&core, |hosts| {
+        drop(dials(&core, "mini", false, &endpoint, &new)?);
+        waits_until("it never linked", || linked(&core));
+        let link = core.state.peers.client("mini").unwrap();
+        core.state.peers.hang_up("mini");
+        hosts.dial = vec![dial(&by_hand)];
+        Ok((true, link))
+    })?;
+    timeout(WAIT, replaced.ended()).await?;
+    assert_eq!(saved(), "by-hand");
+    Ok(())
+}
+
+/// The hosts list goes on saying so while a refused computer is asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_computer_stays_refused_until_it_is_accepted() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let dir = tempfile::tempdir()?;
+    let core = test_core(dir.path())?;
+    let peers = &core.state.peers;
+    let (endpoint, relay) = (
+        SecretKey::generate().public().to_string(),
+        "https://r.example/",
+    );
+    let refused = |core: &Core| {
+        let hosts = core.state.peers.summary();
+        let mini = hosts.iter().find(|host| host["name"] == "mini");
+        mini.is_some_and(|mini| mini["refused"] == true)
+    };
+    drop(dials(&core, "other", false, &endpoint, relay)?);
+    waits_until("the other one never linked", || {
+        peers.get("mini-id").is_some()
+    });
+    drop(dials(&core, "mini", false, &endpoint, relay)?);
+    waits_until("it was not refused", || refused(&core));
+
+    let (tell, told) = tokio::sync::oneshot::channel();
+    *peers.undecided.lock() = Some(Box::new(move |core| {
+        let _ = tell.send(refused(core));
+    }));
+    let still = timeout(WAIT, told).await.expect("it was not asked again")?;
+    assert!(still, "while it is asked again");
+
+    // The other one goes, so it is accepted.
+    peers.hang_up("other");
+    waits_until("it was never accepted", || {
+        let peer = peers.get("mini-id");
+        peer.is_some_and(|peer| peer.name == "mini")
+    });
+    waits_until("it was accepted, and still refused", || {
+        peers.refused.lock().is_empty()
+    });
+    assert!(!refused(&core));
+
+    // A note from before goes too, once the accepted one connects again.
+    let mini = peers.client("mini").expect("it is linked");
+    peers.refused.lock().insert("mini".into(), "before".into());
+    mini.restart(crate::link::wire::Role::Control);
+    waits_until("the old note stayed", || peers.refused.lock().is_empty());
+    peers.hang_up("mini");
+    Ok(())
+}
+
 /// A link to `host` routed over Iroh to `endpoint`, trying
 /// `river-pilot/link/1` first, through the fake `ssh`.
 fn routed_link(ssh: &Path, endpoint: river_pilot_net::EndpointId) -> Arc<Link> {

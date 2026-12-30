@@ -18,7 +18,6 @@ pub mod iroh_transport;
 #[cfg(test)]
 mod iroh_transport_tests;
 pub mod metrics;
-pub mod peers_config;
 pub mod routing;
 pub mod rpcs;
 #[cfg(test)]
@@ -52,7 +51,7 @@ pub use rpcs::{
 
 pub use self::{
     allowlist::*, auth::*, config::*, db::*, dto::*, iroh_protocol::*, iroh_transport::*,
-    metrics::*, peers_config::*, routing::*, tool::*,
+    metrics::*, routing::*, tool::*,
 };
 
 pub const LOCAL_ONLY_FLAG: &str = "local_only";
@@ -585,18 +584,14 @@ pub fn authorize_external_team_turn_for_owner(
                             min_share_set_version: None,
                         },
                     )? {
-                        Ok(a)
-                            if (a.share.audience_kind != AudienceKind::Peers
-                                || meta.caller.email.is_some()
-                                || meta.caller.verified_org)
-                                && !hosted_root_may_proceed(root, |s| {
-                                    hosted_may_proceed(store, &meta.id, s).unwrap_or(false)
-                                }) =>
+                        Ok(_)
+                            if !hosted_root_may_proceed(root, |s| {
+                                hosted_may_proceed(store, &meta.id, s).unwrap_or(false)
+                            }) =>
                         {
                             false
                         }
-                        Ok(a) if a.share.audience_kind != AudienceKind::Peers => match hosted_owner
-                        {
+                        Ok(_) => match hosted_owner {
                             Some(sub) => {
                                 config.hosted_directory_enabled
                                     && sub.is_some()
@@ -605,7 +600,6 @@ pub fn authorize_external_team_turn_for_owner(
                             }
                             None => true,
                         },
-                        Ok(_) => true,
                         Err(_) => false,
                     }
                 }
@@ -904,7 +898,10 @@ pub(crate) fn on_clear_local_history(root: &Path, keep_host_identity: bool) -> R
                 set_active_shares_fence_at(root, true)?;
             }
             #[cfg(test)]
-            rpcs::test_hook("before_history_clear_sidecar_commit", "clear");
+            rpcs::test_hook(
+                "before_history_clear_sidecar_commit",
+                &root.to_string_lossy(),
+            );
             db.clear_history_preserving_identity().inspect_err(|_| {
                 let _ = sync_active_shares_fence_at(root);
             })?;
@@ -912,12 +909,11 @@ pub(crate) fn on_clear_local_history(root: &Path, keep_host_identity: bool) -> R
     } else {
         let _ob = iroh_transport::lock_outbox_db();
         db::remove_sidecars(root)?;
-        remove_peers_file(root)?;
+        db::remove_legacy_peers_file(root)?;
     }
     sync_active_shares_fence_at(root)?;
     // Update-then-revoke order: clear persisted/cached authorization BEFORE revoking live lines.
     end_hosted_session_for_root(root);
-    shared_offers(root).cancel_offer();
     shared_lines(root).revoke_all(&river_pilot_net::Close::new(
         river_pilot_net::CloseCode::TEAM_REVOKED,
         "Team history cleared",
@@ -1219,6 +1215,10 @@ fn barrier_generation(canon_root: &Path) -> u64 {
         .get(canon_root)
         .copied()
         .unwrap_or(0)
+}
+
+pub(crate) fn barrier_generation_for_root(root: &Path) -> u64 {
+    barrier_generation(&canonical_root(root))
 }
 
 fn bump_barrier_generation(root: &Path) {

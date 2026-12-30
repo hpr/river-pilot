@@ -50,6 +50,7 @@ fn hello(role: Role, client: ClientId) -> Hello {
         shared: false,
         os: None,
         home: None,
+        iroh: None,
     }
 }
 

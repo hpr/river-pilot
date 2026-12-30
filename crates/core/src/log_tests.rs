@@ -51,7 +51,7 @@ fn fill(conn: &Connection, thread_id: &str) -> Result<()> {
         INSERT INTO human_decisions VALUES('need-{tag}','{thread_id}',json_object('question','Ship?'));
         INSERT INTO requests VALUES('req-{tag}','{thread_id}',json_object('state','active'));
         INSERT INTO peer_inbox(recipient,body) VALUES('{thread_id}',json_object('id','event-{tag}','text','hi'));
-        INSERT INTO watches VALUES('{thread_id}','thread','{tag}');
+        INSERT INTO watches(subscriber,scope,target) VALUES('{thread_id}','thread','{tag}');
         UPDATE items SET body=json_set(body,'$.text','hello again') WHERE id='item-{tag}';
         UPDATE requests SET body=json_set(body,'$.state','completed') WHERE id='req-{tag}';
         DELETE FROM items WHERE id='gone-{tag}';
@@ -696,6 +696,7 @@ mod tail {
                 shared: false,
                 os: None,
                 home: None,
+                iroh: None,
             };
             let mut inbound = serve::Inbound::app();
             inbound.stale_reset = skip_fork_items;
@@ -2463,5 +2464,216 @@ fn log_latest_backfill_discards_stale_chunk_after_forget_and_prune_cleans_tables
         .query_row("SELECT count(*) FROM log_items_latest", [], |r| r.get(0))?;
     assert_eq!(t_after, 0);
     assert_eq!(i_after, 0);
+    Ok(())
+}
+
+fn set_tbl_index_mode(conn: &Connection, mode: log::TblIndexMode) -> Result<()> {
+    let (done, legacy) = match mode {
+        log::TblIndexMode::Materialized => (true, false),
+        log::TblIndexMode::LegacyIndex => (false, true),
+        log::TblIndexMode::Fallback => (false, false),
+    };
+    conn.execute(
+        "UPDATE maintenance SET done=?1 WHERE task=?2",
+        params![done, log::LOG_TBL_ENTRIES_BACKFILL],
+    )?;
+    conn.execute_batch(if legacy {
+        "CREATE INDEX IF NOT EXISTS log_tbl_seq ON log(tbl, seq)"
+    } else {
+        "DROP INDEX IF EXISTS log_tbl_seq"
+    })?;
+    assert_eq!(log::tbl_index_mode(conn)?, mode);
+    Ok(())
+}
+
+/// Each table's entries in a seq range are read straight off an index in
+/// seq order: no temporary B-tree sorts them and no OR merges two indexes.
+#[test]
+fn a_tables_entries_are_read_in_seq_order_from_an_index() -> Result<()> {
+    let (_root, store) = store(OWNER)?;
+    for (mode, index) in [
+        (log::TblIndexMode::Materialized, "PRIMARY KEY"),
+        (log::TblIndexMode::LegacyIndex, "log_tbl_seq"),
+    ] {
+        set_tbl_index_mode(&store.conn, mode)?;
+        let source = mode
+            .source(&[crate::projector::TABLE, crate::turn_rows::TABLE])?
+            .unwrap_or_default();
+        let steps = store
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                log::table_range_sql(source)
+            ))?
+            .query_map(params!["turns", 0, 10], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            steps.iter().all(|step| !step.contains("TEMP B-TREE")
+                && !step.contains("MULTI-INDEX OR")
+                && !step.starts_with("SCAN")),
+            "{mode:?}: {steps:#?}"
+        );
+        assert!(
+            steps.iter().any(|step| step.contains(index)),
+            "{mode:?}: {steps:#?}"
+        );
+    }
+    Ok(())
+}
+
+/// Every way of reading the log by table pages the same batches as the
+/// scan of the log, over interleaved directory and turn rows, rows of
+/// threads not wanted, a thread id JSON escapes, and cuts by rows and bytes.
+#[test]
+fn reading_by_table_pages_the_same_batches_as_the_log_scan() -> Result<()> {
+    let (_root, store) = store(OWNER)?;
+    let conn = &store.conn;
+    let threads = ["t-a", "t-b", "we\"ird\\id/\u{e9}"];
+    let start = log::head(conn)?;
+    for round in 0..30_i64 {
+        for (index, thread) in threads.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO directory VALUES(?1, json_object('title',?2))
+                    ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                params![thread, format!("round {round}")],
+            )?;
+            conn.execute(
+                "INSERT INTO turns VALUES(?1,?2,?2,1,0,json_object('entries',json_array(),'n',?3))
+                    ON CONFLICT(thread_id,seq) DO UPDATE SET body=excluded.body",
+                params![thread, round % 7, round * 10 + index as i64],
+            )?;
+        }
+        if round % 5 == 0 {
+            conn.execute(
+                "DELETE FROM turns WHERE thread_id='t-b' AND seq=?1",
+                [round % 7],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO warps VALUES(?1, json_object('name','w'))
+                ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            [format!("warp-{}", round % 3)],
+        )?;
+    }
+    let pages = |want: &[String], limits: Limits| -> Result<Vec<(serde_json::Value, bool)>> {
+        let mut after = start;
+        let mut pages = Vec::new();
+        loop {
+            let (batch, more) = log::tail_tables(
+                conn,
+                after,
+                &[crate::projector::TABLE],
+                (&[crate::turn_rows::TABLE], want),
+                limits,
+            )?;
+            let through = batch.through;
+            pages.push((serde_json::to_value(&batch)?, more));
+            if !more {
+                return Ok(pages);
+            }
+            assert!(through > after, "a page moves on");
+            assert!(pages.len() < 10_000, "paging never ends");
+            after = through;
+        }
+    };
+    let wants: Vec<Vec<String>> = vec![
+        Vec::new(),
+        vec!["t-a".into()],
+        threads.iter().map(|thread| (*thread).to_owned()).collect(),
+        vec!["absent".into()],
+    ];
+    let cuts = [1, 2, 3, 7, 512]
+        .into_iter()
+        .flat_map(|rows| [(rows, usize::MAX), (rows, 300)])
+        .map(|(rows, bytes)| Limits { rows, bytes });
+    let mut weird_served = false;
+    for limits in cuts {
+        for want in &wants {
+            set_tbl_index_mode(conn, log::TblIndexMode::Fallback)?;
+            let scanned = pages(want.as_slice(), limits)?;
+            for mode in [
+                log::TblIndexMode::Materialized,
+                log::TblIndexMode::LegacyIndex,
+            ] {
+                set_tbl_index_mode(conn, mode)?;
+                assert_eq!(
+                    pages(want.as_slice(), limits)?,
+                    scanned,
+                    "{mode:?} over {want:?} cut at {limits:?}"
+                );
+            }
+            weird_served |= scanned.iter().any(|(page, _)| {
+                page["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        entry["tbl"] == "turns"
+                            && serde_json::from_str::<serde_json::Value>(
+                                entry["key"].as_str().unwrap_or_default(),
+                            )
+                            .is_ok_and(|key| key[0] == threads[2])
+                    })
+            });
+        }
+    }
+    assert!(weird_served, "the escaped thread's turns were read");
+    Ok(())
+}
+
+/// A page read by table stops at its last entry: a long run of other
+/// threads' turns after a full page of directory rows is never read.
+#[test]
+fn a_page_read_by_table_reads_no_further_than_its_last_entry() -> Result<()> {
+    let (_root, mut store) = store(OWNER)?;
+    assert_eq!(
+        log::tbl_index_mode(&store.conn)?,
+        log::TblIndexMode::Materialized
+    );
+    let start = log::head(&store.conn)?;
+    store.conn.execute_batch(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<600)
+         INSERT INTO directory SELECT printf('listed-%d', x), json_object('title','t') FROM n;",
+    )?;
+    let want = vec!["wanted".to_owned()];
+    let limits = Limits {
+        rows: 512,
+        bytes: usize::MAX,
+    };
+    let steps = |conn: &mut Connection| -> Result<(usize, serde_json::Value)> {
+        let counted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = counted.clone();
+        conn.progress_handler(
+            100,
+            Some(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        )?;
+        let (batch, more) = log::tail_tables(
+            conn,
+            start,
+            &[crate::projector::TABLE],
+            (&[crate::turn_rows::TABLE], want.as_slice()),
+            limits,
+        )?;
+        conn.progress_handler(0, None::<fn() -> bool>)?;
+        assert!(more, "the page is cut by its rows");
+        Ok((
+            counted.load(std::sync::atomic::Ordering::Relaxed),
+            serde_json::to_value(&batch)?,
+        ))
+    };
+    let (before, page) = steps(&mut store.conn)?;
+    store.conn.execute_batch(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<20000)
+         INSERT INTO turns SELECT 'other', x, x, 1, 0, json_object('entries',json_array()) FROM n;",
+    )?;
+    let (after, same) = steps(&mut store.conn)?;
+    assert_eq!(same, page);
+    assert!(
+        after <= before + before / 4,
+        "20000 later turns of another thread cost {after} progress steps, against {before} without them"
+    );
     Ok(())
 }

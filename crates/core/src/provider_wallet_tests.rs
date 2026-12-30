@@ -278,6 +278,7 @@ async fn start_wallet_stand(preset_id: &str) -> WalletStand {
         description: "Pay-as-you-go Hosted API test preset".into(),
         connect: Connect::SignIn,
         key_url: String::new(),
+        key_prefixes: Vec::new(),
         sign_in: preset_id.to_owned(),
         oauth: Some(crate::oauth::SignInConfig {
             name: "Hosted API".into(),
@@ -324,6 +325,7 @@ async fn start_wallet_stand(preset_id: &str) -> WalletStand {
         inline_developer_as_user_owners: vec!["hosted".into()],
         search_tool_owners: Vec::new(),
         gateway: false,
+        model_offer_field: None,
         providers: vec![provider],
     };
 
@@ -1441,6 +1443,8 @@ async fn auto_overflow_opt_in_switches_thread_and_privacy_lock_prevents_silent_r
             policy_url: None,
             asked: true,
             promotion: None,
+            notice: None,
+            stopped_on_upgrade: false,
         });
         assert!(
             !crate::providers::is_trace_shared_provider(
@@ -1765,6 +1769,8 @@ async fn stale_sharing_offer_from_previous_sign_in_epoch_fails_closed_for_privac
         policy_url: None,
         asked: true,
         promotion: None,
+        notice: None,
+        stopped_on_upgrade: false,
     });
     assert_eq!(
         core.state.sharing.is_enabled(&hosted_account, epoch_a),
@@ -1857,6 +1863,8 @@ async fn stale_sharing_offer_from_previous_sign_in_epoch_fails_closed_for_privac
             policy_url: None,
             asked: true,
             promotion: None,
+            notice: None,
+            stopped_on_upgrade: false,
         });
         let set_err = crate::action::dispatch(
             &core,

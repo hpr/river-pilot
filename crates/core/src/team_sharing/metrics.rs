@@ -16,8 +16,6 @@ use std::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use super::peers_config::PairAttemptError;
-
 static METRICS: LazyLock<Mutex<HashMap<PathBuf, Arc<TeamMetrics>>>> =
     LazyLock::new(Default::default);
 
@@ -77,17 +75,6 @@ macro_rules! team_counters {
 }
 
 team_counters!(
-    pairing_attempts,
-    pairing_succeeded,
-    pairing_failed_no_offer,
-    pairing_failed_expired,
-    pairing_failed_rate_limited,
-    pairing_failed_invalid_code,
-    pairing_failed_invalid_request,
-    pairing_failed_busy,
-    pairing_failed_denied,
-    pairing_failed_disconnected,
-    pairing_failed_save,
     connections_welcomed,
     connections_refused_team_off,
     connections_refused_bad_hello,
@@ -125,18 +112,6 @@ impl TeamMetrics {
             &self.directory_sync_ok
         } else {
             &self.directory_sync_err
-        });
-    }
-
-    pub fn record_pairing_error(&self, err: &PairAttemptError) {
-        use PairAttemptError::*;
-        inc(match err {
-            NoOffer => &self.pairing_failed_no_offer,
-            Expired => &self.pairing_failed_expired,
-            RateLimited => &self.pairing_failed_rate_limited,
-            InvalidCode => &self.pairing_failed_invalid_code,
-            InvalidRequest => &self.pairing_failed_invalid_request,
-            Busy => &self.pairing_failed_busy,
         });
     }
 

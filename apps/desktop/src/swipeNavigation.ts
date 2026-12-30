@@ -1,4 +1,4 @@
-import type { NavigationDirection } from './navigationInputs';
+import type { NavigationDirection } from './navigation';
 
 /** Wheel events further apart than this belong to separate gestures. */
 export const SWIPE_GAP_MS = 150;

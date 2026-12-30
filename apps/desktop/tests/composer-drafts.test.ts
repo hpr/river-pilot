@@ -6,6 +6,7 @@ import {
   clearSent,
   composerDraft,
   discardDraft,
+  draftPresenceFor,
   flushDrafts,
   hasComposerDraft,
   loadDrafts,
@@ -15,6 +16,7 @@ import {
   rememberScroll,
   sendRev,
   setComposeHosts,
+  subscribeComposerDraft,
   updateComposerDraft,
   type StoredDraft,
 } from '../src/composerDrafts';
@@ -291,5 +293,58 @@ describe('drafts an older build saved on the host', () => {
     await flushDrafts();
     expect(disk.writes.every((write) => write.threadId === old.id)).toBe(true);
     expect(composerDraft({ ...old, draft: 'from an older build' }).text).toBe('');
+  });
+});
+
+describe('per-thread composer draft subscriptions', () => {
+  it('notifies only the edited thread draft and presence listeners, and reuses empty orphan array', () => {
+    const a = thread();
+    const b = thread();
+    composerDraft(a);
+    composerDraft(b);
+
+    const aDraftListener = vi.fn();
+    const bDraftListener = vi.fn();
+    const aPresenceListener = vi.fn();
+    const bPresenceListener = vi.fn();
+
+    const unsubADraft = subscribeComposerDraft(a.id, aDraftListener);
+    const unsubBDraft = subscribeComposerDraft(b.id, bDraftListener);
+    const unsubAPresence = draftPresenceFor(a.id).subscribe(aPresenceListener);
+    const unsubBPresence = draftPresenceFor(b.id).subscribe(bPresenceListener);
+
+    try {
+      // Typing in thread A only notifies A's listeners, never B's.
+      type(a.id, 'h');
+      expect(aDraftListener).toHaveBeenCalledTimes(1);
+      expect(bDraftListener).not.toHaveBeenCalled();
+      expect(aPresenceListener).toHaveBeenCalledTimes(1);
+      expect(bPresenceListener).not.toHaveBeenCalled();
+
+      // Subsequent keystrokes notify A's draft listener but not A's presence listener (still non-empty).
+      type(a.id, 'he');
+      type(a.id, 'hel');
+      expect(aDraftListener).toHaveBeenCalledTimes(3);
+      expect(bDraftListener).not.toHaveBeenCalled();
+      expect(aPresenceListener).toHaveBeenCalledTimes(1);
+      expect(bPresenceListener).not.toHaveBeenCalled();
+
+      // Clearing thread A toggles only A's presence back to false.
+      type(a.id, '');
+      expect(aPresenceListener).toHaveBeenCalledTimes(2);
+      expect(bPresenceListener).not.toHaveBeenCalled();
+
+      // Empty orphanDrafts returns a shared stable array reference.
+      const allLive = new Set([...orphanDrafts(new Set()).map((d) => d.threadId), a.id, b.id]);
+      const firstEmpty = orphanDrafts(allLive);
+      const secondEmpty = orphanDrafts(allLive);
+      expect(firstEmpty).toEqual([]);
+      expect(secondEmpty).toBe(firstEmpty);
+    } finally {
+      unsubADraft();
+      unsubBDraft();
+      unsubAPresence();
+      unsubBPresence();
+    }
   });
 });

@@ -156,7 +156,8 @@ function InstructionsFile({
   }, [thread.id, file, thread.lastUsedAt, thread.instructions]);
   const shown = loaded?.file === file ? loaded : null;
   return (
-    <section className="thread-instructions document-body">
+    <>
+      <section className="thread-instructions document-body">
       <header className="row">
         <h2>Thread instructions</h2>
         <button
@@ -193,7 +194,23 @@ function InstructionsFile({
       ) : (
         !error && !shown?.error && <p className="muted">Loading…</p>
       )}
-    </section>
+      </section>
+      <ThreadText
+        noun="standing orders"
+        heading="Standing orders"
+        empty="*No standing orders yet. The model reads them after the file.*"
+        thread={thread}
+        saved={thread.standingOrders ?? ''}
+        save={(text, base) =>
+          workflow(thread.id, 'set_thread_instructions', {
+            previous: base.previous,
+            previous_file: file,
+            instructions: text,
+          }).then(() => undefined)
+        }
+        openDocument={openDocument}
+      />
+    </>
   );
 }
 
@@ -235,7 +252,7 @@ function ThreadText({
   save,
   openDocument,
 }: {
-  noun: 'instructions' | 'scratchpad';
+  noun: 'instructions' | 'scratchpad' | 'standing orders';
   heading: string;
   empty: string;
   thread: Thread;
@@ -245,7 +262,8 @@ function ThreadText({
   save: Save;
   openDocument(path: string): void;
 }) {
-  const key = `river-pilot-${noun}-draft-${thread.id}`;
+  const slug = noun.replace(' ', '-');
+  const key = `river-pilot-${slug}-draft-${thread.id}`;
   const [draft, setDraft] = useState(() => {
     let stored = storedDraft(key);
     // A save in flight when River Pilot last closed: the thread shows whether it
@@ -382,7 +400,7 @@ function ThreadText({
     </p>
   );
   return (
-    <section className={`thread-${noun} document-body`}>
+    <section className={`thread-${slug} document-body`}>
       <header className="row">
         <h2>{heading}</h2>
         <DocumentViewToggle mode={mode} onChange={edit} />

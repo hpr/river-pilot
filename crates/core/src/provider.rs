@@ -17,6 +17,34 @@ use anyhow::{Context, Result, bail, ensure};
 use river_pilot_harness::{AuthScheme, Credential, Dialect, Endpoint};
 use serde::{Deserialize, Serialize};
 
+/// Fixed custom request headers loaded from `api-keys/provider-headers.toml`.
+/// Values may be secrets: never serialized into `config.toml` or client views,
+/// and masked in `Debug` output.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub struct CustomHeaders(BTreeMap<String, String>);
+
+impl CustomHeaders {
+    pub fn from_map(headers: BTreeMap<String, String>) -> Self {
+        Self(headers)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+}
+
+impl std::fmt::Debug for CustomHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.0.keys().map(|k| (k, "[redacted]")))
+            .finish()
+    }
+}
+
 /// One place models run.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -44,6 +72,9 @@ pub struct Provider {
     pub owner_dialects: BTreeMap<String, Dialect>,
     #[serde(default, skip_serializing_if = "ModelSource::is_default")]
     pub models: ModelSource,
+    /// Fixed custom request headers loaded from `api-keys/provider-headers.toml`.
+    #[serde(skip)]
+    pub headers: CustomHeaders,
 }
 
 fn no_credential() -> Credential {
@@ -136,9 +167,43 @@ impl Provider {
             dialect: Dialect::default(),
             owner_dialects: BTreeMap::new(),
             models: ModelSource::default(),
+            headers: CustomHeaders::default(),
         }
     }
 
+    pub fn is_custom(&self) -> bool {
+        self.preset.is_empty() || self.preset == "custom"
+    }
+}
+
+pub(crate) fn valid_http_origin(raw: &str) -> bool {
+    reqwest::Url::parse(raw.trim()).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.origin().is_tuple()
+            && u.path() == "/"
+            && u.query().is_none()
+            && u.fragment().is_none()
+            && u.username().is_empty()
+            && u.password().is_none()
+    })
+}
+
+pub(crate) fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (reqwest::Url::parse(a.trim()), reqwest::Url::parse(b.trim())) else {
+        return false;
+    };
+    a.origin().is_tuple() && a.origin() == b.origin()
+}
+
+pub(crate) fn same_models_url(saved: &Provider, checked: &Provider) -> bool {
+    match (saved.models.url.as_deref(), checked.models.url.as_deref()) {
+        (_, None) => true,
+        (Some(saved_url), Some(url)) => same_origin(saved_url, url),
+        (None, Some(url)) => same_origin(&saved.base_url, url),
+    }
+}
+
+impl Provider {
     pub fn endpoint(&self) -> Endpoint {
         Endpoint {
             base_url: self.base_url.clone(),
@@ -600,11 +665,19 @@ pub struct Logo {
 pub struct Preset {
     pub id: String,
     pub name: String,
+    /// What it is, in words that also follow "Add": under a step titled by
+    /// its name, the window says "Add <description>".
     pub description: String,
     pub connect: Connect,
     /// Where to get a key, for a key preset.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key_url: String,
+    /// How its vendor's API keys start, for a key preset, so a pasted key
+    /// says whose it is; empty when its keys carry no mark of their own. A
+    /// key names at most one preset: none of these starts another preset's
+    /// (`distinct_key_prefixes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_prefixes: Vec<String>,
     /// The sign-in account its providers use, for a sign-in preset.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sign_in: String,
@@ -747,7 +820,23 @@ pub struct Preset {
     /// unknown key on rollback.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gateway: bool,
+    /// The field of its service's model listing that says how the account
+    /// gets each model (`river_pilot_harness::responses::ModelOffer`), which the model
+    /// picker shows. Like `chat_cache_key`, never saved.
+    #[serde(default, skip_serializing)]
+    pub model_offer_field: Option<String>,
     pub providers: Vec<Provider>,
+}
+
+impl Preset {
+    /// The environment variable its providers read their key from, for a key
+    /// preset: the one its first provider's `env:` credential names.
+    pub fn key_variable(&self) -> Option<&str> {
+        match &self.providers.first()?.credential {
+            Credential::Env(name) if self.connect == Connect::Key => Some(name),
+            _ => None,
+        }
+    }
 }
 
 /// Where a sign-in preset's service says what data it would like its
@@ -817,6 +906,19 @@ pub struct Billing {
     pub checkout_topup_url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub portal_url: String,
+    /// Where the owner caps, automates and asks back what they buy
+    /// (`crate::provider_billing_controls`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub spend_limit_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auto_reload_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auto_reload_setup_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refund_requests_url: String,
+    /// Where the service's customers get help, linked wherever billing says to contact support.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub support_url: String,
     /// Optional product key within `effective_plans` (e.g. `"river_pilot"`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub product: String,
@@ -1024,6 +1126,16 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
         !preset.first_run || preset.connect == Connect::SignIn,
         "presets/{file}.toml: only a sign-in preset is offered at first run"
     );
+    ensure!(
+        preset.key_prefixes.is_empty() || preset.connect == Connect::Key,
+        "presets/{file}.toml: only a key preset says how its keys start in keyPrefixes"
+    );
+    for prefix in &preset.key_prefixes {
+        ensure!(
+            prefix.len() >= 3 && prefix.bytes().all(|byte| byte.is_ascii_graphic()),
+            "presets/{file}.toml: keyPrefixes {prefix:?} must be at least 3 ASCII characters, none a space or a control character"
+        );
+    }
     match &preset.oauth {
         Some(oauth) => oauth
             .validate(&preset.sign_in)
@@ -1139,6 +1251,27 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
                     false,
                 ),
                 ("billing.portalUrl", billing.portal_url.as_str(), false),
+                (
+                    "billing.spendLimitUrl",
+                    billing.spend_limit_url.as_str(),
+                    false,
+                ),
+                (
+                    "billing.autoReloadUrl",
+                    billing.auto_reload_url.as_str(),
+                    false,
+                ),
+                (
+                    "billing.autoReloadSetupUrl",
+                    billing.auto_reload_setup_url.as_str(),
+                    false,
+                ),
+                (
+                    "billing.refundRequestsUrl",
+                    billing.refund_requests_url.as_str(),
+                    false,
+                ),
+                ("billing.supportUrl", billing.support_url.as_str(), false),
             ],
         )?;
         if !billing.product.is_empty() {
@@ -1167,6 +1300,7 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
 
 /// Parses and merges base presets with extension-module presets (an extension
 /// preset with the same `id` overrides the base entry; new `id`s are added).
+/// What is left names each key at most once (`distinct_key_prefixes`).
 pub fn parse_and_merge_presets(
     base: &[(&str, &str)],
     extras: &[(&str, &str)],
@@ -1178,7 +1312,30 @@ pub fn parse_and_merge_presets(
     }
     let mut presets: Vec<Preset> = by_id.into_values().collect();
     presets.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+    distinct_key_prefixes(&presets)?;
     Ok(presets)
+}
+
+/// Checks that a key names at most one of `presets`: no preset's key prefix
+/// (`Preset::key_prefixes`) is another preset's, or the start of one. Checked
+/// over the merged presets rather than each file, since an extension's preset
+/// may replace a base one or add a vendor.
+fn distinct_key_prefixes(presets: &[Preset]) -> Result<()> {
+    let prefixes = || {
+        presets.iter().flat_map(|preset| {
+            let prefixes = preset.key_prefixes.iter();
+            prefixes.map(move |prefix| (preset.id.as_str(), prefix.as_str()))
+        })
+    };
+    for (file, prefix) in prefixes() {
+        for (other, longer) in prefixes() {
+            ensure!(
+                file == other || !longer.starts_with(prefix),
+                "presets/{file}.toml: keyPrefixes {prefix:?} also starts {longer:?} in presets/{other}.toml, so a key could name both presets"
+            );
+        }
+    }
+    Ok(())
 }
 
 static PRESETS: LazyLock<Vec<Preset>> = LazyLock::new(|| {
@@ -1297,6 +1454,23 @@ pub fn set_up(
 /// Whether the environment that launched River Pilot sets `name`, not empty.
 pub fn env_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+/// What `provider_presets` answers: each of `presets` as it is written, and
+/// `keyInEnvironment` on a key preset whose key `env` says the environment
+/// sets (`Preset::key_variable`), so Settings can offer it without asking for
+/// one. `env` is asked only whether a variable is set, as `set_up` asks it:
+/// the answer says that it is, never what it holds. A preset whose key is
+/// not set, or that takes none, has no such field.
+pub fn presets_answer(presets: &[Preset], env: impl Fn(&str) -> bool) -> Result<serde_json::Value> {
+    let entries = presets.iter().map(|preset| {
+        let mut entry = serde_json::to_value(preset)?;
+        if preset.key_variable().is_some_and(&env) {
+            entry["keyInEnvironment"] = true.into();
+        }
+        Ok(entry)
+    });
+    Ok(serde_json::Value::Array(entries.collect::<Result<_>>()?))
 }
 
 /// Where a configuration's providers came from, which decides how they are

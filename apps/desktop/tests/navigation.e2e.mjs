@@ -84,13 +84,6 @@ async function pointer(button) {
     }
   }, button);
 }
-async function aligned() {
-  const { index, expected } = await browser.execute(() => {
-    const state = JSON.parse(window.sessionStorage.getItem('river-pilot-navigation'));
-    return { index: window.history.state?.riverPilot, expected: (state.base ?? 0) + state.back.length };
-  });
-  assert.equal(index, expected);
-}
 async function key(key) {
   assert.equal(
     await browser.execute(
@@ -181,11 +174,9 @@ describe('Navigation history', () => {
     await $('#panel-needs:not([hidden]) .status-history').waitForDisplayed();
     assert.equal((await current()).back.length, beforeReload.back.length);
     assert.equal((await current()).forward.length, beforeReload.forward.length);
-    await aligned();
     await restored(target);
     await key(']');
     await title(destinationTitle);
-    await aligned();
     await openView('Instructions');
     await $('#panel-instructions:not([hidden])').waitForDisplayed();
     const documentHistory = await current();

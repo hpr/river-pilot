@@ -362,6 +362,8 @@ pub fn install(paths: &Paths, host: &dyn Host, channel: Channel) -> Result<Build
     }
     host.ensure_units(paths)?;
     restart(paths, host, &locked, &mut state)?;
+    #[cfg(unix)]
+    ensure_cli_wrapper(paths, true);
     state
         .installed
         .clone()
@@ -444,12 +446,20 @@ fn heal_once(paths: &Paths, host: &dyn Host, deadline: Instant, units: Units) ->
     }
     settle(paths, host, &locked, &mut state)?;
     if runs(&paths.daemon_root(), &state) && host.daemon_running()? {
+        #[cfg(unix)]
+        if units == Units::Ensure {
+            ensure_cli_wrapper(paths, false);
+        }
         return upgrade(paths, host, &locked, &mut state, deadline);
     }
     update(paths, host, &locked, &mut state, false, &mut |_| {})?;
     if state.activation.is_some() {
         count_a_restart_under_turns(paths, host, &locked, &mut state)?;
         restart(paths, host, &locked, &mut state)?;
+    }
+    #[cfg(unix)]
+    if runs(&paths.daemon_root(), &state) {
+        ensure_cli_wrapper(paths, false);
     }
     Ok(Healed::Done)
 }
@@ -1048,6 +1058,155 @@ fn write_executable(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     file.sync_all()?;
     Ok(())
+}
+
+/// Outcome of [`ensure_cli_wrapper_for_flavor`].
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CliWrapper {
+    Written { on_path: bool },
+    Unchanged { on_path: bool },
+    SkippedForeign,
+}
+
+#[cfg(unix)]
+fn cli_wrapper_marker(installer_name: &str) -> String {
+    format!("# Written by {installer_name} --daemon, which keeps it current.")
+}
+
+#[cfg(unix)]
+fn cli_wrapper_script(flavor: &crate::flavor::InstallerFlavor) -> String {
+    let marker = cli_wrapper_marker(flavor.installer_name);
+    let slug = flavor.slug;
+    let daemon = flavor.daemon_name;
+    format!(
+        "\
+#!/bin/sh
+{marker}
+daemon=\"$HOME/.local/share/{slug}/daemon/current/{daemon}\"
+if [ \"${{1:-}}\" = daemon ]; then
+  shift
+  exec \"$daemon\" \"$@\"
+fi
+exec \"$daemon\" cli \"$@\"
+"
+    )
+}
+
+#[cfg(unix)]
+fn dir_on_path(dir: &Path, path_env: Option<&OsStr>) -> bool {
+    let Some(path_env) = path_env else {
+        return false;
+    };
+    let canonical = fs_err::canonicalize(dir).ok();
+    std::env::split_paths(path_env).any(|entry| {
+        entry == dir
+            || canonical
+                .as_ref()
+                .is_some_and(|canon| fs_err::canonicalize(&entry).ok().as_ref() == Some(canon))
+    })
+}
+
+#[cfg(unix)]
+fn log_path_hint(cli_name: &str) {
+    info!(
+        "~/.local/bin is not on PATH; add `export PATH=\"$HOME/.local/bin:$PATH\"` to your shell configuration to run `{cli_name}`"
+    );
+}
+
+#[cfg(unix)]
+fn ensure_cli_wrapper(paths: &Paths, warn_if_off_path: bool) {
+    let flavor = crate::flavor::current();
+    let path_env = std::env::var_os("PATH");
+    if let Err(error) =
+        ensure_cli_wrapper_for_flavor(&paths.home, flavor, path_env.as_deref(), warn_if_off_path)
+    {
+        warn!(
+            error = format!("{error:#}"),
+            "could not update the CLI wrapper in ~/.local/bin"
+        );
+    }
+}
+
+/// Installs or updates `~/.local/bin/<executable_name>` so it runs the
+/// installed daemon's `cli` through the stable `daemon/current` link. Never
+/// overwrites a file or symlink that does not carry [`cli_wrapper_marker`].
+#[cfg(unix)]
+fn ensure_cli_wrapper_for_flavor(
+    home: &Path,
+    flavor: &crate::flavor::InstallerFlavor,
+    path_env: Option<&OsStr>,
+    warn_if_off_path: bool,
+) -> Result<CliWrapper> {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+    let bin_dir = home.join(".local/bin");
+    let wrapper = bin_dir.join(flavor.executable_name);
+    let marker = cli_wrapper_marker(flavor.installer_name);
+    let script = cli_wrapper_script(flavor);
+
+    match fs_err::symlink_metadata(&wrapper) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                info!(
+                    path = %wrapper.display(),
+                    "kept existing CLI entry in place; it was not written by this installer"
+                );
+                return Ok(CliWrapper::SkippedForeign);
+            }
+            let bytes = fs_err::read(&wrapper)?;
+            let Ok(existing) = std::str::from_utf8(&bytes) else {
+                info!(
+                    path = %wrapper.display(),
+                    "kept existing CLI file in place; it was not written by this installer"
+                );
+                return Ok(CliWrapper::SkippedForeign);
+            };
+            if !existing.lines().any(|line| line == marker) {
+                info!(
+                    path = %wrapper.display(),
+                    "kept existing CLI file in place; it was not written by this installer"
+                );
+                return Ok(CliWrapper::SkippedForeign);
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if existing == script && mode == 0o755 {
+                let on_path = dir_on_path(&bin_dir, path_env);
+                if warn_if_off_path && !on_path {
+                    log_path_hint(flavor.executable_name);
+                }
+                return Ok(CliWrapper::Unchanged { on_path });
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    fs_err::create_dir_all(&bin_dir)?;
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let candidate = bin_dir.join(format!(
+        ".{}.{}-{seq}.new",
+        flavor.executable_name,
+        std::process::id()
+    ));
+    let written = write_executable(&candidate, script.as_bytes())
+        .and_then(|()| Ok(fs_err::rename(&candidate, &wrapper)?))
+        .and_then(|()| sync_parent_dir(&wrapper));
+    if written.is_err() {
+        let _ = fs_err::remove_file(&candidate);
+    }
+    written.with_context(|| format!("Installing CLI wrapper {}", wrapper.display()))?;
+    info!(path = %wrapper.display(), "installed CLI wrapper");
+    let on_path = dir_on_path(&bin_dir, path_env);
+    if !on_path {
+        log_path_hint(flavor.executable_name);
+    }
+    Ok(CliWrapper::Written { on_path })
 }
 
 /// Runs `candidate` against a copy of `state` in a scratch home, and checks
@@ -3220,11 +3379,16 @@ mod tests {
                 "{candidate}"
             );
             assert_eq!(state(&fake.paths).installer, None, "{candidate}");
-            let left: Vec<_> = fs_err::read_dir(installer.parent().unwrap())
+            let mut left: Vec<_> = fs_err::read_dir(installer.parent().unwrap())
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
                 .collect();
-            assert_eq!(left, ["river-pilot-installer"], "{candidate}");
+            left.sort();
+            assert_eq!(
+                left,
+                ["river-pilot", "river-pilot-installer"],
+                "{candidate}"
+            );
         }
     }
 
@@ -3971,5 +4135,426 @@ mod tests {
         fs_err::write(&stray_build, b"not-a-dir").unwrap();
         prune(root, &[]).unwrap();
         assert!(!stray_build.exists());
+    }
+
+    #[derive(Clone, Default)]
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct LockedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LockedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LockedLog;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            LockedLog(self.0.clone())
+        }
+    }
+
+    fn capture_logs<R>(run: impl FnOnce() -> R) -> (R, String) {
+        let buffer = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(buffer.clone())
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, run);
+        let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        (result, text)
+    }
+
+    fn run_cli_on_path(
+        home: &Path,
+        program: &str,
+        args: &[&str],
+        stdin_data: &[u8],
+    ) -> std::process::Output {
+        use std::io::Write;
+        let path_env = format!("{}:/usr/bin:/bin", home.join(".local/bin").display());
+        let mut child = Command::new(program)
+            .args(args)
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", path_env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin_data).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    const CLI_DAEMON_V1: &str = "\
+#!/bin/sh
+if [ \"$1\" = swap-check ]; then echo '{\"linkLevel\":2}'; exit 0; fi
+if [ \"$1\" = --version ]; then echo '0.0.0+261002-bbbbbbbb'; exit 0; fi
+stdin=$(cat)
+printf 'v1|%s' \"$stdin\"
+for arg in \"$@\"; do
+  printf '|<%s>' \"$arg\"
+done
+if [ \"$1\" = cli ] && [ \"${2:-}\" = fail-code ]; then exit 42; fi
+";
+
+    const CLI_DAEMON_V2: &str = "\
+#!/bin/sh
+if [ \"$1\" = swap-check ]; then echo '{\"linkLevel\":2}'; exit 0; fi
+if [ \"$1\" = --version ]; then echo '0.0.0+261003-cccccccc'; exit 0; fi
+stdin=$(cat)
+printf 'v2|%s' \"$stdin\"
+for arg in \"$@\"; do
+  printf '|<%s>' \"$arg\"
+done
+";
+
+    #[test]
+    fn install_and_heal_keep_cli_wrapper_working_through_daemon_current_across_upgrades() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let (_root, paths, fake) = setup("261002-bbbbbbbb", CLI_DAEMON_V1);
+        install(&paths, &fake, Channel::Release).unwrap();
+
+        let wrapper = crate::launcher::path(&paths.home);
+        let initial_meta = fs_err::symlink_metadata(&wrapper).unwrap();
+        assert!(initial_meta.file_type().is_file());
+        assert_eq!(initial_meta.permissions().mode() & 0o777, 0o755);
+        let initial_ino = initial_meta.ino();
+
+        // Executes `river-pilot` via PATH, preserving spaces, quotes, dollar signs,
+        // empty arguments, and piped stdin, and forwarding to `daemon/current`.
+        let out = run_cli_on_path(
+            &paths.home,
+            "river-pilot",
+            &["thread", "send", "id-1", "two words 'q' $HOME", ""],
+            b"payload-in",
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "v1|payload-in|<cli>|<thread>|<send>|<id-1>|<two words 'q' $HOME>|<>",
+        );
+
+        // Propagates the daemon's non-zero exit status untouched.
+        let failed = run_cli_on_path(&paths.home, "river-pilot", &["fail-code"], b"");
+        assert_eq!(failed.status.code(), Some(42));
+
+        // Supports `river-pilot daemon <subcommand>` (used by remote link bridges and
+        // `daemon cli` muscle memory) without double-prefixing `cli`.
+        let daemon_out = run_cli_on_path(&paths.home, "river-pilot", &["daemon", "status"], b"");
+        assert!(daemon_out.status.success(), "{daemon_out:?}");
+        assert_eq!(String::from_utf8_lossy(&daemon_out.stdout), "v1||<status>",);
+
+        // Idempotent on repeat install/heal: same inode, no rewrite.
+        heal(&paths, &fake).unwrap();
+        assert_eq!(
+            fs_err::symlink_metadata(&wrapper).unwrap().ino(),
+            initial_ino,
+            "unchanged wrapper must not be rewritten on heal"
+        );
+
+        // Upgrading the daemon repoints `daemon/current`; the wrapper needs no
+        // rewrite and immediately invokes the new daemon build.
+        *fake.published.borrow_mut() = build("261003-cccccccc");
+        *fake.script.borrow_mut() = CLI_DAEMON_V2;
+        heal(&paths, &fake).unwrap();
+        assert_eq!(
+            fs_err::symlink_metadata(&wrapper).unwrap().ino(),
+            initial_ino,
+            "daemon upgrade needs no wrapper rewrite"
+        );
+        let upgraded_out = run_cli_on_path(&paths.home, "river-pilot", &["chief", "--json"], b"");
+        assert!(upgraded_out.status.success(), "{upgraded_out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&upgraded_out.stdout),
+            "v2||<cli>|<chief>|<--json>",
+        );
+
+        // Removing the wrapper or stripping its execute bit is repaired by heal.
+        fs_err::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o644)).unwrap();
+        heal(&paths, &fake).unwrap();
+        assert_eq!(
+            fs_err::symlink_metadata(&wrapper)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        fs_err::remove_file(&wrapper).unwrap();
+        heal(&paths, &fake).unwrap();
+        let restored = run_cli_on_path(&paths.home, "river-pilot", &["hosts"], b"");
+        assert!(restored.status.success(), "{restored:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&restored.stdout),
+            "v2||<cli>|<hosts>"
+        );
+    }
+
+    #[test]
+    fn cli_wrapper_does_not_clobber_foreign_files_or_symlinks_and_keeps_hand_written_wrapper_working()
+     {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_root, paths, fake) = setup("261002-bbbbbbbb", CLI_DAEMON_V1);
+        let wrapper = crate::launcher::path(&paths.home);
+        fs_err::create_dir_all(wrapper.parent().unwrap()).unwrap();
+
+        // 1. Hand-written 1-line wrapper without our marker stays untouched and works.
+        let hand_written = "#!/bin/sh\nexec \"$HOME/.local/share/river-pilot/daemon/current/river-pilot-daemon\" cli \"$@\"\n";
+        crate::fixture::executable(&wrapper, hand_written);
+        let hand_ino = fs_err::symlink_metadata(&wrapper).unwrap().ino();
+
+        let (installed, install_logs) =
+            capture_logs(|| install(&paths, &fake, Channel::Release).unwrap());
+        assert_eq!(installed, build("261002-bbbbbbbb"));
+        assert_eq!(fs_err::read_to_string(&wrapper).unwrap(), hand_written);
+        assert_eq!(fs_err::symlink_metadata(&wrapper).unwrap().ino(), hand_ino);
+        assert!(
+            install_logs.contains("kept existing CLI file in place"),
+            "expected foreign-file log, got: {install_logs}"
+        );
+
+        let out = run_cli_on_path(&paths.home, "river-pilot", &["needs", "--json"], b"");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "v1||<cli>|<needs>|<--json>"
+        );
+
+        // Heal also leaves it untouched.
+        heal(&paths, &fake).unwrap();
+        assert_eq!(fs_err::read_to_string(&wrapper).unwrap(), hand_written);
+        assert_eq!(fs_err::symlink_metadata(&wrapper).unwrap().ino(), hand_ino);
+
+        // 2. Linux desktop launcher (`# Written by river-pilot-installer, which keeps it current.`)
+        //    and non-UTF-8 binary files are also left untouched.
+        let desktop_launcher =
+            "#!/bin/sh\n# Written by river-pilot-installer, which keeps it current.\nexit 0\n";
+        fs_err::write(&wrapper, desktop_launcher).unwrap();
+        assert_eq!(
+            ensure_cli_wrapper_for_flavor(
+                &paths.home,
+                &crate::flavor::InstallerFlavor::OSS,
+                None,
+                true,
+            )
+            .unwrap(),
+            CliWrapper::SkippedForeign
+        );
+        assert_eq!(fs_err::read_to_string(&wrapper).unwrap(), desktop_launcher);
+
+        let elf_bytes: &[u8] = &[0x7f, b'E', b'L', b'F', 0xff, 0x00, 0xfe];
+        fs_err::write(&wrapper, elf_bytes).unwrap();
+        assert_eq!(
+            ensure_cli_wrapper_for_flavor(
+                &paths.home,
+                &crate::flavor::InstallerFlavor::OSS,
+                None,
+                true,
+            )
+            .unwrap(),
+            CliWrapper::SkippedForeign
+        );
+        assert_eq!(fs_err::read(&wrapper).unwrap(), elf_bytes);
+
+        // 3. Neither a symlink to a file carrying our marker nor a dangling symlink is replaced.
+        fs_err::remove_file(&wrapper).unwrap();
+        let target_with_marker = paths.home.join("custom-target");
+        fs_err::write(
+            &target_with_marker,
+            cli_wrapper_script(&crate::flavor::InstallerFlavor::OSS),
+        )
+        .unwrap();
+        fs_err::os::unix::fs::symlink(&target_with_marker, &wrapper).unwrap();
+        assert_eq!(
+            ensure_cli_wrapper_for_flavor(
+                &paths.home,
+                &crate::flavor::InstallerFlavor::OSS,
+                None,
+                true,
+            )
+            .unwrap(),
+            CliWrapper::SkippedForeign
+        );
+        assert!(
+            fs_err::symlink_metadata(&wrapper)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        fs_err::remove_file(&wrapper).unwrap();
+        fs_err::os::unix::fs::symlink(paths.home.join("missing-target"), &wrapper).unwrap();
+        assert_eq!(
+            ensure_cli_wrapper_for_flavor(
+                &paths.home,
+                &crate::flavor::InstallerFlavor::OSS,
+                None,
+                true,
+            )
+            .unwrap(),
+            CliWrapper::SkippedForeign
+        );
+        assert!(
+            fs_err::symlink_metadata(&wrapper)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dangling symlink must not be clobbered"
+        );
+    }
+
+    #[test]
+    fn cli_wrapper_logs_path_hint_when_local_bin_not_on_path_and_never_edits_rc_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs_err::create_dir_all(&home).unwrap();
+        for rc in [".bashrc", ".zshrc", ".profile"] {
+            fs_err::write(home.join(rc), format!("# {rc} original\n")).unwrap();
+        }
+
+        let off_path = OsStr::new("/usr/local/bin:/usr/bin:/bin");
+        let (first, logs) = capture_logs(|| {
+            ensure_cli_wrapper_for_flavor(
+                &home,
+                &crate::flavor::InstallerFlavor::OSS,
+                Some(off_path),
+                true,
+            )
+            .unwrap()
+        });
+        assert_eq!(first, CliWrapper::Written { on_path: false });
+        let hint_lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("~/.local/bin is not on PATH"))
+            .collect();
+        assert_eq!(
+            hint_lines.len(),
+            1,
+            "expected one PATH hint line, got: {logs}"
+        );
+        assert!(hint_lines[0].contains("$HOME/.local/bin:$PATH"));
+
+        // Hourly heal pass (`warn_if_off_path = false`) stays quiet when unchanged,
+        // while explicit `install --daemon` (`warn_if_off_path = true`) logs the hint.
+        let (quiet, quiet_logs) = capture_logs(|| {
+            ensure_cli_wrapper_for_flavor(
+                &home,
+                &crate::flavor::InstallerFlavor::OSS,
+                Some(off_path),
+                false,
+            )
+            .unwrap()
+        });
+        assert_eq!(quiet, CliWrapper::Unchanged { on_path: false });
+        assert!(
+            !quiet_logs.contains("is not on PATH"),
+            "unchanged heal should not repeat PATH hint: {quiet_logs}"
+        );
+
+        let (explicit, explicit_logs) = capture_logs(|| {
+            ensure_cli_wrapper_for_flavor(
+                &home,
+                &crate::flavor::InstallerFlavor::OSS,
+                Some(off_path),
+                true,
+            )
+            .unwrap()
+        });
+        assert_eq!(explicit, CliWrapper::Unchanged { on_path: false });
+        assert!(explicit_logs.contains("~/.local/bin is not on PATH"));
+
+        // With `~/.local/bin` on PATH (directly or via a symlinked home), no hint is logged.
+        let linked_home = dir.path().join("linked-home");
+        fs_err::os::unix::fs::symlink(&home, &linked_home).unwrap();
+        let on_path_env = format!("/usr/bin:{}", linked_home.join(".local/bin").display());
+        let (on_path_res, on_path_logs) = capture_logs(|| {
+            ensure_cli_wrapper_for_flavor(
+                &home,
+                &crate::flavor::InstallerFlavor::OSS,
+                Some(OsStr::new(&on_path_env)),
+                true,
+            )
+            .unwrap()
+        });
+        assert_eq!(on_path_res, CliWrapper::Unchanged { on_path: true });
+        assert!(!on_path_logs.contains("is not on PATH"), "{on_path_logs}");
+
+        for rc in [".bashrc", ".zshrc", ".profile"] {
+            assert_eq!(
+                fs_err::read_to_string(home.join(rc)).unwrap(),
+                format!("# {rc} original\n"),
+                "installer must never edit {rc}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_wrapper_honors_downstream_distribution_flavor_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let mut custom = crate::flavor::InstallerFlavor::OSS;
+        custom.flavor_id = "custom";
+        custom.slug = "river-pilot-custom";
+        custom.executable_name = "river-pilot-custom";
+        custom.daemon_name = "river-pilot-custom-daemon";
+        custom.installer_name = "river-pilot-custom-installer";
+
+        let daemon_bin = home.join(
+            ".local/share/river-pilot-custom/daemon/261002-bbbbbbbb/river-pilot-custom-daemon",
+        );
+        fs_err::create_dir_all(daemon_bin.parent().unwrap()).unwrap();
+        crate::fixture::executable(&daemon_bin, CLI_DAEMON_V1);
+        fs_err::os::unix::fs::symlink(
+            "261002-bbbbbbbb",
+            home.join(".local/share/river-pilot-custom/daemon/current"),
+        )
+        .unwrap();
+
+        let res = ensure_cli_wrapper_for_flavor(&home, &custom, None, false).unwrap();
+        assert_eq!(res, CliWrapper::Written { on_path: false });
+        assert!(home.join(".local/bin/river-pilot-custom").is_file());
+        assert!(!home.join(".local/bin/river-pilot").exists());
+
+        let out = run_cli_on_path(
+            &home,
+            "river-pilot-custom",
+            &["thread", "list", "--json"],
+            b"",
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "v1||<cli>|<thread>|<list>|<--json>"
+        );
+
+        // If `~/.local/bin` is obstructed (for example, a regular file rather than
+        // a directory), `install --daemon` logs a warning and still succeeds once
+        // the daemon itself is installed and running.
+        let (_root2, obstructed_paths, obstructed_fake) = setup("261002-bbbbbbbb", CLI_DAEMON_V1);
+        let local_dir = obstructed_paths.home.join(".local");
+        fs_err::create_dir_all(&local_dir).unwrap();
+        fs_err::write(local_dir.join("bin"), "not-a-directory\n").unwrap();
+        let (installed, warn_logs) = capture_logs(|| {
+            install(&obstructed_paths, &obstructed_fake, Channel::Release).unwrap()
+        });
+        assert_eq!(installed, build("261002-bbbbbbbb"));
+        assert!(
+            warn_logs.contains("could not update the CLI wrapper in ~/.local/bin"),
+            "expected warning log, got: {warn_logs}"
+        );
     }
 }

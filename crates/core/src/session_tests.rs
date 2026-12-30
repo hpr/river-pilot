@@ -3833,10 +3833,15 @@ async fn peer_and_non_user_actors_are_restricted_to_backend_allowlist() -> Resul
         "host_install_cancel",
         "provider_limits",
         "provider_billing",
+        "refresh_provider_billing",
         "provider_billing_checkout_subscription",
         "provider_billing_change_subscription",
         "provider_billing_checkout_topup",
         "provider_billing_portal",
+        "provider_billing_set_spend_limit",
+        "provider_billing_auto_reload_setup",
+        "provider_billing_set_auto_reload",
+        "provider_billing_request_refund",
         "provider_wallets",
         "refresh_provider_wallets",
         "top_up_provider_wallet_saved_card",
@@ -4744,10 +4749,15 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         #[cfg(river_pilot_chatgpt_sign_in)]
         "chatgpt_use_reset",
         "provider_billing",
+        "refresh_provider_billing",
         "provider_billing_checkout_subscription",
         "provider_billing_change_subscription",
         "provider_billing_checkout_topup",
         "provider_billing_portal",
+        "provider_billing_set_spend_limit",
+        "provider_billing_auto_reload_setup",
+        "provider_billing_set_auto_reload",
+        "provider_billing_request_refund",
         "provider_wallets",
         "refresh_provider_wallets",
         "top_up_provider_wallet_saved_card",
@@ -4832,6 +4842,26 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         "shared_client should permit SetConfig sidebarTabs.needsYou: {sidebar_tabs_ok:?}"
     );
     assert!(core.state.config.lock().sidebar_tabs.needs_you);
+
+    let background_replies_ok = crate::session::handle_in_with_session_policy(
+        &core,
+        Actor::User,
+        Request::Act {
+            action: crate::action::Action::SetConfig {
+                patch: json!({"backgroundReplies": {"fold": true}}),
+            },
+        },
+        None,
+        shared_policy.clone(),
+        true,
+    )
+    .await;
+    assert!(
+        background_replies_ok.is_ok(),
+        "shared_client should permit SetConfig backgroundReplies.fold: {background_replies_ok:?}"
+    );
+    assert!(core.state.config.lock().background_replies.fold);
+    assert!(core.state.store.lock().background_replies.fold);
 
     let pr_links_ok = crate::session::handle_in_with_session_policy(
         &core,
@@ -7111,16 +7141,19 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
         require_simulator_probe: false,
         peer_supports_thread_flags: false,
         peer_supported_flags: std::collections::BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     let oss_peer = crate::session::CallPolicy {
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     let capable_peer = crate::session::CallPolicy {
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::from(["private".into()]),
+        peer_supports_warp_orders: false,
     };
     let peer_actor = Actor::Peer("remote-peer".into());
 
@@ -8172,6 +8205,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::from([INHERIT_FLAG.into()]),
+        peer_supports_warp_orders: false,
     };
     for view in ["records", "state", "transcript"] {
         let restricted_tid = uuid::Uuid::new_v4().to_string();
@@ -9697,6 +9731,7 @@ fn incompatible_peer_policies() -> [(&'static str, crate::session::CallPolicy); 
                 require_simulator_probe: false,
                 peer_supports_thread_flags: false,
                 peer_supported_flags: std::collections::BTreeSet::new(),
+                peer_supports_warp_orders: false,
             },
         ),
         (
@@ -9705,6 +9740,7 @@ fn incompatible_peer_policies() -> [(&'static str, crate::session::CallPolicy); 
                 require_simulator_probe: false,
                 peer_supports_thread_flags: true,
                 peer_supported_flags: std::collections::BTreeSet::new(),
+                peer_supports_warp_orders: false,
             },
         ),
     ]
@@ -9916,6 +9952,7 @@ async fn a_computer_from_which_nothing_is_hidden_is_told_what_each_thread_waits_
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::from(["private".into()]),
+        peer_supports_warp_orders: false,
     };
     let private = waits(true)?;
     let moved = private.moved.clone();
@@ -10560,6 +10597,7 @@ async fn peer_thread_prs_withholds_owned_prs_attached_via_private_child() -> Res
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::from(["private".into()]),
+        peer_supports_warp_orders: false,
     };
     let cap_thread_prs = crate::session::handle_in_with_policy(
         &fx.core,
@@ -14017,11 +14055,13 @@ async fn peer_paged_pr_index_never_leaks_private_rows_urls_or_cursors_across_all
         require_simulator_probe: false,
         peer_supports_thread_flags: false,
         peer_supported_flags: std::collections::BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     let oss_peer = crate::session::CallPolicy {
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     let full_peer = crate::session::CallPolicy {
         require_simulator_probe: false,
@@ -14030,6 +14070,7 @@ async fn peer_paged_pr_index_never_leaks_private_rows_urls_or_cursors_across_all
             .into_iter()
             .chain(std::iter::once("private".to_owned()))
             .collect(),
+        peer_supports_warp_orders: false,
     };
 
     let call_pr_index = |policy: &crate::session::CallPolicy, input: Value| {
@@ -14507,6 +14548,7 @@ async fn privacy_race_test_hooks_are_scoped_to_their_host_and_thread() -> Result
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
 
     // 1. `records` mid-tx hook: reads on another core or another thread on the same core
@@ -14827,6 +14869,7 @@ async fn host_scoped_test_modules_do_not_leak_flags_across_cores() -> Result<()>
             .into_iter()
             .chain(std::iter::once("private".to_owned()))
             .collect(),
+        peer_supports_warp_orders: false,
     };
 
     {
@@ -14973,6 +15016,7 @@ async fn transcript_page_lean_compat_and_tool_output_backend_route() -> Result<(
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     let denied = crate::session::handle_in_with_policy(
         &core,
@@ -15048,6 +15092,7 @@ async fn pull_for_session_refreshes_withheld_after_digest_retry() -> Result<()> 
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::new(),
+        peer_supports_warp_orders: false,
     };
     // Initial read to capture matching `needDigests` and `reposDigest`.
     let baseline = crate::session::handle_in_with_policy(
@@ -15233,6 +15278,7 @@ async fn a_tools_answer_leaves_out_what_the_thread_waits_for() -> Result<()> {
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
         peer_supported_flags: std::collections::BTreeSet::from(["private".into()]),
+        peer_supports_warp_orders: false,
     };
     for restricted in [false, true] {
         let input = json!({
@@ -15260,5 +15306,243 @@ async fn a_tools_answer_leaves_out_what_the_thread_waits_for() -> Result<()> {
             "restricted {restricted}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_context_uses_reader_lock_without_blocking_on_store_write_lock() -> Result<()> {
+    let (_root, core) = core()?;
+    let workspace = tempfile::tempdir()?;
+    fs_err::create_dir_all(workspace.path().join(".git"))?;
+    fs_err::write(workspace.path().join("AGENTS.md"), "# Project Rules\n")?;
+    let skill_dir = workspace.path().join(".agents/skills/demo-skill");
+    fs_err::create_dir_all(&skill_dir)?;
+    fs_err::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo skill description\n---\n# Demo\n",
+    )?;
+    let cwd = workspace.path().to_string_lossy().into_owned();
+    let id = uuid::Uuid::new_v4().to_string();
+    core.state.store.lock().create(
+        &id,
+        "Context reader test",
+        crate::model::Workspace {
+            cwd,
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        },
+    )?;
+
+    // Hold the exclusive write lock on a separate OS thread while calling
+    // `context`: it must serve from `state.reader` without blocking on writers.
+    let state_for_lock = core.state.clone();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let lock_holder = std::thread::spawn(move || {
+        let _guard = state_for_lock.store.lock();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv()?;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        handle(
+            &core,
+            Actor::User,
+            Request::Backend {
+                method: "context".into(),
+                params: json!({ "threadId": id }),
+            },
+        ),
+    )
+    .await;
+    let _ = release_tx.send(());
+    let _ = lock_holder.join();
+    let response = response.context("thread_context blocked on exclusive store.lock()")??;
+
+    let skills = response["skills"].as_array().context("skills array")?;
+    assert!(
+        skills.iter().any(|s| s["name"] == "demo-skill"),
+        "discovered skill missing: {skills:?}"
+    );
+    let docs = response["docs"].as_array().context("docs array")?;
+    assert!(
+        docs.iter()
+            .any(|d| { d["path"].as_str().is_some_and(|p| p.ends_with("AGENTS.md")) }),
+        "discovered AGENTS.md missing: {docs:?}"
+    );
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_cache_hits_on_unchanged_cwd_and_invalidates_on_disk_or_ttl_change() -> Result<()>
+{
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let workspace = tempfile::tempdir()?;
+    let captures = tempfile::tempdir()?;
+    fs_err::create_dir_all(workspace.path().join(".git"))?;
+    let agents_md = workspace.path().join("AGENTS.md");
+    fs_err::write(&agents_md, "# Version 1\n")?;
+    let alpha_dir = workspace.path().join(".agents/skills/alpha");
+    fs_err::create_dir_all(&alpha_dir)?;
+    let alpha_md = alpha_dir.join("SKILL.md");
+    fs_err::write(
+        &alpha_md,
+        "---\nname: alpha\ndescription: Alpha v1\n---\n# Alpha\n",
+    )?;
+
+    let cache = crate::session::DiscoveryCache::default();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let discover = |ttl: std::time::Duration| {
+        let cwd = workspace.path().to_path_buf();
+        let cap = captures.path().to_path_buf();
+        let loads = loads.clone();
+        let cache = &cache;
+        async move {
+            cache
+                .discover_with(cwd.clone(), Vec::new(), ttl, move || {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    let exec =
+                        river_pilot_harness::ops::LocalExecutor::new(cap, Vec::new(), Vec::new());
+                    exec.discover_sync(&cwd)
+                })
+                .await
+        }
+    };
+
+    let ttl = std::time::Duration::from_secs(30);
+    let first = discover(ttl).await?;
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        first
+            .skills
+            .iter()
+            .find(|s| s.name == "alpha")
+            .map(|s| s.description.as_str()),
+        Some("Alpha v1")
+    );
+
+    // Second call on unchanged cwd hits the cache without invoking discovery.
+    let second = discover(ttl).await?;
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+    assert_eq!(second.skills, first.skills);
+
+    // Editing an existing SKILL.md invalidates the cache immediately.
+    fs_err::write(
+        &alpha_md,
+        "---\nname: alpha\ndescription: Alpha v2 updated\n---\n# Alpha v2\n",
+    )?;
+    let third = discover(ttl).await?;
+    assert_eq!(loads.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        third
+            .skills
+            .iter()
+            .find(|s| s.name == "alpha")
+            .map(|s| s.description.as_str()),
+        Some("Alpha v2 updated")
+    );
+
+    // Adding a new skill directory invalidates the cache immediately.
+    let beta_dir = workspace.path().join(".agents/skills/beta");
+    fs_err::create_dir_all(&beta_dir)?;
+    fs_err::write(
+        beta_dir.join("SKILL.md"),
+        "---\nname: beta\ndescription: Beta skill\n---\n# Beta\n",
+    )?;
+    let fourth = discover(ttl).await?;
+    assert_eq!(loads.load(Ordering::SeqCst), 3);
+    assert!(fourth.skills.iter().any(|s| s.name == "beta"));
+
+    // Editing AGENTS.md invalidates the cache immediately.
+    fs_err::write(&agents_md, "# Version 2 with more rules\n")?;
+    let fifth = discover(ttl).await?;
+    assert_eq!(loads.load(Ordering::SeqCst), 4);
+    assert!(
+        fifth
+            .docs
+            .iter()
+            .any(|(_, body)| body.contains("Version 2 with more rules"))
+    );
+
+    // Expired TTL forces a refresh even with no filesystem change.
+    let _sixth = discover(std::time::Duration::ZERO).await?;
+    assert_eq!(loads.load(Ordering::SeqCst), 5);
+    Ok(())
+}
+
+/// Set, to the test's name, in the process a test starts itself again in
+/// with an environment of its own.
+const OWN_ENVIRONMENT: &str = "RIVER_PILOT_TEST_OWN_ENVIRONMENT";
+
+/// `provider_presets` says which key presets have their key in this host's
+/// environment: the variable the preset's provider reads is set and not
+/// empty. It says that much and never what the variable holds. The
+/// environment asked is the process's own, so this runs again in a process
+/// started with one, which changes no variable another test may be reading.
+#[tokio::test]
+async fn provider_presets_say_which_keys_the_environment_sets() -> Result<()> {
+    const NAME: &str = "provider_presets_say_which_keys_the_environment_sets";
+    const HELD: &str = "held-by-the-environment-and-told-to-no-window";
+    if std::env::var(OWN_ENVIRONMENT).as_deref() != Ok(NAME) {
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        river_pilot_harness::fixture::without_profile(&mut command);
+        // No key but those given below, whatever the shell running the tests
+        // has.
+        let presets = crate::provider::presets().iter();
+        for variable in presets.filter_map(|preset| preset.key_variable()) {
+            command.env_remove(variable);
+        }
+        let output = command
+            .args([&format!("session_tests::{NAME}"), "--exact", "--nocapture"])
+            .env(OWN_ENVIRONMENT, NAME)
+            .env("OPENAI_API_KEY", HELD)
+            .env("ANTHROPIC_API_KEY", "")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "{NAME} did not run in a process of its own:\n{stdout}"
+        );
+        return Ok(());
+    }
+    let (_root, core) = core()?;
+    let answer = handle(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "provider_presets".into(),
+            params: Value::Null,
+        },
+    )
+    .await?;
+    let presets = answer
+        .as_array()
+        .context("provider_presets answers a list")?;
+    assert_eq!(presets.len(), crate::provider::presets().len());
+    // OpenAI's key is set, Anthropic's is set to nothing, and no other
+    // preset's is set at all.
+    let with_key: Vec<&Value> = presets
+        .iter()
+        .filter(|preset| preset.get("keyInEnvironment").is_some())
+        .collect();
+    assert_eq!(with_key.len(), 1, "{with_key:?}");
+    assert_eq!(with_key[0]["id"], "openai");
+    assert_eq!(with_key[0]["keyInEnvironment"], true);
+    assert!(!answer.to_string().contains(HELD), "{answer}");
     Ok(())
 }

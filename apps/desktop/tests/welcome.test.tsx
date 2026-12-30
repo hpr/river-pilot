@@ -37,6 +37,7 @@ vi.mock('@tauri-apps/api/core', () => ({
     }
     if (command === 'backend' && args?.method === 'welcome_connectivity') return native.connect();
     if (command === 'backend' && args?.method === 'provider_offer') return native.offer();
+    if (command === 'backend' && args?.method === 'check_provider') return { models: ['local-a'] };
     if (command === 'backend' && args?.method === 'provider_sharing') {
       const offers = await native.sharing();
       return { accounts: offers.map((offer) => offer.account), offers };
@@ -146,9 +147,12 @@ async function render() {
 const panel = () => container.querySelector('[aria-label="Welcome setup"]');
 // The step's own buttons: How it works' are asked for by their labels.
 const buttons = () => [...container.querySelectorAll<HTMLButtonElement>('.first-run-start button')];
+/** What a button says: a tile's name, without its provider's mark. */
+const label = (element: Element) =>
+  (element.querySelector(':scope > span:last-child') ?? element).textContent;
 const button = (text: string) => {
-  const found = buttons().find((element) => element.textContent === text);
-  if (!found) throw new Error(`no button ${text}: ${buttons().map((b) => b.textContent)}`);
+  const found = buttons().find((element) => label(element) === text);
+  if (!found) throw new Error(`no button ${text}: ${buttons().map(label)}`);
   return found;
 };
 const click = async (text: string) => {
@@ -156,6 +160,13 @@ const click = async (text: string) => {
   await settle();
 };
 const heading = () => container.querySelector('h2')?.textContent;
+/** The providers the Connect step shows as connected, by name: each in a tile's place. */
+const added = () =>
+  [...container.querySelectorAll('.setup-tile-connected > span:not(.provider-icon)')].map(
+    (item) => item.textContent,
+  );
+/** The step's tiles still to press: a provider each, then the rest. */
+const tiles = () => [...container.querySelectorAll<HTMLButtonElement>('button.setup-tile')];
 const commands = (name: string) => native.calls.filter(([command]) => command === name);
 
 beforeEach(async () => {
@@ -199,19 +210,27 @@ afterEach(() => {
 });
 
 describe('first-run welcome', () => {
-  it('offers each first-run sign-in, as the main button, beside your own providers', async () => {
+  it('offers each first-run sign-in, as the main button, above your own providers', async () => {
+    props.config = { ...props.config, providers: [] };
     await render();
     expect(heading()).toBe('Connect a provider');
     expect(container.querySelector('.first-run-what')?.textContent).toBe(
-      'Use Hosted to connect to models, or use your own providers.',
+      'Use Hosted to connect to models, your own providers, or both.',
     );
-    expect(buttons().map((element) => element.textContent)).toEqual([
-      'Sign in to Hosted',
-      'Use your own providers',
-      'Set up later',
+    expect(buttons().map(label)).toEqual(['Sign in to Hosted', 'Add a provider', 'Set up later']);
+    // The sign-in is the step's main button, one's own providers a tile under it, and putting
+    // it off a quiet word; none takes the focus.
+    expect(buttons().map((element) => element.className)).toEqual([
+      'primary',
+      'setup-tile setup-tile-more',
+      'link',
     ]);
-    // The sign-in is the step's main button and putting it off a quiet word; none takes the focus.
-    expect(buttons().map((element) => element.className)).toEqual(['primary', 'setup-own', 'link']);
+    // More than the sign-in above, whether or not it is taken: under a rule that says so, and
+    // named for those who cannot see it.
+    const own = container.querySelector('.setup-providers')!;
+    expect(own.getAttribute('aria-label')).toBe('Your own providers');
+    expect(own.firstElementChild?.getAttribute('role')).toBe('separator');
+    expect(own.firstElementChild?.textContent).toBe('More');
     for (const element of buttons()) expect(element.hasAttribute('autofocus')).toBe(false);
     expect(document.activeElement).toBe(document.body);
     expect(container.textContent).not.toContain('Check connection');
@@ -233,13 +252,14 @@ describe('first-run welcome', () => {
     props.presets = [keyed, { ...hosted, offer }];
     await render();
     expect(offered()).toBeUndefined();
-    expect(buttons().map((element) => element.textContent)).toEqual([
+    expect(buttons().map(label)).toEqual([
       'Sign in to Hosted',
-      'Use your own providers',
+      'More providers',
+      'Continue',
       'Set up later',
     ]);
     expect(container.querySelector('.first-run-what')?.textContent).toBe(
-      'Use Hosted to connect to models, or use your own providers.',
+      'Use Hosted to connect to models, your own providers, or both.',
     );
     expect(
       native.calls.filter(
@@ -263,35 +283,62 @@ describe('first-run welcome', () => {
     await render();
     expect(offered()).toBe('Free tokens');
     expect(container.querySelector('.first-run-what')?.textContent).toBe(
-      'Use Hosted to connect to open models, or use your own providers.',
+      'Use Hosted to connect to open models, your own providers, or both.',
     );
   });
 
   it.each([
-    { models: ['a/x', 'b/y'], title: 'Free One', subline: '+ Two' },
-    { models: ['a/x', 'c/other'], title: 'Free One' },
-    { models: ['b/y'], title: 'Free access' },
-    { models: undefined, title: 'Free access' },
-  ])('features only models in the live offer: $models', async ({ models, title, subline }) => {
+    { models: ['a/x', 'b/y'], title: 'Free One', subline: '+ Two', free: ['Free One', 'Free Two'] },
+    { models: ['a/x', 'c/other'], title: 'Free One', free: ['Free One'] },
+    { models: ['b/y'], title: 'Free access', free: ['Free Two'] },
+    { models: undefined, title: 'Free access', free: [] },
+  ])(
+    'lists only the models in the live offer, a line each: $models',
+    async ({ models, title, subline, free }) => {
+      const offer = {
+        badge: 'Launch offer',
+        title: 'Free access',
+        text: 'Sign up.',
+        url: 'https://auth.example/offer',
+        modelNames: [
+          { id: 'a/x', name: 'One' },
+          { id: 'b/y', name: 'Two' },
+        ],
+      };
+      props.presets = [keyed, { ...hosted, offer }];
+      native.offer = async () => ({ shown: true, models });
+      await render();
+      const card = container.querySelector('.first-run-start .setup-offer')!;
+      // The service decides which are free; the preset only names them.
+      expect(
+        [...card.querySelectorAll('.setup-offer-free li')].map((each) => each.textContent),
+      ).toEqual(free);
+      // They stand where the headline would; with none to list, the headline does.
+      expect(card.querySelector('.setup-offer-title')?.textContent).toBe(
+        free.length ? undefined : title,
+      );
+      expect(card.getAttribute('aria-label')).toBe(subline ? `${title} ${subline}` : title);
+      expect(card.querySelector('.setup-offer-text')?.textContent).toBe('Sign up.');
+      // The slide's picture keeps its display type.
+      expect(container.querySelector('.how-promo-headline')?.textContent).toBe(title);
+      expect(container.querySelector('.how-promo-subline')?.textContent).toBe(subline);
+    },
+  );
+
+  it('lists the free models of an offer that is the preset’s own, and no other', async () => {
     const offer = {
       badge: 'Launch offer',
-      title: 'Free access',
+      title: 'Free tokens',
       text: 'Sign up.',
-      url: 'https://auth.example/offer',
-      modelNames: [
-        { id: 'a/x', name: 'One' },
-        { id: 'b/y', name: 'Two' },
-      ],
+      models: [{ name: 'Open', free: true }, { name: 'Paid' }],
     };
     props.presets = [keyed, { ...hosted, offer }];
-    native.offer = async () => ({ shown: true, models });
     await render();
-    expect(container.querySelector('.setup-offer-title')?.textContent).toBe(
-      subline ? `${title} ${subline}` : title,
-    );
-    expect(container.querySelector('.how-promo-headline')?.textContent).toBe(title);
-    expect(container.querySelector('.how-promo-subline')?.textContent).toBe(subline);
-    expect(container.querySelector('.setup-offer ul')).toBeNull();
+    const card = container.querySelector('.first-run-start .setup-offer')!;
+    expect(
+      [...card.querySelectorAll('.setup-offer-free li')].map((each) => each.textContent),
+    ).toEqual(['Free Open']);
+    expect(card.getAttribute('aria-label')).toBe('Free tokens');
   });
 
   it('keeps the sign-in in its own card, without the offer, while the offer is off', async () => {
@@ -315,10 +362,11 @@ describe('first-run welcome', () => {
       expect([...card()!.querySelectorAll('button')].map((each) => each.textContent)).toEqual([
         'Continue with Hosted',
       ]);
-      // Its sign-in is in the card, not in the row as well.
-      expect(buttons().map((element) => element.textContent)).toEqual([
+      // Its sign-in is in the card, not under it as well.
+      expect(buttons().map(label)).toEqual([
         'Continue with Hosted',
-        'Use your own providers',
+        'More providers',
+        'Continue',
         'Set up later',
       ]);
     };
@@ -360,17 +408,17 @@ describe('first-run welcome', () => {
     expect(card.querySelector('.setup-offer-title')?.textContent).toBe(offer.title);
     expect(card.querySelector('.setup-offer-text')?.textContent).toBe(offer.text);
     expect(container.querySelector('.first-run-what')?.textContent).toBe(
-      'Use Hosted to connect to models, or use your own providers.',
+      'Use Hosted to connect to models, your own providers, or both.',
     );
     expect([...card.querySelectorAll('button')].map((each) => each.textContent)).toEqual([
       'Sign in to Hosted',
     ]);
     expect(card.querySelector('button')!.className).toBe('primary');
-    // An "or" between it and the other ways, which stay in the row under it.
-    expect(card.nextElementSibling?.getAttribute('role')).toBe('separator');
-    expect(card.nextElementSibling?.textContent).toBe('or');
+    // One's own providers come under it, as much a part of the step, then going on.
+    expect(card.nextElementSibling?.className).toBe('setup-providers');
+    expect(added()).toEqual(['Keyed']);
     expect([...container.querySelectorAll('.row button')].map((each) => each.textContent)).toEqual([
-      'Use your own providers',
+      'Continue',
       'Set up later',
     ]);
     // Its own call to action, where it gives one, and what it connects to.
@@ -380,7 +428,7 @@ describe('first-run welcome', () => {
     ];
     await render();
     expect(container.querySelector('.first-run-what')?.textContent).toBe(
-      'Use Hosted to connect to open models, or use your own providers.',
+      'Use Hosted to connect to open models, your own providers, or both.',
     );
     expect(
       [...container.querySelectorAll('.setup-offer button')].map((each) => each.textContent),
@@ -417,14 +465,18 @@ describe('first-run welcome', () => {
   it('offers Back from the provider check but not the initial choice', async () => {
     await render();
     expect(wayBack).toBeUndefined();
-    await click('Use your own providers');
+    await click('More providers');
     // Looking at what there is chooses nothing.
     expect(heading()).toBe('Connect a provider');
-    // A provider added there is checked, and Back from its check is back to the choice.
+    // A provider added there is listed, and the step waits: another can be added.
     let answer: (value: { provider: string }) => void = () => {};
     native.connect = () => new Promise((resolve) => (answer = resolve));
     props.config = { ...props.config, providers: [...props.config.providers, another] };
     await render();
+    expect(heading()).toBe('Connect a provider');
+    expect(added()).toEqual(['Keyed', 'Keyed 2']);
+    // Going on checks them, and Back from the check is back to the choice.
+    await click('Continue');
     expect(heading()).toBe('Getting you online…');
     // The check runs on its own: there is nothing to press while it does.
     expect(buttons()).toEqual([]);
@@ -434,56 +486,170 @@ describe('first-run welcome', () => {
     answer({ provider: 'keyed' });
   });
 
-  it('leads your own providers with the logos of the first providers one brings a key for', async () => {
-    await render();
-    expect(container.querySelector('.setup-own .setup-facepile')).toBeNull();
-    const logo = (id: string, order: number) => ({
+  it('opens ChatGPT on the choice between its ways to connect, and on the one way where there is one', async () => {
+    const way = (id: string, name: string, order: number): ProviderPreset => ({
       ...keyed,
       id,
-      name: id,
+      name,
+      order,
+      providers: [{ ...keyed.providers[0], id, name, baseUrl: `https://${id}.example/v1` }],
+    });
+    const chatgpt = way('chatgpt', 'ChatGPT', 10);
+    const openai = way('openai', 'OpenAI', 20);
+    props.config = { ...props.config, providers: [] };
+    props.presets = [hosted, openai, chatgpt];
+    await render();
+    // One button for both: its account to sign in to and its key to bring.
+    expect(tiles().map(label)).toEqual(['ChatGPT', 'More providers']);
+    await click('ChatGPT');
+    expect(props.addProvider).toHaveBeenLastCalledWith({
+      first: { name: 'ChatGPT', about: expect.any(String), ways: [chatgpt, openai] },
+    });
+    // A host that offers one of them opens on it, under the button's name still.
+    props.presets = [hosted, openai];
+    await render();
+    await click('ChatGPT');
+    expect(props.addProvider).toHaveBeenLastCalledWith({
+      first: { name: 'ChatGPT', about: expect.any(String), ways: [openai] },
+    });
+    // Either way added, the button stands connected, under its own name: the other way is in
+    // the list More providers opens.
+    props.presets = [hosted, openai, chatgpt];
+    props.config = { ...props.config, providers: [{ ...openai.providers[0], preset: 'openai' }] };
+    await render();
+    expect(added()).toEqual(['ChatGPT']);
+    expect(tiles().map(label)).toEqual(['More providers']);
+  });
+
+  it('gives ChatGPT, Claude and Gemini a button each where the host offers them, and the rest to More providers', async () => {
+    const logo = (id: string, name: string, order: number): ProviderPreset => ({
+      ...keyed,
+      id,
+      name,
       order,
       icon: `M${order} 0h1v1h-1Z`,
+      providers: [{ ...keyed.providers[0], id, name, baseUrl: `https://${id}.example/v1` }],
     });
-    props.presets = [
-      hosted,
-      logo('fourth', 4),
-      logo('first', 1),
-      logo('third', 3),
-      logo('second', 2),
-    ];
+    const anthropic = logo('anthropic', 'Anthropic', 30);
+    props.config = { ...props.config, providers: [] };
+    // In whatever order the host lists them, and with others it lists besides.
+    props.presets = [hosted, logo('google', 'Google', 40), keyed, anthropic];
     await render();
-    const pile = container.querySelector('.setup-own .setup-facepile')!;
-    expect(pile.getAttribute('aria-hidden')).toBe('true');
-    expect([...pile.querySelectorAll('path')].map((path) => path.getAttribute('d'))).toEqual([
-      'M1 0h1v1h-1Z',
-      'M2 0h1v1h-1Z',
-      'M3 0h1v1h-1Z',
-    ]);
-    expect(button('Use your own providers')).toBeDefined();
+    const marks = (within: Element) =>
+      [...within.querySelectorAll('.provider-icon path')].map((path) => path.getAttribute('d'));
+    // No button for ChatGPT, whose presets this host does not offer, nor for any other: each
+    // under what its models are known as, in the step's own order.
+    expect(tiles().map(label)).toEqual(['Claude', 'Gemini', 'More providers']);
+    // Claude under its own mark, not its company's; Gemini under its provider's logo; and
+    // the rest under a plus.
+    const [claude, gemini] = tiles().slice(0, 2).map(marks);
+    expect(claude).toHaveLength(1);
+    expect(claude[0]).not.toBe('M30 0h1v1h-1Z');
+    expect(gemini).toEqual(['M40 0h1v1h-1Z']);
+    expect(tiles().at(-1)!.querySelector('.setup-tile-plus')).not.toBeNull();
+    // A button opens Add provider on its provider, under the button's name and mark; More
+    // providers, on the whole list.
+    await click('Claude');
+    expect(props.addProvider).toHaveBeenLastCalledWith({
+      first: { name: 'Claude', icon: claude[0], ways: [anthropic] },
+    });
+    await click('More providers');
+    expect(props.addProvider).toHaveBeenLastCalledWith({});
+    // One added stands connected where its button was, under the button's name.
+    props.config = {
+      ...props.config,
+      providers: [{ ...anthropic.providers[0], preset: 'anthropic' }],
+    };
+    await render();
+    expect(heading()).toBe('Connect a provider');
+    expect(added()).toEqual(['Claude']);
+    expect(tiles().map(label)).toEqual(['Gemini', 'More providers']);
+  });
+
+  it('offers a running server and an environment key without adding either automatically', async () => {
+    const local: ProviderPreset = {
+      ...keyed,
+      id: 'local',
+      name: 'Local',
+      connect: 'local',
+      providers: [
+        { id: 'local', api: 'chat', baseUrl: 'http://localhost:9999/v1', credential: 'none' },
+      ],
+    };
+    const env = { ...keyed, keyInEnvironment: true };
+    props.config = { ...props.config, providers: [] };
+    props.presets = [hosted, env, local];
+    capabilities.push('check_provider');
+    try {
+      await render();
+      const found = container.querySelectorAll<HTMLButtonElement>('.setup-found button');
+      expect(found).toHaveLength(2);
+      expect(props.addProvider).not.toHaveBeenCalled();
+      expect(
+        commands('backend').filter(([, args]) => args?.method === 'check_provider'),
+      ).toHaveLength(1);
+      await act(async () => found[0].click());
+      expect(props.addProvider).toHaveBeenLastCalledWith({
+        first: { kind: 'local', preset: local, models: 1 },
+      });
+      await act(async () => found[1].click());
+      expect(props.addProvider).toHaveBeenLastCalledWith({
+        first: { kind: 'env', preset: env, env: 'KEYED_API_KEY' },
+      });
+    } finally {
+      capabilities.pop();
+    }
+  });
+
+  it('lists no first-run sign-in among your own providers, and does not go on with one alone', async () => {
+    // A sign-in begun and left: its providers are there, its account is not.
+    props.config = {
+      ...props.config,
+      providers: hosted.providers.map((provider) => ({ ...provider, preset: 'hosted' })),
+    };
+    await render();
+    expect(heading()).toBe('Connect a provider');
+    expect(added()).toEqual([]);
+    // Its way in is still the sign-in above; with nothing that answers, the step can be put off.
+    expect(buttons().map(label)).toEqual(['Sign in to Hosted', 'Add a provider', 'Set up later']);
   });
 
   it('offers only your own providers while no first-run preset is known', async () => {
     props.presets = undefined;
+    props.config = { ...props.config, providers: [] };
     await render();
-    expect(buttons().map((element) => element.textContent)).toEqual([
-      'Use your own providers',
-      'Set up later',
-    ]);
+    expect(container.querySelector('.first-run-what')?.textContent).toBe(
+      'Connect to models with your own providers.',
+    );
+    expect(buttons().map(label)).toEqual(['Add a provider', 'Set up later']);
   });
 
-  it('opens Add provider for your own providers, and checks the connection once one is added', async () => {
+  it('opens Add provider for your own providers, lists what is added, and goes on only when asked', async () => {
     await render();
-    const offered = buttons().map((element) => element.textContent);
-    await click('Use your own providers');
+    const offered = buttons().map(label);
+    await click('More providers');
     expect(props.addProvider).toHaveBeenCalledTimes(1);
     expect(props.providers).not.toHaveBeenCalled();
     expect(props.setUp).not.toHaveBeenCalled();
     // Opened and closed again with nothing added: the choice stands, and nothing has failed.
     expect(heading()).toBe('Connect a provider');
-    expect(buttons().map((element) => element.textContent)).toEqual(offered);
+    expect(buttons().map(label)).toEqual(offered);
     native.connect = async () => ({ provider: 'keyed' });
     props.config = { ...props.config, providers: [...props.config.providers, another] };
     await render();
+    // It answers, and the step still waits: a second, a third can be added first.
+    expect(heading()).toBe('Connect a provider');
+    expect(added()).toEqual(['Keyed', 'Keyed 2']);
+    await click('More providers');
+    expect(props.addProvider).toHaveBeenCalledTimes(2);
+    props.config = {
+      ...props.config,
+      providers: [...props.config.providers, { ...another, id: 'keyed-3', name: 'Keyed 3' }],
+    };
+    await render();
+    expect(heading()).toBe('Connect a provider');
+    expect(added()).toEqual(['Keyed', 'Keyed 2', 'Keyed 3']);
+    await click('Continue');
     expect(heading()).toBe('Choose a theme');
     await click('Continue');
     expect(heading()).toBe('You’re ready');
@@ -540,7 +706,9 @@ describe('first-run welcome', () => {
 
   it('waits for the signed-in account and a confirmed choice before checking inference', async () => {
     let read!: (offers: SharingOffer[]) => void;
-    native.sharing = () => new Promise((resolve) => (read = resolve));
+    // Asked more than once, as the step the sign-in comes back to asks too: one answer for all.
+    const offers = new Promise<SharingOffer[]>((resolve) => (read = resolve));
+    native.sharing = () => offers;
     const probe = await signIn();
     expect(probe).not.toHaveBeenCalled();
     expect(heading()).not.toBe('You’re ready');
@@ -579,6 +747,10 @@ describe('first-run welcome', () => {
       saved({ offer: { ...sharing, enabled: true, revision: 1 }, changed: false }),
     );
     expect(probe).toHaveBeenCalledTimes(1);
+    // Signed in and answered, the step is the choice again: more to connect, and a way on.
+    expect(heading()).toBe('Connect a provider');
+    expect(container.querySelector('.setup-signed-in')?.textContent).toContain('Signed in');
+    await click('Continue');
     expect(heading()).toBe('Choose a theme');
     await click('Continue');
     expect(heading()).toBe('You’re ready');
@@ -612,7 +784,7 @@ describe('first-run welcome', () => {
 
   it('shows the offer for a session added alongside a keyed provider', async () => {
     await render();
-    await click('Use your own providers');
+    await click('More providers');
     props.config = { ...props.config, providers: [...keyed.providers, ...hosted.providers] };
     native.sharing = async () => [sharing];
     const probe = vi.fn(async () => ({ provider: 'keyed' }));
@@ -636,6 +808,27 @@ describe('first-run welcome', () => {
     expect(props.dismiss).toHaveBeenCalledTimes(1);
   });
 
+  // A host from before `required` leaves it out, which reads as sharing that is required.
+  it.each([false, undefined])(
+    'asks nothing of an account whose plan offers no sharing, though it says so (required: %s)',
+    async (required) => {
+      const notice = 'Example doesn’t record your conversations on this plan.';
+      native.sharing = async () => [
+        { ...sharing, offered: false, enabled: false, required, title: '', disclosure: '', notice },
+      ];
+      const probe = await signIn();
+      expect(container.querySelector('.sharing-switch, input[type="checkbox"]')).toBeNull();
+      expect(container.textContent).not.toContain('Help improve');
+      expect(container.textContent).not.toContain(notice);
+      // Nothing holds setup: the connection is checked, and it goes on.
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(heading()).toBe('Connect a provider');
+      await click('Continue');
+      expect(heading()).toBe('Choose a theme');
+      expect(native.save).not.toHaveBeenCalled();
+    },
+  );
+
   it('keeps the choice open after a failed save and checks only after a retry', async () => {
     native.sharing = async () => [sharing];
     native.save
@@ -653,6 +846,9 @@ describe('first-run welcome', () => {
     native.sharing = async () => [{ ...sharing, ...state }];
     const probe = await signIn();
     expect(probe).toHaveBeenCalledTimes(1);
+    // Nothing to ask: straight back on the choice, signed in.
+    expect(heading()).toBe('Connect a provider');
+    await click('Continue');
     expect(heading()).toBe('Choose a theme');
     await click('Continue');
     expect(heading()).toBe('You’re ready');
@@ -667,6 +863,9 @@ describe('first-run welcome', () => {
     Object.assign(native.status, { signedIn: true, ready: true, pending: false });
     await act(async () => native.handlers.get('river-pilot-sign-in')?.());
     await settle();
+    // Signed in is something to go on with, though nothing answers yet.
+    expect(heading()).toBe('Connect a provider');
+    await click('Continue');
     expect(heading()).toBe('Choose a theme');
     await click('Continue');
     expect(heading()).toBe('Start a thread');
@@ -674,24 +873,25 @@ describe('first-run welcome', () => {
     expect(container.querySelector('details, pre, .setup-said')).toBeNull();
     expect(container.textContent).not.toContain('not_live');
     expect(container.textContent).not.toContain('couldn’t connect');
-    expect(buttons().map((element) => element.textContent)).toEqual(['Continue']);
+    expect(buttons().map(label)).toEqual(['Continue']);
     // A provider added that does not answer goes on as well.
     await act(async () => root.unmount());
     root = createRoot(container);
     props.config = { ...props.config, providers: [...props.config.providers, another] };
     await render();
-    await click('Use your own providers');
+    await click('More providers');
     props.config = {
       ...props.config,
       providers: [...props.config.providers, { ...another, id: 'keyed-3' }],
     };
     await render();
+    await click('Continue');
     expect(heading()).toBe('Choose a theme');
     await click('Continue');
     expect(heading()).toBe('Start a thread');
   });
 
-  it('sets a first-run sign-in up, opens the browser once, and finishes when it answers', async () => {
+  it('sets a first-run sign-in up, opens the browser once, and comes back to the choice signed in', async () => {
     await render();
     await click('Sign in to Hosted');
     expect(props.setUp).toHaveBeenCalledTimes(1);
@@ -701,13 +901,24 @@ describe('first-run welcome', () => {
     });
     expect(commands('sign_in_begin')).toEqual([['sign_in_begin', { account: 'hosted' }]]);
     expect(heading()).toBe('Check your browser.');
-    expect(buttons().map((element) => element.textContent)).toEqual(['Cancel']);
+    expect(buttons().map(label)).toEqual(['Cancel']);
     // The browser answers; the account is ready and a provider now answers.
     Object.assign(native.status, { signedIn: true, ready: true, pending: false });
     native.connect = async () => ({ provider: 'hosted' });
     await act(async () => native.handlers.get('river-pilot-sign-in')?.());
     await settle();
     expect(commands('sign_in_begin')).toHaveLength(1);
+    // Signing in is not the end of the step: it is the choice again, the account signed in
+    // where its button was, and one's own providers more to connect beside it.
+    expect(heading()).toBe('Connect a provider');
+    expect(container.querySelector('.setup-signed-in')?.textContent).toContain('Signed in');
+    expect(buttons().map(label)).not.toContain('Sign in to Hosted');
+    expect(container.querySelector('.setup-providers [role="separator"]')?.textContent).toBe(
+      'More',
+    );
+    await click('More providers');
+    expect(props.addProvider).toHaveBeenLastCalledWith({});
+    await click('Continue');
     expect(heading()).toBe('Choose a theme');
     await click('Continue');
     expect(heading()).toBe('You’re ready');
@@ -743,7 +954,7 @@ describe('first-run welcome', () => {
     expect(heading()).toBe('Let’s try again.');
     expect(container.querySelector('.setup-said')?.textContent).toBe('The sign-in was refused.');
     expect(container.querySelector('details, pre')).toBeNull();
-    expect(buttons().map((element) => element.textContent)).toEqual(['Sign in to Hosted']);
+    expect(buttons().map(label)).toEqual(['Sign in to Hosted']);
     await goBack();
     expect(heading()).toBe('Connect a provider');
   });
@@ -780,7 +991,7 @@ describe('first-run welcome', () => {
     expect(container.querySelector('.setup-said')?.textContent).toBe(
       'Error: The sign-in could not be canceled.',
     );
-    expect(buttons().map((element) => element.textContent)).toEqual(['Cancel']);
+    expect(buttons().map(label)).toEqual(['Cancel']);
   });
 
   it('is busy while a sign-in is pending, even after the connection check failed', async () => {
@@ -819,7 +1030,7 @@ describe('first-run welcome', () => {
     native.connect = () =>
       Promise.reject(new Error('No provider is ready. default: No model provider is configured'));
     await render();
-    await click('Use your own providers');
+    await click('Add a provider');
     expect(props.addProvider).toHaveBeenCalledTimes(1);
     expect(props.providers).not.toHaveBeenCalled();
     expect(props.setUp).not.toHaveBeenCalled();

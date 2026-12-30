@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChatgptUsageLink, planName } from './ChatgptControls';
 import { ProviderIcon } from './ProviderIcon';
@@ -215,7 +215,28 @@ export function ProviderLimitsInline({ limits }: { limits: ProviderLimits }) {
       title={tooltip}
     >
       <span className="provider-limits-inline-dot" aria-hidden="true" />
-      <span>{summary}</span>
+      {windows.length ? (
+        // Each window with its bar; the text reads as the one line it always was.
+        <span className="provider-limits-inline-windows">
+          {windows.map((window, at) => {
+            const remaining = clampPercent(window.remainingPercent);
+            return (
+              <Fragment key={window.id}>
+                {at > 0 && <span className="provider-limits-inline-sep"> · </span>}
+                <span className="provider-limits-inline-window" data-tone={limitTone(remaining)}>
+                  <span>{shortWindowLabel(window)}</span>{' '}
+                  <span className="provider-limits-inline-bar" aria-hidden="true">
+                    <span style={{ width: `${remaining}%` }} />
+                  </span>
+                  <span>{remaining}%</span>
+                </span>
+              </Fragment>
+            );
+          })}
+        </span>
+      ) : (
+        <span>{summary}</span>
+      )}
     </span>
   );
 }

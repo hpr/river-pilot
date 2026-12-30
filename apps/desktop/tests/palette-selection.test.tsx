@@ -866,6 +866,15 @@ it.each(['Cancel', 'Escape'])('discards edits with %s without saving preferences
   expect(close).toHaveBeenCalledOnce();
 });
 
+it('stays open on the Escape that drops a half-typed word in an input method', async () => {
+  await act(async () => {
+    document
+      .querySelector('input')!
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 229, bubbles: true }));
+  });
+  expect(close).not.toHaveBeenCalled();
+});
+
 it('shows pending and failed saves, retains the draft, and lets the user retry', async () => {
   let reject!: (error: Error) => void;
   choose.mockReturnValueOnce(

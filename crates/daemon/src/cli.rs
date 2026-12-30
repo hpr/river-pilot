@@ -138,6 +138,14 @@ enum Command {
     },
     /// Guides first-run setup: providers, GitHub, workspace, and demo state.
     Onboard(crate::onboarding::OnboardArgs),
+    /// Rewrites this host's store as a compacted copy that returns freed
+    /// space to the disk as it goes (`auto_vacuum = INCREMENTAL`), after
+    /// moving its cold events to the archive. Stop the daemon first.
+    CompactStore,
+    /// Puts every archived event back into this host's store, so a build
+    /// from before the archive opens it again. Stop the daemon first, and
+    /// set `RIVER_PILOT_ARCHIVE_COLD_EVENTS=0` before starting this build again.
+    RehydrateEvents,
     /// Prints this binary's supported capabilities as JSON and exits.
     #[command(hide = true)]
     Capabilities,
@@ -203,12 +211,11 @@ pub fn main() -> Result<std::process::ExitCode> {
     };
     let done: Result<()> = match command {
         Command::Run => {
-            match std::env::var_os("SHELL") {
-                Some(_) => river_pilot_harness::environment::enable_login_shell(),
-                None => tracing::warn!("SHELL is not set; subprocesses use the inherited PATH"),
-            }
             // The runtime is dropped, and every task it ran with it, before
             // the process exits with the status the daemon asked for.
+            // Login-shell PATH discovery is enabled inside `run_daemon_to_its_end`
+            // so both `river-pilot-daemon run` and the desktop app's
+            // `river-pilot daemon run` share the same path.
             let stopped = crate::run::run_daemon_to_its_end(
                 &dirs,
                 river_pilot_harness::isolation::ToolIsolation::for_the_daemon(),
@@ -342,6 +349,27 @@ pub fn main() -> Result<std::process::ExitCode> {
                 home,
             )?;
             print(serde_json::to_value(manifest)?)
+        }
+        Command::CompactStore => {
+            let lock = river_pilot_core::store::StoreLock::new(
+                river_pilot_core::store::Exclusive::acquire(&dirs.root, "compacting its store")?,
+            );
+            let compacted = river_pilot_core::events_archive::compact_store(
+                &dirs.root,
+                &lock,
+                &river_pilot_core::events_archive::Limits::default(),
+            )?;
+            print(serde_json::to_value(compacted)?)
+        }
+        Command::RehydrateEvents => {
+            let lock = river_pilot_core::store::StoreLock::new(
+                river_pilot_core::store::Exclusive::acquire(
+                    &dirs.root,
+                    "putting its archived events back",
+                )?,
+            );
+            let rehydrated = river_pilot_core::events_archive::rehydrate_store(&dirs.root, &lock)?;
+            print(serde_json::to_value(rehydrated)?)
         }
         Command::Capabilities => unreachable!("printed before the daemon's setup"),
         Command::Licenses => unreachable!("printed before the daemon's setup"),
@@ -623,8 +651,15 @@ fn import_provider_keys_into(
     config_path: &std::path::Path,
     input: &str,
 ) -> Result<serde_json::Value> {
-    let entries: Vec<ImportedKeyEntry> =
-        serde_json::from_str(input.trim()).context("parsing provider key import JSON array")?;
+    // serde's own message quotes a value of the wrong type, which can be a key.
+    let entries: Vec<ImportedKeyEntry> = serde_json::from_str(input.trim()).map_err(|error| {
+        let problem = match error.is_data() {
+            true => "expected a list of objects with \"key\" and \"account\" or \"provider\"",
+            false => "invalid JSON",
+        };
+        let (line, column) = (error.line(), error.column());
+        anyhow::anyhow!("parsing provider key import at line {line} column {column}: {problem}")
+    })?;
     let mut handles = serde_json::Map::new();
     for entry in entries {
         let key = entry.key.trim();
@@ -795,5 +830,27 @@ mod tests {
                 .is_err()
         );
         assert!(import_provider_keys_into(&secrets, config, r#"[{"key":"sk-only"}]"#).is_err());
+    }
+
+    #[test]
+    fn an_import_error_never_quotes_the_input() {
+        let config = std::path::Path::new("/tmp/test-profile/config.toml");
+        for (input, says) in [
+            (r#""sk-91827364""#, "line 1 column 13: expected a list"),
+            (r#"["sk-91827364"]"#, "line 1 column 14: expected a list"),
+            (
+                r#"[{"provider":"openai","key":91827364}]"#,
+                "expected a list",
+            ),
+            (
+                r#"[{"provider":"openai","key":"sk-91827364"#,
+                "invalid JSON",
+            ),
+        ] {
+            let error = super::import_provider_keys_json(config, input).unwrap_err();
+            let error = format!("{error:#} {error:?}");
+            assert!(error.contains(says), "{error}");
+            assert!(!error.contains("91827364"), "{error}");
+        }
     }
 }

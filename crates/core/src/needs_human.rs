@@ -668,6 +668,7 @@ fn pr_kind_at(pr: &Value, observed_at: Option<DateTime<Utc>>) -> Option<(NeedKin
         (a, b) => a.or(b),
     };
     if !pr["error"].is_null()
+        || !pr["requiredChecksError"].is_null()
         || freshest.is_none_or(|at| Utc::now().signed_duration_since(at) > OBSERVATION_LIFETIME)
         || pr["checks"] != "passed"
         || pr["checkDetails"].as_array().is_some_and(|checks| {

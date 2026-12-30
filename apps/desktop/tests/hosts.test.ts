@@ -6,6 +6,7 @@ import {
   runsOn,
   setHostsForTest,
   subscribeHostDirectory,
+  subscribeHostReturns,
   subscribeHosts,
   type HostLink,
 } from '../src/hosts';
@@ -52,6 +53,32 @@ it('delivers every sample to diagnostics but only structural changes to the host
   } finally {
     stopSamples();
     stopDirectory();
+  }
+});
+
+it('tells only of a listed host that comes back to ready', () => {
+  const returned: string[] = [];
+  const stop = subscribeHostReturns((host) => returned.push(host));
+  const update = (change: Partial<HostLink>) => {
+    const current = hostsSnapshot();
+    setHostsForTest({ ...current, hosts: [{ ...current.hosts[0], ...change }] });
+  };
+  try {
+    update({ rttMs: 20, samples: [20] });
+    expect(returned).toEqual([]);
+    update({ state: 'reconnecting' });
+    update({ state: 'connected' });
+    expect(returned).toEqual(['vm']);
+    update({ data: 'down' });
+    update({ data: 'up' });
+    update({ data: 'up', rttMs: 30 });
+    expect(returned).toEqual(['vm', 'vm']);
+    const current = hostsSnapshot();
+    setHostsForTest({ ...current, hosts: [] });
+    setHostsForTest(current);
+    expect(returned).toEqual(['vm', 'vm']);
+  } finally {
+    stop();
   }
 });
 

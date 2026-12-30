@@ -114,12 +114,14 @@ describe('ChatGPT account controls', () => {
     await route.click();
     // The route's popover offers the providers.
     await $('.backend-menu').$('button=Manage providers…').click();
-    // Settings opens on Models, whose providers are rows that open to show
-    // their settings: ChatGPT's holds its account.
-    const chatgpt = $('[data-provider="chatgpt"] .provider-summary');
-    await chatgpt.waitForDisplayed();
-    if ((await chatgpt.getAttribute('aria-expanded')) !== 'true') await chatgpt.click();
-    await $(account).waitForDisplayed();
+    // Settings opens on Providers, whose rows each open a page of their
+    // settings: ChatGPT's holds its account.
+    const row = $('.provider-row[data-provider="chatgpt"]');
+    await row.$('.provider-fix button').waitForDisplayed();
+    assert.equal(await row.$('.provider-status').getText(), 'Not signed in');
+    await row.$('.provider-summary').click();
+    const page = '.provider-page[data-provider="chatgpt"]';
+    await $(page).$(account).waitForDisplayed();
     await $(account).$('button=Sign in with ChatGPT').waitForEnabled();
     const usage = '[data-provider="chatgpt"] a[href="https://chatgpt.com/settings/usage"]';
     assert.equal(await $(usage).isExisting(), false);
@@ -201,7 +203,6 @@ describe('ChatGPT account controls', () => {
         };
       });
       await emitAccount();
-      const editor = $('[data-provider="chatgpt"]');
       await $(account).$('button=Sign out').waitForEnabled();
       assert.match(await $(account).$('[role="status"]').getText(), /engineer@example.invalid/);
       await $(usage).waitForDisplayed();
@@ -213,7 +214,8 @@ describe('ChatGPT account controls', () => {
       await $('[data-provider="chatgpt"]').$('.usage-history[open]').waitForDisplayed();
       await $('[data-provider="chatgpt"]').$('p*=Credits history').waitForDisplayed();
       await search.clearValue();
-      await $(account).waitForDisplayed();
+      const editor = $(page);
+      await editor.$(account).waitForDisplayed();
       await browser.execute(() => {
         window.__oauthTest.usage = {
           name: 'ChatGPT',
@@ -233,13 +235,15 @@ describe('ChatGPT account controls', () => {
         };
       });
       await emitAccount();
-      const card = $('[data-provider="chatgpt"] .provider-limits-inline');
+      // Its page shows the limit in full, once: a meter with when it resets.
+      const card = editor.$('[role="progressbar"]');
       await card.waitForDisplayed();
       assert.match(await editor.$('.usage-credit-value').getText(), /19[.,]5/);
       await editor.$('.usage-credit-value time').waitForDisplayed();
-      assert.equal(await card.getText(), '2h 64%');
-      assert.match(await card.getAttribute('title'), /64% left.*resets/);
-      assert.equal((await editor.$$('[role="progressbar"]')).length, 0);
+      assert.equal(await card.getAttribute('aria-valuenow'), '64');
+      assert.match(await card.getAttribute('aria-valuetext'), /64% left.*resets/i);
+      assert.equal((await editor.$$('[role="progressbar"]')).length, 1);
+      assert.equal(await editor.$('.provider-limits-inline').isExisting(), false);
       await pointerOpen(await $('.provider-help-link'));
       await $('dialog.provider-sheet[open] .provider-topic').waitForDisplayed();
       await browser.keys(['Escape']);
@@ -254,7 +258,6 @@ describe('ChatGPT account controls', () => {
       await $('p*=No limit resets available').waitForDisplayed();
       assert.equal(await browser.execute(() => window.__oauthTest.used), 'fixture');
       await $('dialog.provider-sheet [aria-label="Close"]').click();
-      await editor.$('summary=Provider settings').click();
       assert.equal(
         await editor.$('[aria-label="chatgpt base URL"]').getValue(),
         process.env.RIVER_PILOT_TEST_MODEL_URL,

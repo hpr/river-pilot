@@ -2,7 +2,8 @@ import { createContext } from 'react';
 import { isDestination, type Destination } from './destinations';
 import { flushAllPlanDrafts } from './planDrafts';
 import { readJsonArray, readJsonObject } from './storageJson';
-import type { ActivityEvent } from './types';
+import { readTranscriptAnchor } from './transcriptAnchor';
+import type { ActivityEvent, Thread } from './types';
 import {
   loadWorkspace,
   restorableTab,
@@ -33,15 +34,21 @@ export type NavigationView = {
     needsTop: number;
     pinned?: boolean;
   };
+  /**
+   * Where the conversation was being read: null at its latest, `item` with the place's own item
+   * still on screen, and left out where no conversation showed.
+   */
+  chat?: NonNullable<Thread['scrollAnchor']> | 'item' | null;
+  /** The conversation was in front, not under a tab or a sheet. */
+  chatFront?: boolean;
 };
 export type NavigationEntry = { location: Location; title?: string; view?: NavigationView };
 export type NavigationState = {
   back: NavigationEntry[];
   current: NavigationEntry;
   forward: NavigationEntry[];
-  /** Browser history index of `back[0]`: entries dropped past `NAVIGATION_LIMIT`. */
-  base?: number;
 };
+export type NavigationDirection = 'back' | 'forward';
 export type NavigateOptions = {
   replace?: boolean;
   title?: string;
@@ -52,11 +59,16 @@ export type NavigateOptions = {
    * closed.
    */
   quiet?: boolean;
+  /** The user opened the document itself, so a file may take the cursor. */
+  opened?: boolean;
 };
 /** Told of each move: by `navigate`, with its options; by history, with none. */
 export type NavigationListener = (options?: NavigateOptions) => void;
 export const NAVIGATION_KEY = 'river-pilot-navigation';
 export const NAVIGATION_LIMIT = 200;
+
+/** Whether `a` and `b` are the same place. */
+export const samePlace = (a: Location, b: Location) => locationKey(a) === locationKey(b);
 
 function locationKey(location: Location): string {
   const tab = location.document;
@@ -81,7 +93,7 @@ function locationKey(location: Location): string {
 export function createNavigation(
   initial: Location,
   storage: Pick<Storage, 'getItem' | 'setItem'>,
-  capture: () => NavigationView = () => ({}),
+  capture: (location: Location) => NavigationView = () => ({}),
 ) {
   const parsed = readJsonObject(storage, NAVIGATION_KEY);
   const validEntry = (value: unknown): value is NavigationEntry =>
@@ -95,7 +107,6 @@ export function createNavigation(
     Array.isArray(parsed.back) &&
     Array.isArray(parsed.forward)
       ? ({
-          ...(typeof parsed.base === 'number' ? { base: parsed.base } : {}),
           back: parsed.back.filter(validEntry),
           current: parsed.current,
           forward: parsed.forward.filter(validEntry),
@@ -126,79 +137,36 @@ export function createNavigation(
       delete state.current.location.document.location;
   }
   const listeners = new Set<NavigationListener>();
-  let browser: History | undefined;
   let move = 0;
-  /**
-   * Active traversal skipping past sub-frame joint-history entries (e.g.
-   * `location.hash` changes inside a `river-pilot-page:` preview iframe). At most one
-   * `browser.go()` is ever in flight; the next hop is issued only after a
-   * confirmed completion (`popstate` at the same River Pilot index or an isolated
-   * sub-frame `hashchange` traversal) and stops as soon as `target` is reached.
-   */
-  let seeking:
-    | {
-        direction: 'back' | 'forward';
-        target: number;
-        inFlight: boolean;
-        lastSubframeKey?: string;
-      }
-    | undefined;
-  const clearSeeking = () => {
-    seeking = undefined;
-  };
+  let opened = false;
   const persist = () => storage.setItem(NAVIGATION_KEY, JSON.stringify(state));
-  const checkpoint = () => ({ ...state.current, view: capture() });
-  const index = () => (state.base ?? 0) + state.back.length;
+  const checkpoint = () => {
+    const view = capture(state.current.location);
+    if (view.chat !== undefined || state.current.view?.chat === undefined)
+      return { ...state.current, view };
+    // Behind a page, or still loading, the conversation keeps the place it had.
+    const { chat, chatFront } = state.current.view;
+    return { ...state.current, view: { ...view, chat, chatFront } };
+  };
   const publish = (options?: NavigateOptions) => {
     flushAllPlanDrafts();
     persist();
     listeners.forEach((listener) => listener(options));
   };
-  const step = (direction: 'back' | 'forward', left: NavigationEntry) => {
-    const entries = state[direction];
-    const next = entries.at(-1);
-    if (!next) return false;
-    const opposite = direction === 'back' ? 'forward' : 'back';
-    state = {
-      ...state,
-      [direction]: entries.slice(0, -1),
-      current: next,
-      [opposite]: [...state[opposite], left],
-    };
-    move += 1;
-    return true;
-  };
-  const issueSeekStep = () => {
-    if (!seeking || !browser || seeking.inFlight) return;
-    if (index() === seeking.target) {
-      clearSeeking();
-      return;
-    }
-    seeking.inFlight = true;
-    browser.go(seeking.direction === 'back' ? -1 : 1);
-  };
-  const popstate = (event: PopStateEvent) => {
-    const target = (event.state as { riverPilot?: unknown } | null)?.riverPilot;
-    if (typeof target !== 'number' || target === index()) {
-      if (seeking && seeking.inFlight) {
-        seeking.inFlight = false;
-        issueSeekStep();
-      }
-      return;
-    }
-    const desired = seeking?.target;
-    clearSeeking();
-    const direction = target < index() ? 'back' : 'forward';
-    step(direction, checkpoint());
-    while (index() !== target && step(direction, state.current));
-    if (index() !== target) browser?.go(target - index());
-    else if (desired !== undefined && index() !== desired) browser?.go(desired - index());
-    publish();
-  };
+  /** Where in `state[direction]` a step lands, or -1: see `next`. */
+  const landing = (direction: NavigationDirection, skip?: (location: Location) => boolean) =>
+    state[direction].findLastIndex(
+      ({ location }) => !samePlace(location, state.current.location) && !skip?.(location),
+    );
   return {
     getState: () => state,
     /** Increments only when the current history entry actually moves (never on `amend` or `save`). */
     getMove: () => move,
+    /**
+     * Whether the user opened the current place's document itself, or an agent did in the thread
+     * on screen. It came along otherwise: with its thread, or by Back or Forward.
+     */
+    opened: () => opened,
     subscribe(listener: NavigationListener) {
       listeners.add(listener);
       return () => {
@@ -206,32 +174,29 @@ export function createNavigation(
       };
     },
     navigate(location: Location, options: NavigateOptions = {}) {
-      if (locationKey(location) === locationKey(state.current.location)) return;
-      clearSeeking();
+      if (options.opened) opened = true;
+      if (samePlace(location, state.current.location)) return;
       const previous = checkpoint();
       const keepStatusView =
         previous.location.document?.kind === 'needs' &&
         location.document?.kind === 'needs' &&
         previous.location.thread !== location.thread &&
         !location.statusEvent;
-      const dropped = options.replace ? 0 : Math.max(state.back.length + 2 - NAVIGATION_LIMIT, 0);
       state = {
-        back: options.replace ? state.back : [...state.back, previous].slice(dropped),
+        back: options.replace
+          ? state.back
+          : [...state.back, previous].slice(-(NAVIGATION_LIMIT - 1)),
         current: {
           location,
           title: options.title,
-          ...(keepStatusView ? { view: previous.view } : {}),
+          ...(keepStatusView
+            ? { view: { ...previous.view, chat: undefined, chatFront: undefined } }
+            : {}),
         },
         forward: options.replace ? state.forward : [],
-        base: (state.base ?? 0) + dropped,
       };
       move += 1;
-      if (options.replace) browser?.replaceState({ riverPilot: index() }, '');
-      else if (browser) {
-        browser.pushState({ riverPilot: index() }, '');
-        const evicted = Math.max(state.back.length - (browser.length - 1), 0);
-        state = { ...state, back: state.back.slice(evicted), base: (state.base ?? 0) + evicted };
-      }
+      opened = !!options.opened;
       publish(options);
     },
     /**
@@ -239,76 +204,55 @@ export function createNavigation(
      * the browser tab it shows. The place is the same one, so nothing moves and no one is told.
      */
     amend(location: Location) {
-      if (locationKey(location) !== locationKey(state.current.location)) return;
+      if (!samePlace(location, state.current.location)) return;
       // The entry stays the one it is: what waits on this place to still be current, such as
       // a file being opened, compares entries.
       state.current.location = location;
       persist();
     },
-    /** Goes back or forward a step; whether there was one to go to. */
-    go(direction: 'back' | 'forward') {
-      if (!state[direction].length) return false;
-      if (browser) {
-        if (seeking?.inFlight) return true;
-        seeking = {
-          direction,
-          target: index() + (direction === 'back' ? -1 : 1),
-          inFlight: false,
-        };
-        issueSeekStep();
-      } else if (step(direction, checkpoint())) publish();
+    /**
+     * The place a step back or forward goes to, if any. A place that is the one on screen, as
+     * after another place was replaced by it, is passed over, and so is one `skip` names.
+     */
+    next(
+      direction: NavigationDirection,
+      skip?: (location: Location) => boolean,
+    ): NavigationEntry | undefined {
+      const at = landing(direction, skip);
+      return at < 0 ? undefined : state[direction][at];
+    },
+    /** The places there are to go to, nearest first, each once however often it was visited. */
+    places(direction: NavigationDirection, skip?: (location: Location) => boolean) {
+      const seen = new Set([locationKey(state.current.location)]);
+      return state[direction].toReversed().filter(({ location }) => {
+        const key = locationKey(location);
+        if (seen.has(key) || skip?.(location)) return false;
+        seen.add(key);
+        return true;
+      });
+    },
+    /** Goes to `next`, or to `to` among the `places`; whether there was a place to go to. */
+    go(
+      direction: NavigationDirection,
+      skip?: (location: Location) => boolean,
+      to?: NavigationEntry,
+    ) {
+      const at = to ? state[direction].lastIndexOf(to) : landing(direction, skip);
+      if (at < 0 || (to && skip?.(to.location))) return false;
+      const entries = state[direction];
+      const opposite = direction === 'back' ? 'forward' : 'back';
+      // The places passed over keep their order on the other side.
+      const left = [checkpoint(), ...entries.slice(at + 1).reverse()];
+      state = {
+        ...state,
+        [direction]: entries.slice(0, at),
+        current: entries[at],
+        [opposite]: [...state[opposite], ...left],
+      };
+      move += 1;
+      opened = false;
+      publish();
       return true;
-    },
-    /**
-     * Called when an embedded preview iframe reports a `hashchange` traversal
-     * (`delta` `-1` for Back, `1` for Forward). Continues an active River Pilot
-     * traversal, or initiates one when the user triggered native Back/Forward
-     * (a mouse button or `window.history.back()`).
-     */
-    onSubframeTraversal(delta: -1 | 1, key?: string) {
-      if (!browser) return;
-      const direction = delta < 0 ? 'back' : 'forward';
-      if (seeking) {
-        if (seeking.direction !== direction) return;
-        if (key !== undefined && seeking.lastSubframeKey === key) return;
-        // One traversal step just landed in the sub-frame; issue the next step.
-        seeking.lastSubframeKey = key;
-        seeking.inFlight = false;
-        issueSeekStep();
-        return;
-      }
-      if (!state[direction].length) return;
-      seeking = {
-        direction,
-        target: index() + delta,
-        inFlight: false,
-        lastSubframeKey: key,
-      };
-      issueSeekStep();
-    },
-    /**
-     * Makes the window's browser history the source of truth: each entry is
-     * one browser history entry, `go` traverses it, and any traversal (the
-     * title-bar buttons, keys, swipes, wry's mouse-button fallback)
-     * moves this history to match. Entries the browser cannot traverse, as
-     * after a fresh webview or once its back-forward list evicts the oldest,
-     * are dropped.
-     */
-    bind(window: Window) {
-      const history = window.history;
-      if ((history.state as { riverPilot?: unknown } | null)?.riverPilot !== index()) {
-        state = { back: [], current: state.current, forward: [], base: index() };
-        move += 1;
-        history.replaceState({ riverPilot: index() }, '');
-        publish();
-      }
-      browser = history;
-      window.addEventListener('popstate', popstate);
-      return () => {
-        clearSeeking();
-        window.removeEventListener('popstate', popstate);
-        if (browser === history) browser = undefined;
-      };
     },
     save() {
       state = { ...state, current: checkpoint() };
@@ -326,7 +270,7 @@ export const NavigationContext = createContext<
   | undefined
 >(undefined);
 
-export function captureNavigationView(): NavigationView {
+export function captureNavigationView({ item }: Location): NavigationView {
   const activeTab = document.querySelector('.document-pane [role="tab"][aria-selected="true"]');
   const panelId = activeTab?.getAttribute('aria-controls');
   const briefTitle =
@@ -334,16 +278,18 @@ export function captureNavigationView(): NavigationView {
       ? document.getElementById(panelId)?.querySelector('.brief-bar-title')?.textContent
       : undefined;
   const documentTitle = briefTitle || activeTab?.textContent || undefined;
+  const chat = chatPlace(item);
   const history = document.querySelector<HTMLElement>(
     '.workspace-panel:not([hidden]) .status-history',
   );
-  if (!history) return { documentTitle };
+  if (!history) return { documentTitle, ...chat };
   const top = history.getBoundingClientRect().top;
   const row = [...history.querySelectorAll<HTMLElement>('[data-status-id]')].find(
     (element) => element.getBoundingClientRect().bottom > top,
   );
   return {
     documentTitle,
+    ...chat,
     status: {
       id: row?.dataset.statusId,
       offset: row ? row.getBoundingClientRect().top - top : 0,
@@ -353,6 +299,35 @@ export function captureNavigationView(): NavigationView {
       needsTop:
         document.querySelector('.workspace-panel:not([hidden]) .status-needs')?.scrollTop ?? 0,
     },
+  };
+}
+
+/** Where the focused conversation is being read, and whether it is in front; nothing without one. */
+function chatPlace(item?: string): Pick<NavigationView, 'chat' | 'chatFront'> {
+  const messages = document.querySelector<HTMLElement>(
+    '.thread-pane[data-focused] .messages[data-history-loaded="true"]',
+  );
+  const content = messages?.querySelector<HTMLElement>('.messages-content');
+  if (!messages?.clientHeight || !content) return {};
+  const { top, bottom } = messages.getBoundingClientRect();
+  const shown =
+    !!item &&
+    [...messages.querySelectorAll<HTMLElement>('[data-item-id], [data-call-id]')].some(
+      (element) => {
+        // A group of calls goes by the ID of its first, which its own row has too.
+        const { itemId, callId, scrollItems } = element.dataset;
+        if (callId !== item && (itemId !== item || scrollItems)) return false;
+        const box = element.getBoundingClientRect();
+        return box.height > 0 && box.bottom > top && box.top < bottom;
+      },
+    );
+  return {
+    chat: shown
+      ? 'item'
+      : 'atLatest' in messages.dataset
+        ? null
+        : readTranscriptAnchor(messages, content),
+    chatFront: !messages.closest('[inert], .app[data-sheet="workspace"]'),
   };
 }
 

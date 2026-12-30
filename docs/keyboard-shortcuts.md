@@ -87,8 +87,8 @@ host leaves out a Control chord whose Command form another action uses.
 | `move_thread_up`       | app     | `cmd+shift+arrowup`             | Move thread up                                       |
 | `move_thread_down`     | app     | `cmd+shift+arrowdown`           | Move thread down                                     |
 | `toggle_unread`        | app     | `cmd+u`                         | Mark thread as unread or read                        |
-| `navigate_back`        | app     | `cmd+[`                         | Go back                                              |
-| `navigate_forward`     | app     | `cmd+]`                         | Go forward                                           |
+| `navigate_back`        | app     | `cmd+[`; off a Mac `alt+arrowleft` too | Go back                                       |
+| `navigate_forward`     | app     | `cmd+]`; off a Mac `alt+arrowright` too | Go forward                                   |
 | `model_palette`        | app     | `cmd+/`                         | Model picker                                         |
 | `cycle_effort`         | app     | `cmd+.`                         | Cycle reasoning effort                               |
 | `cycle_context`        | app     | `cmd+'`                         | Cycle context length                                 |
@@ -142,8 +142,17 @@ without changing their font settings. The desktop remembers its zoom locally
 across restarts, independently of the host running the work. **Settings →
 Appearance → Text → Window text size** chooses the same zoom from a menu. If an HTML preview
 has keyboard focus, click outside the preview before using the zoom shortcuts. `quote_selection`
-works there: it quotes the text selected in the preview. A chord the preview acts on itself, such
-as `space`, which scrolls it, keeps doing that there.
+works there: it quotes the text selected in the preview. So do `navigate_back` and
+`navigate_forward`. A chord the preview acts on itself, such as `space`, which scrolls it, keeps
+doing that there.
+
+In a built-in browser tab `navigate_back` and `navigate_forward` go through the tab's own pages
+first. Where it has no page to go to, they go through River Pilot's places.
+
+Off a Mac, <kbd>Alt</kbd> with <kbd>←</kbd> or <kbd>→</kbd> goes back or forward too, as in
+browsers, for as long as `navigate_back` or `navigate_forward` has its default chord. Bind the
+action to another chord and only yours counts; bind another action to <kbd>Alt</kbd> with the arrow
+and that one gets it. On a Mac ⌥← and ⌥→ move the cursor by a word.
 
 On older macOS WebKit versions, small text stops shrinking at about 9 screen
 pixels even as the rest of the layout shrinks. This is a

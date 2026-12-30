@@ -1028,7 +1028,7 @@
 }
 /* Putting the choice off, beside the two ways to make it: a quiet word, not a third button. */
 .welcome-setup .row > button.link {
-  padding: 9px 6px;
+  padding: 4px 6px;
   border: 0;
   background: none;
   color: var(--muted);
@@ -1036,6 +1036,10 @@
 }
 .welcome-setup .row > button.link:hover:enabled {
   color: var(--text);
+}
+/* First in its row, its words stand on the step's left edge, not its padding's. */
+.welcome-setup .row > button.link:first-child {
+  margin-left: -6px;
 }
 /* What a step has to say for itself, such as why a sign-in did not finish. */
 /* A sign-in's launch offer: the one place setup has colour, the theme's own blue. */
@@ -1045,7 +1049,7 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
-  padding: 20px 22px 22px;
+  padding: 22px 24px 24px;
   border: 1px solid color-mix(in srgb, var(--promo) 45%, var(--border));
   border-radius: 12px;
   background:
@@ -1078,6 +1082,40 @@
   line-height: 1.2;
   letter-spacing: -0.01em;
 }
+/* What the offer gives at no cost, a line each under a tick, as its service's own sign-in
+   page lists them: they stand where the headline would, closer under the card's head. */
+.setup-offer[data-lists] .setup-offer-head {
+  margin-bottom: 14px;
+}
+.setup-offer-free {
+  display: grid;
+  gap: 10px;
+  margin: 0 0 4px;
+  padding: 0;
+  list-style: none;
+}
+.setup-offer-free li {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+.setup-offer-free svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: var(--promo);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.setup-offer[data-branded] .setup-offer-free svg {
+  stroke: color-mix(in oklab, var(--offer-glyph) 78%, transparent);
+}
 .setup-offer-text {
   margin: 0;
   text-wrap: pretty;
@@ -1087,6 +1125,29 @@
 }
 .setup-offer-action {
   margin-top: 12px;
+}
+/* A sign-in that is signed in: said where its button was and in a button's frame, under a
+   tick, in the colour of the words around it. */
+.setup-signed-in {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border: 1px solid color-mix(in srgb, currentColor 32%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  font-size: 14px;
+  font-weight: 600;
+}
+.setup-signed-in svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .how-shows[data-ground='promo'] {
   --promo: var(--unread);
@@ -1151,7 +1212,9 @@
   --offer-text: color-mix(in oklab, var(--offer-n0) 86%, transparent);
   color: var(--offer-text);
 }
-:root:not([data-theme='dark']) .setup-offer[data-dark-light] .setup-offer-title {
+:root:not([data-theme='dark'])
+  .setup-offer[data-dark-light]
+  :is(.setup-offer-title, .setup-offer-free) {
   color: #fff;
 }
 :root:not([data-theme='dark']) .setup-offer[data-dark-light] .setup-offer-text {
@@ -1545,25 +1608,95 @@
   }
 }
 
-/* "Use your own providers" leads with a few providers' logos, overlapping. */
-.welcome-setup .row > button.setup-own {
-  display: inline-flex;
+/* The step's rhythm: its title and what it says stand together, and each way to connect
+   stands apart from the one before, nearer its own heading than its neighbour. */
+.welcome-setup h2 + .first-run-what {
+  margin-top: -16px;
+}
+/* One's own providers on the Connect step: the ones added, what was found here, and a tile
+   each for the next few to add. */
+.setup-providers {
+  display: grid;
+  gap: 12px;
+}
+/* The rule that says "or" stands as far from the sign-in above as from what is under it. */
+.setup-providers > .setup-or {
+  margin: 4px 0 8px;
+}
+.setup-found {
+  background: var(--canvas);
+}
+.setup-tiles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.welcome-setup button.setup-tile,
+.modal .provider-empty button.setup-tile,
+.setup-tile-connected {
+  display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
+  min-width: 0;
+  min-height: 50px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--canvas);
+  font-weight: 500;
+  text-align: left;
 }
-.setup-facepile {
-  display: inline-flex;
+.welcome-setup button.setup-tile:hover:enabled,
+.modal .provider-empty button.setup-tile:hover:enabled {
+  border-color: color-mix(in srgb, var(--text) 45%, var(--border));
+  background: color-mix(in srgb, var(--text) 6%, var(--canvas));
 }
-.setup-facepile .provider-icon {
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  box-shadow: 0 0 0 2px var(--surface);
+.setup-tile > span:not(.provider-icon) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.setup-facepile .provider-icon + .provider-icon {
-  margin-left: -6px;
+.setup-tile .provider-icon,
+.setup-tile-plus {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
 }
-.setup-facepile .provider-icon svg {
-  width: 13px;
-  height: 13px;
+.setup-tile .provider-icon svg {
+  width: 16px;
+  height: 16px;
+}
+/* One that is connected keeps its place and its size, under a tick at its end, in the frame
+   a sign-in that is signed in has. */
+.setup-tile-connected {
+  box-sizing: border-box;
+  border-color: color-mix(in srgb, currentColor 32%, transparent);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.setup-tile-connected > svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-right: 4px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* The rest of them: a plus where a logo would be. */
+.setup-tile-plus {
+  box-sizing: border-box;
+  border: 1px dashed color-mix(in srgb, var(--text) 35%, var(--border));
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+}
+.welcome-setup button.setup-tile-more,
+.modal .provider-empty button.setup-tile-more {
+  color: var(--muted);
 }

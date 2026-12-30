@@ -2,11 +2,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runAction } from '../src/keys';
-import {
-  attachNavigationInputs,
-  keyboardNavigationDirection,
-  type NavigationDirection,
-} from '../src/navigationInputs';
+import type { NavigationDirection } from '../src/navigation';
+import { attachNavigationInputs, keyboardNavigationDirection } from '../src/navigationInputs';
 import { defaultConfig } from '../src/types';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => undefined) }));
@@ -37,6 +34,8 @@ describe('navigation input mapping', () => {
     [']', { metaKey: true }, 'forward'],
     ['[', { ctrlKey: true }, 'back'],
     [']', { ctrlKey: true }, 'forward'],
+    ['BrowserBack', {}, 'back'],
+    ['BrowserForward', {}, 'forward'],
   ] as const)('maps %s with %j', (value, modifier, direction) => {
     expect(
       keyboardNavigationDirection(
@@ -100,6 +99,39 @@ describe('navigation input mapping', () => {
     expect(go.mock.calls).toEqual([['back'], ['forward']]);
   });
 
+  it('has Alt with an arrow before a control that takes arrows, and not in a dialog', () => {
+    detach();
+    detach = attachNavigationInputs(window, go, {
+      ...defaultConfig,
+      keybindings: { bindings: { navigate_back: ['alt+arrowleft', 'cmd+['] }, errors: [] },
+    });
+    const slider = document.createElement('div');
+    const taken: string[] = [];
+    slider.addEventListener('keydown', (event) => {
+      taken.push(event.key);
+      event.preventDefault();
+    });
+    document.body.append(slider);
+    key({ key: 'ArrowLeft', altKey: true }, slider);
+    expect(go).toHaveBeenCalledExactlyOnceWith('back');
+    expect(taken).toEqual([]);
+
+    // The control keeps the plain arrow, and what it does with Control or Command held.
+    key({ key: 'ArrowLeft' }, slider);
+    key({ key: '[', metaKey: true }, slider);
+    expect(taken).toEqual(['ArrowLeft', '[']);
+    expect(go).toHaveBeenCalledOnce();
+
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    dialog.checkVisibility = () => true;
+    dialog.append(slider);
+    document.body.append(dialog);
+    key({ key: 'ArrowLeft', altKey: true }, slider);
+    expect(taken).toHaveLength(3);
+    expect(go).toHaveBeenCalledOnce();
+  });
+
   it('respects keys already handled by a child', () => {
     const input = document.createElement('div');
     input.addEventListener('keydown', (event) => event.preventDefault());
@@ -130,21 +162,26 @@ describe('navigation input mapping', () => {
     expect(go).not.toHaveBeenCalled();
   });
 
-  it.each([3, 4])(
-    'leaves the mouse events wry synthesizes for button %i to its history fallback',
-    (button) => {
-      for (const type of ['mousedown', 'mouseup', 'auxclick']) {
-        const event = new MouseEvent(type, { bubbles: true, cancelable: true, button });
-        document.body.dispatchEvent(event);
-        expect(event.defaultPrevented).toBe(false);
-      }
-      expect(go).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    [3, 'back'],
+    [4, 'forward'],
+  ] as const)('goes with the mouse’s side button %i, %s, and nothing else does', (button, way) => {
+    for (const type of ['mousedown', 'mouseup', 'auxclick']) {
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true, button });
+      document.body.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    }
+    expect(go).toHaveBeenCalledExactlyOnceWith(way);
+    const click = new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 });
+    document.body.dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(false);
+    expect(go).toHaveBeenCalledOnce();
+  });
 
   it('removes its listener on cleanup', () => {
     detach();
     expect(key({ key: '[', metaKey: true }).defaultPrevented).toBe(false);
+    document.body.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 3 }));
     expect(go).not.toHaveBeenCalled();
   });
 });

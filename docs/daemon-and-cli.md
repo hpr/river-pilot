@@ -248,8 +248,11 @@ The installer reads the same pointer and manifest, downloads
 `river-pilot-daemon-linux-<arch>.tar.gz`, verifies it against the manifest's
 `linux-<arch>` signature, unpacks it under
 `~/.local/share/river-pilot/daemon/<build>`, checks that `river-pilot-daemon --version`
-runs, points `current` at it, and writes `river-pilot-daemon.service` and the
-hourly `river-pilot-installer-heal.timer` under `~/.config/systemd/user`. The timer
+runs, points `current` at it, writes `river-pilot-daemon.service` and the
+hourly `river-pilot-installer-heal.timer` under `~/.config/systemd/user`, and
+writes `~/.local/bin/river-pilot` so the CLI is on `PATH` through
+`daemon/current`. The installer keeps any file at that path that it did not
+write. The timer
 fires at a fixed second of each hour taken from a hash of the hostname and
 home directory, so hosts that upgrade together do not restart, and resume
 their threads with cold prompt caches, in the same second. A build is
@@ -335,9 +338,12 @@ points `RIVER_PILOT_DAEMON_DIR`; the desktop bundle ships them under
 `river-pilot-daemon cli` drives River Pilot from a shell, as you: list, start, message,
 and wait on threads, talk to your Chief of Staff, read the Status Board and
 Needs you, answer questions and approvals, move, retire, and search
-threads, and send any action the window can. On a Mac it is `river-pilot daemon
-cli`. It is a mode of the daemon's binary, so it ships and updates with it
-and every other `river-pilot-daemon` command is unchanged.
+threads, and send any action the window can. On a Linux host where
+`river-pilot-installer` manages the daemon, `~/.local/bin/river-pilot` starts
+this CLI directly (or `river-pilot daemon cli` when the desktop window launcher
+is at that path, as on a Mac). It is a mode of the
+daemon's binary, so it ships and updates with it and every other
+`river-pilot-daemon` command is unchanged.
 
 On another machine, such as one an agent runs on, `cli setup` installs
 `~/.local/bin/river-pilot`, a wrapper that runs the CLI on the River Pilot machine over

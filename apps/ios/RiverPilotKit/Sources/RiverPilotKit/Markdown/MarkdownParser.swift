@@ -1,6 +1,34 @@
 import Foundation
 import Markdown
 
+/// The three states a Markdown task-list item can be in:
+/// `[x]` / `[X]` (done), `[/]` (in progress), and `[ ]` (to do).
+public enum MarkdownTaskState: Hashable, Sendable {
+    case done
+    case inProgress
+    case todo
+
+    /// How VoiceOver announces the state ahead of the task's text.
+    public var accessibilityLabel: String {
+        switch self {
+        case .done: "Done"
+        case .inProgress: "In progress"
+        case .todo: "To do"
+        }
+    }
+}
+
+/// One item in a Markdown list, carrying its task state when written as `- [x]`, `- [/]`, or `- [ ]`.
+public struct MarkdownListItem: Hashable, Sendable {
+    public let task: MarkdownTaskState?
+    public let blocks: [MarkdownBlock]
+
+    public init(task: MarkdownTaskState? = nil, blocks: [MarkdownBlock]) {
+        self.task = task
+        self.blocks = blocks
+    }
+}
+
 /// Block-level Markdown the transcript renders. Inline content stays as
 /// Markdown source so the view can hand it to `AttributedString(markdown:)`.
 public enum MarkdownBlock: Hashable, Sendable, Identifiable {
@@ -9,7 +37,7 @@ public enum MarkdownBlock: Hashable, Sendable, Identifiable {
     case heading(id: Int, level: Int, inline: String)
     case code(id: Int, language: String?, text: String)
     case quote(id: Int, blocks: [MarkdownBlock])
-    case list(id: Int, ordered: Bool, items: [[MarkdownBlock]])
+    case list(id: Int, ordered: Bool, items: [MarkdownListItem])
     case table(id: Int, header: [String], rows: [[String]])
     case rule(id: Int)
 
@@ -25,30 +53,46 @@ public enum MarkdownBlock: Hashable, Sendable, Identifiable {
         switch self {
         case .picture(_, let source, _): source == path
         case .quote(_, let blocks): blocks.contains { $0.showsPicture(at: path) }
-        case .list(_, _, let items): items.contains { $0.contains { $0.showsPicture(at: path) } }
+        case .list(_, _, let items): items.contains { $0.blocks.contains { $0.showsPicture(at: path) } }
         default: false
         }
     }
 }
 
 public enum MarkdownParser {
+    /// Whether `text` contains a Markdown task list item (`[x]`, `[X]`, `[/]`, or `[ ]`),
+    /// matching desktop `hasTaskList` (`apps/desktop/src/taskLists.ts`).
+    public static func hasTaskList(_ text: String) -> Bool {
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).contains { line in
+            var rest = line.drop(while: { $0 == " " || $0 == "\t" })
+            guard let first = rest.first else { return false }
+            if first == "-" || first == "*" || first == "+" {
+                rest = rest.dropFirst()
+            } else if first.isASCII && first.isNumber {
+                rest = rest.drop(while: { $0.isASCII && $0.isNumber })
+                guard rest.first == "." || rest.first == ")" else { return false }
+                rest = rest.dropFirst()
+            } else {
+                return false
+            }
+            let afterMarker = rest.drop(while: { $0 == " " || $0 == "\t" })
+            guard afterMarker.startIndex > rest.startIndex, afterMarker.count >= 4 else { return false }
+            let chars = Array(afterMarker.prefix(4))
+            return chars[0] == "["
+                && (chars[1] == " " || chars[1] == "x" || chars[1] == "X" || chars[1] == "/")
+                && chars[2] == "]"
+                && (chars[3] == " " || chars[3] == "\t")
+        }
+    }
+
     public static func blocks(_ text: String) -> [MarkdownBlock] {
         let document = Document(parsing: text, options: [.parseBlockDirectives])
         var counter = 0
         return blocks(of: document.children, counter: &counter)
     }
 
-    /// A task-list item's first paragraph, taken apart: whether its box is
-    /// ticked, and the text after the box. Nil for any other text. The parser
-    /// leads such a paragraph with "☑ " or "☐ ", which reads as it is
-    /// wherever a view draws no mark of its own.
-    public static func task(_ inline: String) -> (done: Bool, text: String)? {
-        if inline.hasPrefix("☑ ") { return (true, String(inline.dropFirst(2))) }
-        if inline.hasPrefix("☐ ") { return (false, String(inline.dropFirst(2))) }
-        return nil
-    }
-
-    private static func blocks(of children: MarkupChildren, counter: inout Int) -> [MarkdownBlock] {
+    private static func blocks<Children: Sequence>(of children: Children, counter: inout Int) -> [MarkdownBlock]
+    where Children.Element == Markup {
         var result: [MarkdownBlock] = []
         for child in children {
             counter += 1
@@ -86,21 +130,43 @@ public enum MarkdownParser {
         return result
     }
 
-    private static func items(of children: MarkupChildren, counter: inout Int) -> [[MarkdownBlock]] {
-        children.compactMap { item in
-            guard let item = item as? ListItem else { return nil }
-            var blocks = blocks(of: item.children, counter: &counter)
-            if let checked = item.checkbox {
-                let marker = checked == .checked ? "☑ " : "☐ "
-                if case .paragraph(let id, let inline) = blocks.first {
-                    blocks[0] = .paragraph(id: id, inline: marker + inline)
-                } else if case .picture = blocks.first {
-                    counter += 1
-                    blocks.insert(.paragraph(id: counter, inline: marker), at: 0)
-                }
+    private static func items(of children: MarkupChildren, counter: inout Int) -> [MarkdownListItem] {
+        children.compactMap { child in
+            guard let item = child as? ListItem else { return nil }
+            if let checkbox = item.checkbox {
+                let state: MarkdownTaskState = checkbox == .checked ? .done : .todo
+                return MarkdownListItem(task: state, blocks: blocks(of: item.children, counter: &counter))
             }
-            return blocks
+            if let stripped = stripInProgressMarker(from: item) {
+                return MarkdownListItem(task: .inProgress, blocks: blocks(of: stripped, counter: &counter))
+            }
+            return MarkdownListItem(task: nil, blocks: blocks(of: item.children, counter: &counter))
         }
+    }
+
+    /// Recognises `[/]` followed by horizontal whitespace at the start of a list item's first
+    /// paragraph, matching desktop `remarkTaskInProgress` (`/^\[\/\][ \t]+/`).
+    private static func stripInProgressMarker(from item: ListItem) -> [Markup]? {
+        var children = Array(item.children)
+        guard let first = children.first as? Paragraph else { return nil }
+        var inlines = Array(first.children)
+        guard let lead = inlines.first as? Text, lead.string.hasPrefix("[/]") else { return nil }
+        let afterBracket = lead.string.index(lead.string.startIndex, offsetBy: 3)
+        let contentStart = lead.string[afterBracket...].firstIndex(where: { $0 != " " && $0 != "\t" })
+            ?? lead.string.endIndex
+        guard contentStart > afterBracket else { return nil }
+        let remainder = String(lead.string[contentStart...])
+        if remainder.isEmpty {
+            inlines.removeFirst()
+        } else {
+            inlines[0] = Text(remainder)
+        }
+        if inlines.isEmpty {
+            children.removeFirst()
+        } else {
+            children[0] = first.withUncheckedChildren(inlines)
+        }
+        return children
     }
 
     /// Split at pictures so prose, including text between adjacent screenshots, stays in order.

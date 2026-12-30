@@ -11,17 +11,22 @@ use std::{
 
 use anyhow::{Context, Result};
 use futures_util::FutureExt;
+use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::{
-    sync::{mpsc, oneshot, watch},
-    task::JoinHandle,
+    sync::{Notify, mpsc, oneshot, watch},
+    task::{AbortHandle, JoinHandle},
     time::{Instant, sleep, sleep_until, timeout},
 };
 use tracing::{debug, error, warn};
 
 use crate::{
+    code_mode::{
+        self, CallResolution, CellHost, CellOutcome, CellRequest, ExecTraceEntry, HaltReason,
+        Limits,
+    },
     compaction,
-    context::{self, Durable, Instructions, RUNNING_PLACEHOLDER},
+    context::{self, Durable, Instructions},
     item::{Content, FunctionCallOutput, Item, Message, ReasoningSource, Role, data_url},
     messages::{LeftOut, fingerprint},
     ops::{Discovery, Executor},
@@ -75,6 +80,9 @@ pub struct Settings {
     /// idle with no call running. It then drops it and reloads it from
     /// `Host::history` before its next input. `None` keeps it.
     pub release_after: Option<Duration>,
+    /// Opt-in Code Mode: minimal RISC top-level tool surface plus `exec`
+    /// QuickJS subprocess orchestration and compact skill index.
+    pub code_mode: bool,
 }
 
 impl Settings {
@@ -408,6 +416,11 @@ pub enum Event {
         receipt: oneshot::Sender<Result<()>>,
     },
     Effect(Effect),
+    ExecProgress {
+        call_id: String,
+        entries: Vec<ExecTraceEntry>,
+        emitted_preview: String,
+    },
     Usage(Usage),
     /// The model call that summarized history for a compaction. Its usage is
     /// not the thread's context, so it never arrives as `Usage`.
@@ -426,6 +439,42 @@ pub enum Event {
     Raw(Value),
 }
 
+type ActiveTaskSlot = Arc<Mutex<Option<(u64, AbortHandle)>>>;
+
+/// Tracks one spawned model or compaction task so `Handle::stop` and
+/// `Handle::kill` can abort its HTTP stream immediately, even if the loop is
+/// blocked waiting on the event channel.
+struct ActiveTask<T> {
+    handle: JoinHandle<T>,
+    id: u64,
+    slot: ActiveTaskSlot,
+}
+
+impl<T> ActiveTask<T> {
+    fn abort(&self) {
+        self.clear_slot();
+        self.handle.abort();
+    }
+
+    fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
+    fn clear_slot(&self) {
+        let mut slot = self.slot.lock();
+        if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
+            *slot = None;
+        }
+    }
+}
+
+impl<T> Drop for ActiveTask<T> {
+    fn drop(&mut self) {
+        self.clear_slot();
+        self.handle.abort();
+    }
+}
+
 /// Owner's side of one agent session. Inputs queue in order; Stop and Kill
 /// bypass that queue so they are never stuck behind a message.
 #[derive(Clone)]
@@ -436,6 +485,7 @@ pub struct Handle {
     cancels: mpsc::Sender<String>,
     turn: Arc<TurnState>,
     peer_wake: Arc<AtomicBool>,
+    active_model: ActiveTaskSlot,
 }
 
 #[cfg(test)]
@@ -455,6 +505,7 @@ mod pending_tests {
             cancels,
             turn: Arc::new(TurnState::default()),
             peer_wake: Arc::new(AtomicBool::new(false)),
+            active_model: Arc::new(Mutex::new(None)),
         };
         (handle, received)
     }
@@ -637,7 +688,14 @@ impl Handle {
 
     /// Cancels the turn in progress; the loop answers with `Status::Stopped`.
     pub fn stop(&self) {
-        self.control.send_modify(|control| control.stops += 1);
+        let abort = {
+            let mut slot = self.active_model.lock();
+            self.control.send_modify(|control| control.stops += 1);
+            slot.take().map(|(_, abort)| abort)
+        };
+        if let Some(abort) = abort {
+            abort.abort();
+        }
     }
 
     /// Cancels one running tool call without ending the turn. The call gets
@@ -652,7 +710,14 @@ impl Handle {
     /// reaches them within `KILL_GRACE`; after that the loop is dropped, which
     /// kills its processes.
     pub fn kill(&self) {
-        self.control.send_modify(|control| control.killed = true);
+        let abort = {
+            let mut slot = self.active_model.lock();
+            self.control.send_modify(|control| control.killed = true);
+            slot.take().map(|(_, abort)| abort)
+        };
+        if let Some(abort) = abort {
+            abort.abort();
+        }
     }
 
     /// Resolves once the loop has exited and dropped its inputs.
@@ -661,16 +726,23 @@ impl Handle {
     }
 }
 
+struct RejectedCall {
+    error: anyhow::Error,
+    tokens: u64,
+    can_omit_images: bool,
+}
+
 struct CompactionRun {
-    task: JoinHandle<Result<Vec<Item>>>,
+    task: ActiveTask<Result<Vec<Item>>>,
     calls: mpsc::UnboundedReceiver<compaction::SummaryCall>,
     split: usize,
     head_tokens: u64,
     fallback: Vec<Item>,
+    rejected: Option<RejectedCall>,
 }
 
 struct ModelRun {
-    task: JoinHandle<Result<Completion>>,
+    task: ActiveTask<Result<Completion>>,
     sink: mpsc::Receiver<StreamEvent>,
     repetition: Repetition,
     input_id: Option<String>,
@@ -712,6 +784,8 @@ enum Phase {
     Compacting(CompactionRun),
 }
 
+type ExecCancel = (Arc<Notify>, Arc<parking_lot::Mutex<Option<String>>>);
+
 struct Loop {
     settings: Settings,
     client: Arc<dyn ResponsesClient>,
@@ -720,6 +794,7 @@ struct Loop {
     executor: Arc<dyn Executor>,
     skills: Vec<Skill>,
     specs: Vec<Spec>,
+    cell_specs: Vec<Spec>,
     tool_definitions: Vec<Value>,
     fixed: Breakdown,
     compacted_len: usize,
@@ -748,9 +823,16 @@ struct Loop {
     /// When each running call with a timeout of its own runs out: a command's
     /// `timeout_secs`, or `Host::own_timeout`.
     waits: HashMap<String, Instant>,
+    /// Dynamic wait deadlines extended by nested `own_timeout` calls inside `exec`.
+    exec_waits: Arc<parking_lot::Mutex<HashMap<String, Instant>>>,
+    /// Active `exec` cell cancellation handles: `(notify, reason_slot)`.
+    exec_cancels: HashMap<String, ExecCancel>,
+    exec_hosts: HashMap<String, Arc<CoordinatorCellHost>>,
     results: mpsc::Receiver<(String, Outcome)>,
     results_tx: mpsc::Sender<(String, Outcome)>,
     phase: Phase,
+    active_model: ActiveTaskSlot,
+    next_active_task: u64,
     control: watch::Receiver<Control>,
     cancels: mpsc::Receiver<String>,
     stops_seen: u64,
@@ -920,6 +1002,480 @@ impl Drop for Loop {
 
 static SESSIONS: AtomicU64 = AtomicU64::new(1);
 
+struct SingleCall {
+    host: Arc<dyn Host>,
+    executor: Arc<dyn Executor>,
+    cwd: PathBuf,
+    call_id: String,
+    name: String,
+    arguments: Value,
+    operation: Operation,
+    base_class: crate::policy::Class,
+    capture_read: bool,
+    skill: Option<Result<Skill, String>>,
+    input_id: Option<String>,
+    account: Option<crate::responses::SignedIn>,
+    read_only: bool,
+    confine_workspace: bool,
+    extra_protected: Vec<PathBuf>,
+    on_waiting_approval: Option<Box<dyn FnOnce() + Send + 'static>>,
+}
+
+async fn run_single_call(call: SingleCall) -> CallResolution {
+    let SingleCall {
+        host,
+        executor,
+        cwd,
+        call_id,
+        name,
+        arguments,
+        operation,
+        base_class,
+        capture_read,
+        skill,
+        input_id,
+        account,
+        read_only,
+        confine_workspace,
+        extra_protected,
+        on_waiting_approval,
+    } = call;
+    let policy = host.policy();
+    AssertUnwindSafe(async {
+        let inspect = confine_workspace
+            || crate::policy::needs_protected_dirs_for_policy(policy, &operation, capture_read);
+        let expand = !read_only && !confine_workspace && operation.names_tmpdir();
+        let classified = if inspect || expand {
+            let cwd_for_policy = cwd.clone();
+            let executor_for_policy = executor.clone();
+            let op_for_policy = operation.clone();
+            let extra_for_policy = extra_protected.clone();
+            tokio::task::spawn_blocking(move || {
+                if confine_workspace
+                    && let Some(denied) = crate::policy::confined_operation_denied(
+                        &cwd_for_policy,
+                        &op_for_policy,
+                        base_class,
+                        capture_read,
+                        &extra_for_policy,
+                    )
+                {
+                    return Err(denied);
+                }
+                let thread_tmpdir = executor_for_policy.thread_tmpdir();
+                let operation = if expand {
+                    let Some(td) = thread_tmpdir.as_deref() else {
+                        return Ok(None);
+                    };
+                    match op_for_policy.in_tmpdir(td) {
+                        Some(op) => op,
+                        None => return Ok(None),
+                    }
+                } else {
+                    op_for_policy
+                };
+                let class = if inspect {
+                    crate::policy::effective_class(
+                        &cwd_for_policy,
+                        thread_tmpdir.as_deref(),
+                        &operation,
+                        base_class,
+                        capture_read,
+                    )
+                } else {
+                    crate::policy::fast_effective_class(&operation, base_class)
+                };
+                Ok(Some((operation, class)))
+            })
+            .await
+            .unwrap_or_else(|err| Err(format!("tool policy classification failed: {err}")))
+        } else {
+            let class = crate::policy::fast_effective_class(&operation, base_class);
+            Ok(Some((operation, class)))
+        };
+        let classified = match classified {
+            Ok(v) => v,
+            Err(denied) => {
+                return CallResolution::Completed(Outcome {
+                    output: format!("Error: {denied}"),
+                    is_error: true,
+                    ..Outcome::default()
+                });
+            }
+        };
+        let Some((operation, class)) = classified else {
+            return CallResolution::Completed(Outcome {
+                output: format!(
+                    "Error: this thread has no private TMPDIR here, so a path starting with {} names nothing. Use an absolute path.",
+                    crate::tmpdir::NAME
+                ),
+                is_error: true,
+                ..Outcome::default()
+            });
+        };
+        if let Some(reason) = host.tool_unavailable_async(&name).await {
+            return CallResolution::Completed(Outcome {
+                output: format!("Error: {reason}"),
+                is_error: true,
+                ..Outcome::default()
+            });
+        }
+        let own = if crate::own_credentials::may_open(&operation) {
+            let (cwd, operation) = (cwd.clone(), operation.clone());
+            tokio::task::spawn_blocking(move || crate::own_credentials::refusal(&cwd, &operation))
+                .await
+                .unwrap_or_else(|error| Some(format!("the call could not be checked: {error}")))
+        } else {
+            None
+        };
+        if let Some(reason) = own {
+            return CallResolution::Completed(Outcome {
+                output: format!("Error: {reason}"),
+                is_error: true,
+                ..Outcome::default()
+            });
+        }
+        if let Some(reason) = host.refusal(&name, &arguments).await {
+            return CallResolution::Completed(Outcome {
+                output: format!("Error: {reason}"),
+                is_error: true,
+                ..Outcome::default()
+            });
+        }
+        let approval = policy.needs_approval(class);
+        if approval {
+            if let Some(notify) = on_waiting_approval {
+                notify();
+            }
+            if !host
+                .approve(Approval {
+                    id: format!("approval-{}", uuid::Uuid::new_v4()),
+                    call_id: call_id.clone(),
+                    tool: name.clone(),
+                    arguments,
+                    class,
+                })
+                .await
+            {
+                return CallResolution::Halted(HaltReason::ApprovalDenied { tool: name.clone() });
+            }
+            if let Some(reason) = host.tool_unavailable_async(&name).await {
+                return CallResolution::Completed(Outcome {
+                    output: format!("Error: {reason}"),
+                    is_error: true,
+                    ..Outcome::default()
+                });
+            }
+        }
+        CallResolution::Completed(
+            run_tool(
+                &*host,
+                &*executor,
+                &cwd,
+                &call_id,
+                &name,
+                operation,
+                skill,
+                input_id.as_deref(),
+                account,
+            )
+            .await,
+        )
+    })
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("non-string panic payload");
+        CallResolution::Completed(Outcome {
+            output: format!("Error: tool {name} ({call_id}) panicked: {message}"),
+            is_error: true,
+            ..Outcome::default()
+        })
+    })
+}
+
+fn resolve_skill(skills: &[Skill], operation: &Operation) -> Option<Result<Skill, String>> {
+    match operation {
+        Operation::SkillUse { name } => Some(
+            skills
+                .iter()
+                .find(|skill| &skill.name == name)
+                .cloned()
+                .ok_or_else(|| format!("no skill named {name}; use a listed skill name")),
+        ),
+        _ => None,
+    }
+}
+
+fn call_description(history: &[Item], call_id: &str) -> Option<String> {
+    history.iter().rev().find_map(|item| match item {
+        Item::FunctionCall(call) if call.call_id == call_id => {
+            serde_json::from_str::<Value>(&call.arguments)
+                .ok()?
+                .get("description")?
+                .as_str()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        }
+        _ => None,
+    })
+}
+
+struct CoordinatorCellHost {
+    cell_call_id: String,
+    host: Arc<dyn Host>,
+    executor: Arc<dyn Executor>,
+    cwd: PathBuf,
+    skills: Vec<Skill>,
+    optional_skills: Vec<String>,
+    cell_specs: Vec<Spec>,
+    input_id: Option<String>,
+    account: Option<crate::responses::SignedIn>,
+    read_only: bool,
+    confine_workspace: bool,
+    extra_protected: Vec<PathBuf>,
+    captures: HashSet<PathBuf>,
+    exec_waits: Arc<parking_lot::Mutex<HashMap<String, Instant>>>,
+    active_executors: parking_lot::Mutex<HashMap<String, Arc<dyn Executor>>>,
+    task_tracker: Arc<code_mode::client::CellTaskTracker>,
+    cell_task:
+        parking_lot::Mutex<Option<(tokio::task::AbortHandle, tokio::sync::watch::Receiver<bool>)>>,
+    max_output: usize,
+}
+
+impl CellHost for CoordinatorCellHost {
+    fn call<'a>(
+        &'a self,
+        nested_call_id: String,
+        name: String,
+        arguments: Value,
+        on_waiting_approval: Box<dyn FnOnce() + Send + 'static>,
+    ) -> code_mode::client::BoxFuture<'a, CallResolution> {
+        Box::pin(async move {
+            // Re-read the live workspace and executor on every nested call so a
+            // `create_worktree` or `switch_workspace` inside an `exec` cell takes
+            // effect immediately for subsequent calls in the same cell.
+            let cwd = self
+                .host
+                .workspace()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| self.cwd.clone());
+            let executor = self
+                .host
+                .executor()
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| self.executor.clone());
+            let raw_args = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned());
+            let translated = tools::translate_with_mode(&self.cell_specs, &name, &raw_args, true)
+                .and_then(|(operation, class)| {
+                    let capture_read = matches!(&operation, Operation::ReadFile { path, .. }
+                            if self.captures.contains(&PathBuf::from(path))
+                                || (!self.confine_workspace
+                                    && executor.saved_capture(Path::new(path))));
+                    if self.read_only && !capture_read {
+                        tools::confine(&cwd, &operation)?;
+                    } else if self.confine_workspace && !capture_read {
+                        tools::confine_workspace(&cwd, &operation)?;
+                    }
+                    Ok((operation, class, capture_read))
+                });
+            let (operation, base_class, capture_read) = match translated {
+                Ok(v) => v,
+                Err(message) => {
+                    return CallResolution::Completed(Outcome {
+                        output: format!("Error: {message}"),
+                        is_error: true,
+                        ..Outcome::default()
+                    });
+                }
+            };
+            let own_timeout = match &operation {
+                Operation::Shell { timeout_secs, .. } => Some(Duration::from_secs(*timeout_secs)),
+                _ => self.host.own_timeout(&name, &arguments),
+            };
+            if let Some(deadline) = own_timeout.and_then(|d| Instant::now().checked_add(d)) {
+                let mut waits = self.exec_waits.lock();
+                waits
+                    .entry(self.cell_call_id.clone())
+                    .and_modify(|cur| {
+                        if deadline > *cur {
+                            *cur = deadline;
+                        }
+                    })
+                    .or_insert(deadline);
+            }
+            let skill = if matches!(&operation, Operation::SkillUse { .. }) && cwd != self.cwd {
+                match executor.discover(&cwd).await {
+                    Ok(discovery) => {
+                        let refreshed = if self.read_only || self.confine_workspace {
+                            tools::confine_skills(&cwd, true, discovery.skills)
+                        } else {
+                            match crate::skills::with_optional(
+                                discovery.skills.clone(),
+                                &self.optional_skills,
+                            ) {
+                                Ok(skills) => skills,
+                                Err(_) => discovery.skills,
+                            }
+                        };
+                        resolve_skill(&refreshed, &operation)
+                    }
+                    Err(err) => {
+                        return CallResolution::Completed(Outcome {
+                            output: format!(
+                                "Error: failed to refresh skills for {}: {err:#}",
+                                cwd.display()
+                            ),
+                            is_error: true,
+                            ..Outcome::default()
+                        });
+                    }
+                }
+            } else {
+                resolve_skill(&self.skills, &operation)
+            };
+            self.active_executors
+                .lock()
+                .insert(nested_call_id.clone(), executor.clone());
+            let resolution = run_single_call(SingleCall {
+                host: self.host.clone(),
+                executor,
+                cwd,
+                call_id: nested_call_id.clone(),
+                name,
+                arguments,
+                operation,
+                base_class,
+                capture_read,
+                skill,
+                input_id: self.input_id.clone(),
+                account: self.account.clone(),
+                read_only: self.read_only,
+                confine_workspace: self.confine_workspace,
+                extra_protected: self.extra_protected.clone(),
+                on_waiting_approval: Some(on_waiting_approval),
+            })
+            .await;
+            self.active_executors.lock().remove(&nested_call_id);
+            resolution
+        })
+    }
+
+    fn kill_and_settle<'a>(
+        &'a self,
+        nested_call_id: String,
+    ) -> code_mode::client::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let executor = self
+                .active_executors
+                .lock()
+                .get(&nested_call_id)
+                .cloned()
+                .unwrap_or_else(|| self.executor.clone());
+            executor.kill(&nested_call_id);
+            if let Some(settled) = executor.settled(&nested_call_id) {
+                settled.await;
+            }
+            self.active_executors.lock().remove(&nested_call_id);
+        })
+    }
+}
+
+impl CoordinatorCellHost {
+    async fn kill_and_settle_all(&self) {
+        // Stage 1: abort and await termination of the outer cell task so it
+        // cannot admit or spawn any new nested tasks after we begin cleanup.
+        let outer = self
+            .cell_task
+            .lock()
+            .as_ref()
+            .map(|(h, rx)| (h.clone(), rx.clone()));
+        if let Some((abort_handle, mut done_rx)) = outer {
+            abort_handle.abort();
+            let _ = done_rx.wait_for(|done| *done).await;
+        }
+        // Stage 2: abort and join every nested task to completion BEFORE
+        // inspecting `active_executors` / settlement barriers.
+        self.task_tracker.abort_and_join_all().await;
+        let pending: Vec<(String, Arc<dyn Executor>)> = self
+            .active_executors
+            .lock()
+            .iter()
+            .map(|(id, exec)| (id.clone(), exec.clone()))
+            .collect();
+        for (nested_call_id, executor) in &pending {
+            executor.kill(nested_call_id);
+        }
+        for (nested_call_id, executor) in pending {
+            if let Some(settled) = executor.settled(&nested_call_id) {
+                settled.await;
+            }
+            self.active_executors.lock().remove(&nested_call_id);
+        }
+    }
+
+    fn recovered_outcome(&self, reason: &str) -> Option<Outcome> {
+        let cell = self.task_tracker.take_accumulated(reason)?;
+        Some(format_cell_outcome(
+            &self.cell_call_id,
+            cell,
+            self.max_output,
+            Some(reason),
+        ))
+    }
+}
+
+fn format_cell_outcome(
+    call_id: &str,
+    mut cell: CellOutcome,
+    max_output: usize,
+    cancel_reason: Option<&str>,
+) -> Outcome {
+    let mut parts = cell.text_blocks;
+    let mut is_error = false;
+    if let Some((reason, line)) = cell.halted {
+        is_error = true;
+        let msg = cancel_reason
+            .map(str::to_owned)
+            .unwrap_or_else(|| reason.describe());
+        let suffix = match line {
+            Some(line) => format!("[exec halted at line {line}: {msg}]"),
+            None => format!("[exec halted: {msg}]"),
+        };
+        parts.push(suffix);
+    } else if let Some(err) = cell.error {
+        is_error = true;
+        let suffix = match cell.error_line {
+            Some(line) => format!("Error (line {line}): {err}"),
+            None => format!("Error: {err}"),
+        };
+        parts.push(suffix);
+    }
+    let output = tools::bound_output(&parts.join("\n"), max_output, None);
+    let mut imgs = cell.images.into_iter();
+    let image = imgs.next();
+    let extra_images: Vec<(String, Vec<u8>)> = imgs.collect();
+    cell.effects.push(Effect::ExecTrace {
+        call_id: call_id.to_owned(),
+        entries: cell.trace,
+        raw_nested_output_bytes: cell.raw_nested_output_bytes,
+    });
+    Outcome {
+        output,
+        is_error,
+        image,
+        extra_images,
+        effects: cell.effects,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_tool(
     host: &dyn Host,
@@ -963,6 +1519,7 @@ async fn run_tool(
                 Ok(content) => Outcome {
                     output: format_skill(cwd, &skill, &content),
                     image: None,
+                    extra_images: Vec::new(),
                     is_error: false,
                     effects: vec![Effect::SkillRead { path: skill.path }],
                 },
@@ -1004,6 +1561,7 @@ pub fn spawn(
     let (results_tx, results) = mpsc::channel(256);
     let turn = Arc::new(TurnState::default());
     let peer_wake = Arc::new(AtomicBool::new(false));
+    let active_model = Arc::new(Mutex::new(None));
     let handle = Handle {
         session: SESSIONS.fetch_add(1, Ordering::Relaxed),
         inputs,
@@ -1011,6 +1569,7 @@ pub fn spawn(
         cancels: cancels_tx,
         turn: turn.clone(),
         peer_wake: peer_wake.clone(),
+        active_model: active_model.clone(),
     };
     tokio::spawn(async move {
         let discovery = executor
@@ -1029,7 +1588,8 @@ pub fn spawn(
             false,
         )
         .expect("non-strict workspace context build cannot fail");
-        let specs = tools::available(host.as_ref(), settings.read_only);
+        let (specs, cell_specs) =
+            tools::available_for_mode(host.as_ref(), settings.read_only, settings.code_mode);
         let tool_definitions: Vec<Value> = specs.iter().map(Spec::definition).collect();
         let fixed = Breakdown {
             system: workspace.system_tokens,
@@ -1054,6 +1614,7 @@ pub fn spawn(
             executor,
             skills,
             specs,
+            cell_specs,
             tool_definitions,
             fixed,
             compacted_len: 0,
@@ -1071,9 +1632,14 @@ pub fn spawn(
             running: HashMap::new(),
             canceling: HashSet::new(),
             waits: HashMap::new(),
+            exec_waits: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            exec_cancels: HashMap::new(),
+            exec_hosts: HashMap::new(),
             results,
             results_tx,
             phase: Phase::Idle,
+            active_model,
+            next_active_task: 0,
             control,
             cancels,
             stops_seen: 0,
@@ -1153,6 +1719,53 @@ enum Reload {
 impl Loop {
     async fn emit(&self, event: Event) {
         let _ = self.events.send(event).await;
+    }
+
+    fn stop_pending(&self) -> bool {
+        if self.control.is_closed() {
+            return true;
+        }
+        let control = *self.control.borrow();
+        control.killed || control.stops > self.stops_seen
+    }
+
+    /// Emits a best-effort streaming event unless Stop or Kill is pending, so
+    /// a backed-up event consumer cannot keep the loop from handling Stop.
+    /// Returns `true` when the event was sent, or `false` if Stop/Kill preempted it.
+    async fn emit_streaming(&self, event: Event) -> bool {
+        if self.stop_pending() {
+            return false;
+        }
+        let mut control = self.control.clone();
+        let stops_seen = self.stops_seen;
+        tokio::select! {
+            biased;
+            _ = control.wait_for(|c| c.killed || c.stops > stops_seen) => false,
+            _ = self.events.send(event) => true,
+        }
+    }
+
+    fn start_active_task<T>(&mut self, handle: JoinHandle<T>) -> ActiveTask<T> {
+        self.next_active_task = self.next_active_task.wrapping_add(1);
+        let id = self.next_active_task;
+        let abort = handle.abort_handle();
+        let abort_now = {
+            let mut slot = self.active_model.lock();
+            if self.stop_pending() {
+                true
+            } else {
+                *slot = Some((id, abort.clone()));
+                false
+            }
+        };
+        if abort_now {
+            abort.abort();
+        }
+        ActiveTask {
+            handle,
+            id,
+            slot: self.active_model.clone(),
+        }
     }
 
     async fn persist(&self, item: &Item, replace_tool_output: bool) -> Result<()> {
@@ -1480,6 +2093,12 @@ impl Loop {
 
     async fn run(&mut self, inputs: &mut mpsc::Receiver<Input>) -> Result<()> {
         loop {
+            if self.stop_pending() {
+                if let Next::Exit = self.control(self.control.is_closed()).await? {
+                    return Ok(());
+                }
+                continue;
+            }
             let waiting_on_tools = (matches!(self.phase, Phase::Turn)
                 || (self.heartbeat_call && self.sampling()))
                 && !self.running.is_empty()
@@ -1492,12 +2111,18 @@ impl Loop {
             // no further heartbeat while it runs.
             let heartbeat_due = (waiting_on_tools && !self.sampling()).then(|| {
                 let due = self.last_activity + self.heartbeat_wait();
+                let exec_waits = self.exec_waits.lock();
                 let bounded = self
                     .running
                     .keys()
-                    .filter_map(|id| self.waits.get(id))
+                    .filter_map(|id| match (self.waits.get(id), exec_waits.get(id)) {
+                        (Some(a), Some(b)) => Some((*a).max(*b)),
+                        (Some(a), None) => Some(*a),
+                        (None, Some(b)) => Some(*b),
+                        (None, None) => None,
+                    })
                     .max();
-                bounded.map_or(due, |bound| due.max(*bound))
+                bounded.map_or(due, |bound| due.max(bound))
             });
             let awaiting_due = self.awaiting.as_ref().map(|awaiting| awaiting.until);
             let inputs_held = awaiting_due.is_some() && !self.settings.wake_during_grace;
@@ -1519,7 +2144,7 @@ impl Loop {
                     }
                 }
                 Some(call_id) = self.cancels.recv() => {
-                    self.cancel_call(call_id).await?;
+                    self.cancel_call(call_id, "Canceled by the user.").await?;
                 }
                 Some(call) = async {
                     match compaction_calls {
@@ -1531,10 +2156,16 @@ impl Loop {
                 }
                 result = async {
                     match compaction {
-                        Some(task) => task.await,
+                        Some(task) => (&mut task.handle).await,
                         None => std::future::pending().await,
                     }
                 } => {
+                    if self.stop_pending() {
+                        if let Next::Exit = self.control(self.control.is_closed()).await? {
+                            return Ok(());
+                        }
+                        continue;
+                    }
                     let Phase::Compacting(mut run) = std::mem::replace(&mut self.phase, Phase::Turn) else {
                         unreachable!("compaction finished outside Phase::Compacting");
                     };
@@ -1543,16 +2174,30 @@ impl Loop {
                     }
                     self.emit(Event::Compacting(false)).await;
                     let result = result.context("Compaction task failed").and_then(|result| result);
-                    let items = match result {
-                        Ok(items) => items,
+                    let (items, notice) = match result {
+                        Ok(items) => (items, None),
                         Err(error) => {
                             warn!(%error, "compaction through the model failed; trimming locally");
                             let reason = compaction_failure_reason(&error);
-                            self.emit(Event::Error(format!("Compaction through the model failed ({reason}); earlier tool activity was trimmed locally instead."))).await;
-                            run.fallback
+                            (
+                                run.fallback,
+                                Some(format!(
+                                    "Compaction through the model failed ({reason}); earlier tool activity was trimmed locally instead."
+                                )),
+                            )
                         }
                     };
-                    self.apply_compaction(items, run.split, run.head_tokens).await?;
+                    let shrink_below = run.rejected.as_ref().map(|r| r.tokens);
+                    if !self
+                        .apply_compaction(items, run.split, run.head_tokens, shrink_below, notice)
+                        .await?
+                    {
+                        if let Some(rejected) = run.rejected {
+                            self.finish_rejected_call(rejected.error, rejected.can_omit_images)
+                                .await?;
+                        }
+                        continue;
+                    }
                     self.call_model().await?;
                 }
                 input = inputs.recv(), if !inputs_held => {
@@ -1602,10 +2247,17 @@ impl Loop {
                 result = join_model(model) => {
                     // Account for text or provider work queued just before the task
                     // ended before deciding whether replay is safe.
-                    while let Phase::Sampling(run) = &mut self.phase
+                    while !self.stop_pending()
+                        && let Phase::Sampling(run) = &mut self.phase
                         && let Ok(event) = run.sink.try_recv()
                     {
                         self.forward(event).await;
+                    }
+                    if self.stop_pending() {
+                        if let Next::Exit = self.control(self.control.is_closed()).await? {
+                            return Ok(());
+                        }
+                        continue;
                     }
                     let Phase::Sampling(run) = std::mem::replace(&mut self.phase, Phase::Turn) else {
                         unreachable!("model call finished outside Phase::Sampling");
@@ -1622,7 +2274,7 @@ impl Loop {
                     match result {
                         Ok(Ok(completion)) => {
                             // A client that never said it was answered.
-                            self.tell_refused_images(run.left_out_images).await;
+                            self.tell_refused_images(run.left_out_images, false).await;
                             self.retried_after_compaction = false;
                             self.retried_without_images = false;
                             if let Some(left_out) = run.omitted_images
@@ -1672,35 +2324,35 @@ impl Loop {
                                 // or the thread could never recover.
                                 self.sent = run.sent_before;
                             }
-                            if self.should_compact_and_retry(&error)
+                            let error = if self.should_compact_and_retry(&error)
                                 && self.host.tool_unavailable("compact").is_none()
                             {
                                 self.retried_after_compaction = true;
-                                if self.compact(Some(&error)).await? {
-                                    warn!(%error, "model call failed near the context limit; compacting and retrying");
-                                    if matches!(self.phase, Phase::Turn) {
-                                        self.call_model().await?;
+                                let rejected = RejectedCall {
+                                    error,
+                                    tokens: self.last_request.as_ref().map_or_else(
+                                        || self.request_tokens(&self.history),
+                                        |last| self.request_tokens(&last.history),
+                                    ),
+                                    can_omit_images,
+                                };
+                                let Some(rejected) = self.compact(Some(rejected)).await? else {
+                                    if !self.stop_pending() {
+                                        warn!("model call failed near the context limit; compacting and retrying");
+                                        if matches!(self.phase, Phase::Turn) {
+                                            self.call_model().await?;
+                                        }
                                     }
                                     continue;
+                                };
+                                if self.stop_pending() {
+                                    continue;
                                 }
-                            }
-                            if can_omit_images {
-                                warn!(%error, "model call still too large after compaction; retrying without images");
-                                self.disqualify_silent_tick();
-                                self.retried_without_images = true;
-                                self.call_model_with_omit_images(true).await?;
-                                continue;
-                            }
-                            if let Some(RequestError::Exhausted { outage: Some(outage), .. }) = error.downcast_ref::<RequestError>() {
-                                self.emit(Event::Outage(outage.clone())).await;
-                            }
-                            if error
-                                .downcast_ref()
-                                .is_some_and(RequestError::over_limit)
-                            {
-                                warn!(%error, "model call failed at context or request size limit");
-                            }
-                            self.failed(format!("{error:#}")).await?
+                                rejected.error
+                            } else {
+                                error
+                            };
+                            self.finish_rejected_call(error, can_omit_images).await?
                         }
                         Err(join) if join.is_cancelled() => self.held.clear(),
                         Err(join) => {
@@ -1781,7 +2433,7 @@ impl Loop {
         Ok(Next::Continue)
     }
 
-    async fn cancel_call(&mut self, call_id: String) -> Result<()> {
+    async fn cancel_call(&mut self, call_id: String, reason: &str) -> Result<()> {
         if self.canceling.contains(&call_id) {
             debug!(%call_id, "cancel for a call already canceled");
             return Ok(());
@@ -1790,14 +2442,65 @@ impl Loop {
             debug!(%call_id, "cancel for a call that is not running");
             return Ok(());
         };
+        let reason_owned = reason.to_owned();
+        if let Some((exec_cancel, reason_slot)) = self.exec_cancels.remove(&call_id) {
+            // Retain `exec_host` in `self.exec_hosts` until `finish()` or `cancel_ops()`
+            // drains it, and wrap the inner cell task in an abort-on-drop guard so if
+            // Stop aborts this waiter mid-settlement, the inner cell task is still
+            // aborted and `cancel_ops()` awaits `exec_host.kill_and_settle_all()`.
+            let exec_host = self.exec_hosts.get(&call_id).cloned();
+            *reason_slot.lock() = Some(reason_owned.clone());
+            exec_cancel.notify_one();
+            self.waits.remove(&call_id);
+            self.exec_waits.lock().remove(&call_id);
+            self.touch();
+            let results = self.results_tx.clone();
+            let id = call_id.clone();
+            let waiter = tokio::spawn(async move {
+                struct AbortGuard(Option<JoinHandle<()>>);
+                impl Drop for AbortGuard {
+                    fn drop(&mut self) {
+                        if let Some(handle) = self.0.take() {
+                            handle.abort();
+                        }
+                    }
+                }
+                let mut inner = AbortGuard(Some(task));
+                let timed_out = match inner.0.as_mut() {
+                    Some(handle) => timeout(KILL_GRACE, handle).await.is_err(),
+                    None => false,
+                };
+                if timed_out {
+                    if let Some(handle) = inner.0.take() {
+                        handle.abort();
+                        let _ = handle.await;
+                    }
+                    let mut recovered = None;
+                    if let Some(host) = &exec_host {
+                        host.kill_and_settle_all().await;
+                        recovered = host.recovered_outcome(&reason_owned);
+                    }
+                    let outcome = recovered.unwrap_or_else(|| Outcome {
+                        output: reason_owned,
+                        is_error: true,
+                        ..Outcome::default()
+                    });
+                    let _ = results.send((id, outcome)).await;
+                } else {
+                    inner.0.take();
+                    if let Some(host) = &exec_host {
+                        host.kill_and_settle_all().await;
+                    }
+                }
+            });
+            self.canceling.insert(call_id.clone());
+            self.running.insert(call_id, waiter);
+            return Ok(());
+        }
         task.abort();
         self.executor.kill(&call_id);
         self.waits.remove(&call_id);
         self.touch();
-        // The call stays running until its task has stopped and any work it
-        // started that outlives it, such as an edit's writes, has ended, so
-        // the model cannot call a tool that races that work. The task can
-        // still be in a poll that starts such work, so wait for it first.
         let executor = self.executor.clone();
         let results = self.results_tx.clone();
         let id = call_id.clone();
@@ -1807,7 +2510,7 @@ impl Loop {
                 settled.await;
             }
             let canceled = Outcome {
-                output: "Canceled by the user.".to_owned(),
+                output: reason_owned,
                 is_error: true,
                 ..Outcome::default()
             };
@@ -1991,6 +2694,9 @@ impl Loop {
     /// by a response written without it. Its streamed reasoning and calls
     /// are discarded; no call it made has run.
     async fn preempt(&mut self) {
+        if self.stop_pending() {
+            return;
+        }
         let mut drained = false;
         for _ in 0..STREAM_BUFFER {
             let Phase::Sampling(run) = &mut self.phase else {
@@ -2004,8 +2710,11 @@ impl Loop {
                 break;
             };
             self.forward(event).await;
+            if self.stop_pending() {
+                return;
+            }
         }
-        if !drained {
+        if !drained || self.stop_pending() {
             return;
         }
         if !matches!(&self.phase, Phase::Sampling(run) if run.preemptible && !run.task.is_finished())
@@ -2022,6 +2731,9 @@ impl Loop {
     }
 
     async fn forward(&mut self, event: StreamEvent) {
+        if self.stop_pending() {
+            return;
+        }
         if let Phase::Sampling(run) = &mut self.phase {
             if run.repetition.detected {
                 return;
@@ -2048,51 +2760,81 @@ impl Loop {
         }
         match event {
             StreamEvent::Retry { retry, discard } => {
+                let sent = self
+                    .emit_streaming(Event::Retry {
+                        retry: retry.clone(),
+                        discard,
+                    })
+                    .await;
                 if let Phase::Sampling(run) = &mut self.phase {
-                    run.retrying = retry.is_some();
+                    if sent {
+                        run.retrying = retry.is_some();
+                    } else if discard {
+                        run.retrying = true;
+                    }
                 }
-                self.emit(Event::Retry { retry, discard }).await
             }
             StreamEvent::TextDelta { item_id, delta } => {
-                self.emit(Event::TextDelta { item_id, delta }).await
+                let _ = self
+                    .emit_streaming(Event::TextDelta { item_id, delta })
+                    .await;
             }
             StreamEvent::ReasoningDelta { item_id, delta } => {
-                self.emit(Event::ReasoningDelta { item_id, delta }).await
+                let _ = self
+                    .emit_streaming(Event::ReasoningDelta { item_id, delta })
+                    .await;
             }
             StreamEvent::Answered(routing) => {
-                let mut notify_omitted = false;
-                let mut left_out = Vec::new();
                 if let Phase::Sampling(run) = &mut self.phase {
-                    left_out = std::mem::take(&mut run.left_out_images);
                     run.reasoning_included = routing.reasoning_included;
-                    if let Some(left_out) = run.omitted_images
-                        && !run.omitted_notice_emitted
-                    {
-                        run.omitted_notice_emitted = true;
-                        self.images_omitted = Some(left_out);
-                        notify_omitted = true;
-                    }
                     let input_id = run.input_id.clone();
-                    self.emit(Event::Delivered { input_id }).await;
+                    if !self.emit_streaming(Event::Delivered { input_id }).await {
+                        return;
+                    }
                 }
-                if notify_omitted {
+                let pending_omitted = match &self.phase {
+                    Phase::Sampling(run) if !run.omitted_notice_emitted => run.omitted_images,
+                    _ => None,
+                };
+                if let Some(omitted) = pending_omitted {
+                    if !self
+                        .emit_streaming(Event::Error(IMAGES_OMITTED_NOTICE.to_owned()))
+                        .await
+                    {
+                        return;
+                    }
                     self.disqualify_silent_tick();
-                    self.emit(Event::Error(IMAGES_OMITTED_NOTICE.to_owned()))
-                        .await;
+                    self.images_omitted = Some(omitted);
+                    if let Phase::Sampling(run) = &mut self.phase {
+                        run.omitted_notice_emitted = true;
+                    }
                 }
-                self.tell_refused_images(left_out).await;
-                self.emit(Event::Answered(routing)).await
+                let left_out = if let Phase::Sampling(run) = &mut self.phase {
+                    std::mem::take(&mut run.left_out_images)
+                } else {
+                    Vec::new()
+                };
+                self.tell_refused_images(left_out, true).await;
+                let _ = self.emit_streaming(Event::Answered(routing)).await;
             }
-            StreamEvent::Raw(value) => self.emit(Event::Raw(value)).await,
+            StreamEvent::Raw(value) => {
+                let _ = self.emit_streaming(Event::Raw(value)).await;
+            }
             StreamEvent::ImagesLeftOut(keys) => {
                 if let Phase::Sampling(run) = &mut self.phase {
                     run.left_out_images = keys;
                 }
             }
-            StreamEvent::ItemAdded(item) => self.emit(Event::ItemAdded(item)).await,
-            StreamEvent::ItemDone(item) => self.emit(Event::ItemDone(item)).await,
+            StreamEvent::ItemAdded(item) => {
+                let _ = self.emit_streaming(Event::ItemAdded(item)).await;
+            }
+            StreamEvent::ItemDone(item) => {
+                let _ = self.emit_streaming(Event::ItemDone(item)).await;
+            }
             StreamEvent::ArgumentsDelta { item_id, delta } => {
-                self.emit(Event::ArgumentsDelta { item_id, delta }).await
+                let _ = self
+                    .emit_streaming(Event::ArgumentsDelta { item_id, delta })
+                    .await;
             }
             StreamEvent::Completed { .. } | StreamEvent::Failed(_) => {}
         }
@@ -2217,7 +2959,7 @@ fn build_workspace_context(
             tools::confine_docs(cwd, confined, discovery.docs)
         },
     );
-    let instructions = context::instructions_with_global(
+    let instructions = context::instructions_for_mode(
         &Instructions {
             project_docs: &docs,
             skills: &skills,
@@ -2225,6 +2967,7 @@ fn build_workspace_context(
             cwd,
         },
         settings.global_agents_md.as_deref(),
+        settings.code_mode,
     );
     let estimate = |text: &str| (text.len() as u64).div_ceil(4);
     let project_docs_tokens = docs.iter().map(|(_, content)| estimate(content)).sum();
@@ -2245,7 +2988,7 @@ impl Loop {
     }
 
     async fn call_model_with_omit_images(&mut self, omit_images_now: bool) -> Result<()> {
-        if !matches!(self.phase, Phase::Turn) {
+        if !matches!(self.phase, Phase::Turn) || self.stop_pending() {
             return Ok(());
         }
         self.heartbeat_call = false;
@@ -2284,6 +3027,9 @@ impl Loop {
             }
             self.history_bounded = true;
         }
+        if self.stop_pending() {
+            return Ok(());
+        }
         match self.host.updates() {
             Ok(items) => {
                 if !items.is_empty() {
@@ -2309,13 +3055,13 @@ impl Loop {
             if let Some(plan) = self.requested_compaction.take() {
                 if self.host.tool_unavailable("compact").is_none() {
                     self.disqualify_silent_tick();
-                    self.start_compaction(plan).await?;
+                    let _ = self.start_compaction(plan, None).await?;
                 }
             } else if self.host.tool_unavailable("compact").is_none() {
                 self.maybe_compact().await?;
             }
         }
-        if !matches!(self.phase, Phase::Turn) {
+        if !matches!(self.phase, Phase::Turn) || self.stop_pending() {
             return Ok(());
         }
         if self.reply_sent && !self.reply_noted {
@@ -2355,7 +3101,9 @@ impl Loop {
             .collect();
         for call_id in unanswered {
             self.disqualify_silent_tick();
-            self.append(Item::function_call_output(call_id, RUNNING_PLACEHOLDER))
+            let desc = call_description(&self.history, &call_id);
+            let placeholder = context::running_placeholder(&call_id, desc.as_deref());
+            self.append(Item::function_call_output(call_id, placeholder))
                 .await?;
         }
         self.send_request_with_omit_images(omit_images_now).await
@@ -2370,6 +3118,9 @@ impl Loop {
     }
 
     async fn send_request_with_omit_images(&mut self, omit_images_now: bool) -> Result<()> {
+        if self.stop_pending() {
+            return Ok(());
+        }
         let split = self.compacted_len.min(self.history.len());
         let pending_omission = omit_images_now.then(|| LeftOut {
             through: self.history.len(),
@@ -2378,20 +3129,27 @@ impl Loop {
         let sent_history = pending_omission
             .or_else(|| self.active_images_omitted())
             .map(|known| omit_images(&self.history, known.through));
-        let prefix = self.prefix_record(sent_history.as_deref());
         let input = sent_history.as_deref().unwrap_or(&self.history);
+        let prefix = self.compute_prefix(input);
         if !prefix.first
             && (prefix.system_changed || prefix.tools_changed || prefix.diverged_at.is_some())
         {
             debug!(?prefix, "request prefix differs from the previous request");
         }
-        self.emit(Event::Context(Breakdown {
-            summary: compaction::estimate_total(&input[..split]),
-            conversation: compaction::estimate_total(&input[split..]),
-            prefix,
-            ..self.fixed.clone()
-        }))
-        .await;
+        if !self
+            .emit_streaming(Event::Context(Breakdown {
+                summary: compaction::estimate_total(&input[..split]),
+                conversation: compaction::estimate_total(&input[split..]),
+                prefix,
+                ..self.fixed.clone()
+            }))
+            .await
+        {
+            return Ok(());
+        }
+        if self.stop_pending() {
+            return Ok(());
+        }
         let request = context::request(
             &self.settings.model,
             self.settings.effort.as_deref(),
@@ -2401,10 +3159,13 @@ impl Loop {
             &self.settings.thread_id,
             self.settings.web_search.as_ref(),
         );
+        self.record_last_request(sent_history.as_deref());
         let sent_before = std::mem::replace(&mut self.sent, self.originals.len());
         let (sink_tx, sink) = mpsc::channel(STREAM_BUFFER);
         let client = self.client.clone();
-        let task = tokio::spawn(async move { client.stream(&request, sink_tx).await });
+        let task = self.start_active_task(tokio::spawn(async move {
+            client.stream(&request, sink_tx).await
+        }));
         self.phase = Phase::Sampling(ModelRun {
             task,
             sink,
@@ -2427,11 +3188,12 @@ impl Loop {
 
     /// Tells the user, once each, of the images in the history that a
     /// request carries as notes (`keys`) because they cannot be read.
-    async fn tell_refused_images(&mut self, mut keys: Vec<u64>) {
+    async fn tell_refused_images(&mut self, mut keys: Vec<u64>, streaming: bool) {
         keys.retain(|key| !self.refused_told.contains(key));
         if keys.is_empty() {
             return;
         }
+        let mut seen = HashSet::new();
         let mut told = Vec::new();
         for item in &self.history {
             let Item::Message(message) = item else {
@@ -2445,8 +3207,8 @@ impl Loop {
                     Content::InputText { text, .. } => label = Some(text.trim()),
                     Content::InputImage { image_url } => {
                         let key = crate::images::image_key(image_url);
-                        if keys.contains(&key) && self.refused_told.insert(key) {
-                            told.push(match label {
+                        if keys.contains(&key) && seen.insert(key) {
+                            let notice = match label {
                                 Some(label)
                                     if !label.is_empty()
                                         && !label.contains(['\n', '\r'])
@@ -2460,7 +3222,8 @@ impl Loop {
                                     "An image in this thread couldn't be read, so it was left out."
                                         .to_owned()
                                 }
-                            });
+                            };
+                            told.push((key, notice));
                         }
                         label = None;
                     }
@@ -2468,16 +3231,20 @@ impl Loop {
                 }
             }
         }
-        if !told.is_empty() {
+        for (key, notice) in told {
+            if streaming {
+                if !self.emit_streaming(Event::Error(notice)).await {
+                    return;
+                }
+            } else {
+                self.emit(Event::Error(notice)).await;
+            }
+            self.refused_told.insert(key);
             self.disqualify_silent_tick();
-        }
-        for notice in told {
-            self.emit(Event::Error(notice)).await;
         }
     }
 
-    fn prefix_record(&mut self, override_history: Option<&[Item]>) -> Prefix {
-        let history = override_history.unwrap_or(&self.history);
+    fn compute_prefix(&self, history: &[Item]) -> Prefix {
         let prefix = match &self.last_request {
             None => Prefix {
                 first: true,
@@ -2519,11 +3286,15 @@ impl Loop {
         };
         let (request_hash, prefix_hash) =
             self.prompt_hashes(history, (!prefix.first).then_some(prefix.previous_items));
-        let prefix = Prefix {
+        Prefix {
             request_hash,
             prefix_hash,
             ..prefix
-        };
+        }
+    }
+
+    fn record_last_request(&mut self, override_history: Option<&[Item]>) {
+        let history = override_history.unwrap_or(&self.history);
         let previous = self.last_request.replace(LastRequest {
             instructions: self.instructions.clone(),
             tools: self.tool_definitions.clone(),
@@ -2535,7 +3306,6 @@ impl Loop {
             tick.pre_last_request = previous;
             tick.saved_last_request = true;
         }
-        prefix
     }
 
     fn prompt_hashes(
@@ -2557,8 +3327,32 @@ impl Loop {
         self.fixed.system + self.fixed.project_docs + self.fixed.skills + self.fixed.tools
     }
 
+    /// Estimated token size of an outgoing request carrying `items` alongside
+    /// the thread's fixed `instructions` and tool definitions.
+    fn request_tokens<'a>(&self, items: impl IntoIterator<Item = &'a Item>) -> u64 {
+        self.request_tokens_for(items, false)
+    }
+
+    fn request_tokens_for<'a>(
+        &self,
+        items: impl IntoIterator<Item = &'a Item>,
+        tools_read_only: bool,
+    ) -> u64 {
+        let fixed = if tools_read_only && self.client.omits_tools_on_read_only(&self.settings.model)
+        {
+            self.fixed_tokens().saturating_sub(self.fixed.tools)
+        } else {
+            self.fixed_tokens()
+        };
+        fixed
+            + items
+                .into_iter()
+                .map(compaction::estimate_tokens)
+                .sum::<u64>()
+    }
+
     fn estimated_context_tokens(&self) -> u64 {
-        self.fixed_tokens() + compaction::estimate_total(&self.history)
+        self.request_tokens(&self.history)
     }
 
     fn context_tokens(&self) -> u64 {
@@ -2625,15 +3419,16 @@ impl Loop {
 
     /// `rejected` is why the last request failed, at a limit (see
     /// `should_compact_and_retry`). The provider's verdict outranks the
-    /// estimate behind the stuck-head backoff: a pass that
-    /// left the history over the trigger has to run again now, not once the
-    /// head grows, or every later call is refused the same way.
-    async fn compact(&mut self, rejected: Option<&anyhow::Error>) -> Result<bool> {
+    /// estimate behind the stuck-head backoff: a pass that left the history
+    /// over the trigger has to run again now, not once the head grows, or
+    /// every later call is refused the same way. Returns `Some(rejected)` when
+    /// compaction was skipped so the caller can finish failing it.
+    async fn compact(&mut self, rejected: Option<RejectedCall>) -> Result<Option<RejectedCall>> {
         let stuck = (self.compaction_left_us_over_trigger && rejected.is_none())
             .then_some(self.compacted_head_tokens);
         let mut budget = self.budget();
         if let Some(RequestError::OverSizeLimit { limit, .. }) =
-            rejected.and_then(|error| error.downcast_ref())
+            rejected.as_ref().and_then(|r| r.error.downcast_ref())
         {
             // Text can be over the size limit well within the window. Tokens
             // are estimated at four serialized bytes, so this budget keeps
@@ -2646,24 +3441,78 @@ impl Loop {
         }
         let Some(plan) = compaction::plan(&self.originals, self.sent, &budget, stuck) else {
             debug!("compaction: nothing to compact yet");
-            return Ok(false);
+            return Ok(rejected);
         };
-        self.start_compaction(plan).await?;
-        Ok(true)
+        let Some(rejected) = self.start_compaction(plan, rejected).await? else {
+            return Ok(None);
+        };
+        if self.stop_pending() {
+            return Ok(Some(rejected));
+        }
+        let fallback = (self.sent == self.originals.len())
+            .then(|| compaction::plan_unprotected(&self.history, self.history.len(), &budget))
+            .flatten()
+            .filter(|plan| plan.split == self.history.len())
+            .map(|mut plan| {
+                plan.split = self.originals.len();
+                plan.head_tokens = compaction::estimate_total(&self.originals);
+                plan
+            })
+            .or_else(|| compaction::plan_unprotected(&self.originals, self.sent, &budget));
+        match fallback {
+            Some(plan) => self.start_compaction(plan, Some(rejected)).await,
+            None => Ok(Some(rejected)),
+        }
     }
 
-    async fn start_compaction(&mut self, plan: compaction::Plan) -> Result<()> {
-        self.disqualify_silent_tick();
+    async fn start_compaction(
+        &mut self,
+        plan: compaction::Plan,
+        rejected: Option<RejectedCall>,
+    ) -> Result<Option<RejectedCall>> {
+        if self.stop_pending() {
+            return Ok(rejected);
+        }
         match plan.summary {
             compaction::Summary::Local(items) => {
-                debug!(
-                    items = items.len(),
-                    "compaction: cleared tool activity, no model call"
-                );
-                self.apply_compaction(items, plan.split, plan.head_tokens)
-                    .await?;
+                let shrink_below = rejected.as_ref().map(|r| r.tokens);
+                if !self
+                    .apply_compaction(items, plan.split, plan.head_tokens, shrink_below, None)
+                    .await?
+                {
+                    return Ok(rejected);
+                }
+                debug!("compaction: cleared tool activity, no model call");
             }
             compaction::Summary::Model { input, fallback } => {
+                if let Some(limit) = rejected.as_ref().map(|r| r.tokens) {
+                    let scratchpad = self.seen.get(Durable::Scratchpad).unwrap_or("");
+                    let prompt = Item::user_text(compaction::summary_prompt(scratchpad));
+                    if self.request_tokens_for(input.iter().chain(std::iter::once(&prompt)), true)
+                        >= limit
+                    {
+                        debug!(
+                            "compaction: model summary request is not smaller than rejected request; trying local fallback"
+                        );
+                        if self
+                            .apply_compaction(
+                                fallback,
+                                plan.split,
+                                plan.head_tokens,
+                                Some(limit),
+                                None,
+                            )
+                            .await?
+                        {
+                            return Ok(None);
+                        }
+                        return Ok(rejected);
+                    }
+                }
+                self.disqualify_silent_tick();
+                if !self.emit_streaming(Event::Compacting(true)).await {
+                    return Ok(rejected);
+                }
                 let client = self.client.clone();
                 let model = self.settings.model.clone();
                 let instructions = self.instructions.clone();
@@ -2695,17 +3544,30 @@ impl Loop {
                     )
                     .await
                 });
+                let task = self.start_active_task(task);
                 self.phase = Phase::Compacting(CompactionRun {
                     task,
                     calls: calls_rx,
                     split: plan.split,
                     head_tokens: plan.head_tokens,
                     fallback,
+                    rejected,
                 });
-                self.emit(Event::Compacting(true)).await;
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    fn durable_items(&self) -> Vec<Item> {
+        Durable::ALL
+            .into_iter()
+            .filter_map(|k| {
+                self.seen
+                    .get(k)
+                    .filter(|t| !t.is_empty())
+                    .map(|t| k.item(t))
+            })
+            .collect()
     }
 
     /// Installs the compacted history and re-appends the current scratchpad
@@ -2717,13 +3579,13 @@ impl Loop {
         compacted: Vec<Item>,
         split: usize,
         head_tokens: u64,
-    ) -> Result<()> {
-        self.disqualify_silent_tick();
+        shrink_below: Option<u64>,
+        before_emit: Option<String>,
+    ) -> Result<bool> {
         let budget = self.budget();
         let pending: HashSet<String> = self.running.keys().cloned().collect();
+        let compacted_len = compacted.len();
         let mut history = compacted;
-        self.compacted_len = history.len();
-        self.compacted_head_tokens = head_tokens;
         history.extend(
             self.originals[split..]
                 .iter()
@@ -2732,24 +3594,127 @@ impl Loop {
         );
         compaction::settle_placeholders(&mut history);
         let repaired = compaction::repair(&mut history, &pending);
+        let durables = self.durable_items();
+        if let Some(limit) = shrink_below {
+            let after = self.request_tokens(history.iter().chain(&durables));
+            if after >= limit {
+                debug!(
+                    limit,
+                    after, "compaction did not shrink outgoing request; skipping"
+                );
+                return Ok(false);
+            }
+        }
+        self.disqualify_silent_tick();
+        if let Some(notice) = before_emit {
+            self.emit(Event::Error(notice)).await;
+        }
         if repaired > 0 {
             warn!(
                 repaired,
                 "compaction produced unpaired tool calls; repaired"
             );
         }
+        self.compacted_len = compacted_len;
+        self.compacted_head_tokens = head_tokens;
         self.history = history.clone();
         self.images_omitted = None;
-        self.compaction_left_us_over_trigger = self.estimated_context_tokens() >= budget.trigger();
         self.last_usage = Usage::default();
         self.emit(Event::Compacted(history)).await;
-        for kind in Durable::ALL {
-            if let Some(text) = self.seen.get(kind).filter(|text| !text.is_empty()) {
-                let text = text.to_owned();
-                self.append(kind.item(&text)).await?;
-            }
+        for item in durables {
+            self.append(item).await?;
         }
-        Ok(())
+        self.compaction_left_us_over_trigger = self.estimated_context_tokens() >= budget.trigger();
+        Ok(true)
+    }
+
+    async fn finish_rejected_call(
+        &mut self,
+        error: anyhow::Error,
+        can_omit_images: bool,
+    ) -> Result<()> {
+        if self.stop_pending() {
+            return Ok(());
+        }
+        if can_omit_images {
+            warn!(%error, "model call still too large after compaction; retrying without images");
+            self.disqualify_silent_tick();
+            self.retried_without_images = true;
+            return self.call_model_with_omit_images(true).await;
+        }
+        if let Some(RequestError::Exhausted {
+            outage: Some(outage),
+            ..
+        }) = error.downcast_ref::<RequestError>()
+        {
+            self.emit(Event::Outage(outage.clone())).await;
+        }
+        if error.downcast_ref().is_some_and(RequestError::over_limit) {
+            warn!(%error, "model call failed at context or request size limit");
+        }
+        self.failed(self.format_model_error(&error)).await
+    }
+
+    fn format_model_error(&self, error: &anyhow::Error) -> String {
+        let detail = format!("{error:#}");
+        if !error.downcast_ref::<RequestError>().is_some_and(|err| {
+            matches!(err, RequestError::ContextLimit(_)) && !err.over_size_limit()
+        }) {
+            return detail;
+        }
+        let items = self
+            .last_request
+            .as_ref()
+            .map_or(self.history.as_slice(), |last| last.history.as_slice());
+        let total = self.request_tokens(items);
+        let instr: u64 = items
+            .iter()
+            .filter(|item| Durable::ThreadInstructions.body(item).is_some())
+            .map(compaction::estimate_tokens)
+            .sum();
+        let skill = self
+            .skills
+            .iter()
+            .map(|s| {
+                (
+                    context::estimate_skills_tokens(&self.settings.cwd, std::slice::from_ref(s)),
+                    s.name.trim(),
+                )
+            })
+            .max_by_key(|(tokens, _)| *tokens);
+        let skill_tokens = skill.map_or(0, |(tokens, _)| tokens);
+        let msg = items
+            .iter()
+            .filter(|item| {
+                !Durable::is_copy(item) && matches!(item, Item::Message(m) if m.role == Role::User)
+            })
+            .map(compaction::estimate_tokens)
+            .max()
+            .unwrap_or(0);
+        let largest = instr.max(skill_tokens).max(msg);
+        let headline = if largest == 0 || largest.saturating_mul(2) < total {
+            "This conversation is too long for this model. Start a new thread, or pick a model with a bigger context window.".to_owned()
+        } else if instr == largest {
+            "This conversation is too long for this model — the thread's instructions take up most of it. Shorten them, or pick a model with a bigger context window.".to_owned()
+        } else if skill_tokens == largest {
+            let name = skill
+                .map(|(_, n)| n)
+                .filter(|n| !n.is_empty() && n.len() <= 64 && !n.contains(['\n', '\r', '{', '}']));
+            match name {
+                Some(name) => format!(
+                    "This conversation is too long for this model — the {name} skill's description takes up most of it. Shorten that description, or pick a model with a bigger context window."
+                ),
+                None => "This conversation is too long for this model — a skill's description takes up most of it. Shorten that description, or pick a model with a bigger context window.".to_owned(),
+            }
+        } else {
+            "This conversation is too long for this model — one message takes up most of it. Send a shorter one in a new thread, or pick a model with a bigger context window.".to_owned()
+        };
+        let detail = detail.trim();
+        if detail.is_empty() {
+            headline
+        } else {
+            format!("{headline}\n\n{detail}")
+        }
     }
 
     async fn completed(
@@ -2917,6 +3882,50 @@ impl Loop {
                         )
                         .await?;
                     }
+                    Ok((Operation::CancelTool { call_id: target }, _, _)) => {
+                        if let Some(reason) = self.host.tool_unavailable(&call.name) {
+                            self.finish(
+                                call.call_id,
+                                Outcome {
+                                    output: format!("Error: {reason}"),
+                                    is_error: true,
+                                    ..Outcome::default()
+                                },
+                            )
+                            .await?;
+                            continue;
+                        }
+                        let active =
+                            self.running.contains_key(&target) && !self.canceling.contains(&target);
+                        if active {
+                            self.cancel_call(target.clone(), "Canceled by the agent.")
+                                .await?;
+                            self.finish(
+                                call.call_id,
+                                Outcome {
+                                    output: serde_json::json!({
+                                        "canceled": true,
+                                        "call_id": target,
+                                    })
+                                    .to_string(),
+                                    ..Outcome::default()
+                                },
+                            )
+                            .await?;
+                        } else {
+                            self.finish(
+                                call.call_id,
+                                Outcome {
+                                    output: format!(
+                                        "Error: tool call {target} is not currently running."
+                                    ),
+                                    is_error: true,
+                                    ..Outcome::default()
+                                },
+                            )
+                            .await?;
+                        }
+                    }
                     Ok((Operation::Compact, _, _)) => {
                         if let Some(reason) = self.host.tool_unavailable(&call.name) {
                             self.finish(
@@ -2950,22 +3959,124 @@ impl Loop {
                             },
                         ).await?;
                     }
+                    Ok((
+                        Operation::Exec {
+                            code, max_output, ..
+                        },
+                        _,
+                        _,
+                    )) => {
+                        if let Some(reason) = self.host.tool_unavailable(&call.name) {
+                            self.finish(
+                                call.call_id,
+                                Outcome {
+                                    output: format!("Error: {reason}"),
+                                    is_error: true,
+                                    ..Outcome::default()
+                                },
+                            )
+                            .await?;
+                            continue;
+                        }
+                        let call_id = call.call_id.clone();
+                        let cancel = Arc::new(Notify::new());
+                        let cancel_reason: Arc<parking_lot::Mutex<Option<String>>> =
+                            Arc::new(parking_lot::Mutex::new(None));
+                        self.exec_cancels
+                            .insert(call_id.clone(), (cancel.clone(), cancel_reason.clone()));
+
+                        let catalog = code_mode::build_tool_catalog(&self.cell_specs);
+                        let skill_catalog =
+                            code_mode::build_skill_catalog(&self.settings.cwd, &self.skills);
+                        let cell_host = Arc::new(CoordinatorCellHost {
+                            cell_call_id: call_id.clone(),
+                            host: self.host.clone(),
+                            executor: self.executor.clone(),
+                            cwd: self.settings.cwd.clone(),
+                            skills: self.skills.clone(),
+                            optional_skills: self.settings.optional_skills.clone(),
+                            cell_specs: self.cell_specs.clone(),
+                            input_id: input_id.clone(),
+                            account: account.clone(),
+                            read_only: self.settings.read_only,
+                            confine_workspace: self.host.confine_workspace(),
+                            extra_protected: if self.host.confine_workspace() {
+                                self.host.confined_extra_protected()
+                            } else {
+                                Vec::new()
+                            },
+                            captures: self.captures.clone(),
+                            exec_waits: self.exec_waits.clone(),
+                            active_executors: parking_lot::Mutex::new(HashMap::new()),
+                            task_tracker: Arc::new(code_mode::client::CellTaskTracker::default()),
+                            cell_task: parking_lot::Mutex::new(None),
+                            max_output,
+                        });
+                        self.exec_hosts.insert(call_id.clone(), cell_host.clone());
+
+                        let (progress_tx, mut progress_rx) =
+                            mpsc::channel::<code_mode::ExecProgressUpdate>(32);
+                        let events = self.events.clone();
+                        let progress_call_id = call_id.clone();
+                        let progress_task = tokio::spawn(async move {
+                            while let Some(update) = progress_rx.recv().await {
+                                let _ = events
+                                    .send(Event::ExecProgress {
+                                        call_id: progress_call_id.clone(),
+                                        entries: update.entries,
+                                        emitted_preview: update.emitted_preview,
+                                    })
+                                    .await;
+                            }
+                        });
+
+                        let results = self.results_tx.clone();
+                        let exec_waits = self.exec_waits.clone();
+                        let task_call_id = call_id.clone();
+                        let (cell_done_tx, cell_done_rx) = tokio::sync::watch::channel(false);
+                        let cell_host_for_reg = cell_host.clone();
+                        let task = tokio::spawn(async move {
+                            let _mark_cell_done = code_mode::client::MarkTaskDone(cell_done_tx);
+                            let req = CellRequest {
+                                cell_call_id: task_call_id.clone(),
+                                source: code,
+                                catalog,
+                                skills: skill_catalog,
+                                limits: Limits {
+                                    max_output_chars: max_output,
+                                    ..Limits::default()
+                                },
+                                cancel,
+                                progress: Some(progress_tx),
+                                protocol_version_override: None,
+                                task_tracker: Some(cell_host.task_tracker.clone()),
+                            };
+                            let outcome = match code_mode::run_cell(req, cell_host).await {
+                                Ok(cell) => format_cell_outcome(
+                                    &task_call_id,
+                                    cell,
+                                    max_output,
+                                    cancel_reason.lock().as_deref(),
+                                ),
+                                Err(err) => Outcome {
+                                    output: format!("Error: {err:#}"),
+                                    is_error: true,
+                                    ..Outcome::default()
+                                },
+                            };
+                            exec_waits.lock().remove(&task_call_id);
+                            let _ = progress_task.await;
+                            let _ = results.send((task_call_id, outcome)).await;
+                        });
+                        *cell_host_for_reg.cell_task.lock() =
+                            Some((task.abort_handle(), cell_done_rx));
+                        self.running.insert(call_id.clone(), task);
+                        dispatched.push(call_id);
+                    }
                     Ok((operation, base_class, capture_read)) => {
-                        let policy = self.host.policy();
                         let executor = self.executor.clone();
                         let cwd = self.settings.cwd.clone();
-                        let skill = match &operation {
-                            Operation::SkillUse { name } => Some(
-                                self.skills
-                                    .iter()
-                                    .find(|skill| &skill.name == name)
-                                    .cloned()
-                                    .ok_or_else(|| {
-                                        format!("no skill named {name}; use a listed skill name")
-                                    }),
-                            ),
-                            _ => None,
-                        };
+                        let skill = resolve_skill(&self.skills, &operation);
                         let host = self.host.clone();
                         let results = self.results_tx.clone();
                         let call_id = call.call_id.clone();
@@ -2988,178 +4099,40 @@ impl Loop {
                             Vec::new()
                         };
                         let task = tokio::spawn(async move {
-                            let outcome = AssertUnwindSafe(async {
-                                let inspect = confine_workspace
-                                    || crate::policy::needs_protected_dirs_for_policy(
-                                        policy,
-                                        &operation,
-                                        capture_read,
-                                    );
-                                // A read-only or confined session's paths were confined as given.
-                                let expand =
-                                    !read_only && !confine_workspace && operation.names_tmpdir();
-                                let classified = if inspect || expand {
-                                    let cwd_for_policy = cwd.clone();
-                                    let executor_for_policy = executor.clone();
-                                    let op_for_policy = operation.clone();
-                                    let extra_for_policy = extra_protected.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        if confine_workspace
-                                            && let Some(denied) =
-                                                crate::policy::confined_operation_denied(
-                                                    &cwd_for_policy,
-                                                    &op_for_policy,
-                                                    base_class,
-                                                    capture_read,
-                                                    &extra_for_policy,
-                                                )
-                                        {
-                                            return Err(denied);
-                                        }
-                                        let thread_tmpdir = executor_for_policy.thread_tmpdir();
-                                        let operation = if expand {
-                                            let Some(td) = thread_tmpdir.as_deref() else {
-                                                return Ok(None);
-                                            };
-                                            match op_for_policy.in_tmpdir(td) {
-                                                Some(op) => op,
-                                                None => return Ok(None),
-                                            }
-                                        } else {
-                                            op_for_policy
-                                        };
-                                        let class = if inspect {
-                                            crate::policy::effective_class(
-                                                &cwd_for_policy,
-                                                thread_tmpdir.as_deref(),
-                                                &operation,
-                                                base_class,
-                                                capture_read,
-                                            )
-                                        } else {
-                                            crate::policy::fast_effective_class(
-                                                &operation, base_class,
-                                            )
-                                        };
-                                        Ok(Some((operation, class)))
-                                    })
-                                    .await
-                                    .unwrap_or_else(|err| {
-                                        Err(format!("tool policy classification failed: {err}"))
-                                    })
-                                } else {
-                                    let class =
-                                        crate::policy::fast_effective_class(&operation, base_class);
-                                    Ok(Some((operation, class)))
-                                };
-                                let classified = match classified {
-                                    Ok(v) => v,
-                                    Err(denied) => {
-                                        return Outcome {
-                                            output: format!("Error: {denied}"),
-                                            is_error: true,
-                                            ..Outcome::default()
-                                        };
-                                    }
-                                };
-                                // Never the literal path: `$TMPDIR/x` would make a folder
-                                // named `$TMPDIR` in the workspace.
-                                let Some((operation, class)) = classified else {
-                                    return Outcome {
-                                        output: format!("Error: this thread has no private TMPDIR here, so a path starting with {} names nothing. Use an absolute path.", crate::tmpdir::NAME),
-                                        is_error: true,
-                                        ..Outcome::default()
-                                    };
-                                };
-                                if let Some(reason) = host.tool_unavailable_async(&name).await {
-                                    return Outcome {
-                                        output: format!("Error: {reason}"),
-                                        is_error: true,
-                                        ..Outcome::default()
-                                    };
-                                }
-                                let own = if crate::own_credentials::may_open(&operation) {
-                                    let (cwd, operation) = (cwd.clone(), operation.clone());
-                                    tokio::task::spawn_blocking(move || {
-                                        crate::own_credentials::refusal(&cwd, &operation)
-                                    })
-                                    .await
-                                    .unwrap_or_else(|error| {
-                                        Some(format!("the call could not be checked: {error}"))
-                                    })
-                                } else {
-                                    None
-                                };
-                                if let Some(reason) = own {
-                                    return Outcome {
-                                        output: format!("Error: {reason}"),
-                                        is_error: true,
-                                        ..Outcome::default()
-                                    };
-                                }
-                                if let Some(reason) = host.refusal(&name, &arguments).await {
-                                    return Outcome {
-                                        output: format!("Error: {reason}"),
-                                        is_error: true,
-                                        ..Outcome::default()
-                                    };
-                                }
-                                let approval = policy.needs_approval(class);
-                                if approval
-                                    && !host
-                                        .approve(Approval {
-                                            id: format!("approval-{}", uuid::Uuid::new_v4()),
-                                            call_id: call_id.clone(),
-                                            tool: name.clone(),
-                                            arguments,
-                                            class,
-                                        })
-                                        .await
-                                {
+                            let resolution = run_single_call(SingleCall {
+                                host,
+                                executor,
+                                cwd,
+                                call_id: call_id.clone(),
+                                name,
+                                arguments,
+                                operation,
+                                base_class,
+                                capture_read,
+                                skill,
+                                input_id,
+                                account,
+                                read_only,
+                                confine_workspace,
+                                extra_protected,
+                                on_waiting_approval: None,
+                            })
+                            .await;
+                            let outcome = match resolution {
+                                CallResolution::Completed(outcome) => outcome,
+                                CallResolution::Halted(HaltReason::ApprovalDenied { .. }) => {
                                     Outcome {
                                         output: "Declined by the user.".to_owned(),
                                         is_error: true,
                                         ..Outcome::default()
                                     }
-                                } else if approval
-                                    && let Some(reason) = host.tool_unavailable_async(&name).await
-                                {
-                                    Outcome {
-                                        output: format!("Error: {reason}"),
-                                        is_error: true,
-                                        ..Outcome::default()
-                                    }
-                                } else {
-                                    run_tool(
-                                        &*host,
-                                        &*executor,
-                                        &cwd,
-                                        &call_id,
-                                        &name,
-                                        operation,
-                                        skill,
-                                        input_id.as_deref(),
-                                        account,
-                                    )
-                                    .await
                                 }
-                            })
-                            .catch_unwind()
-                            .await
-                            .unwrap_or_else(|panic| {
-                                let message = panic
-                                    .downcast_ref::<String>()
-                                    .map(String::as_str)
-                                    .or_else(|| panic.downcast_ref::<&str>().copied())
-                                    .unwrap_or("non-string panic payload");
-                                Outcome {
-                                    output: format!(
-                                        "Error: tool {name} ({call_id}) panicked: {message}"
-                                    ),
+                                CallResolution::Halted(reason) => Outcome {
+                                    output: reason.describe(),
                                     is_error: true,
                                     ..Outcome::default()
-                                }
-                            });
+                                },
+                            };
                             let _ = results.send((call_id, outcome)).await;
                         });
                         if let Some(deadline) =
@@ -3376,6 +4349,9 @@ impl Loop {
 
     async fn apply_result(&mut self, call_id: String, outcome: Outcome) -> Result<()> {
         self.canceling.remove(&call_id);
+        self.exec_cancels.remove(&call_id);
+        self.exec_hosts.remove(&call_id);
+        self.exec_waits.lock().remove(&call_id);
         if self.running.remove(&call_id).is_none() {
             debug!(%call_id, "dropping the result of a canceled call");
             return Ok(());
@@ -3439,7 +4415,7 @@ impl Loop {
         }
         let exit_code = outcome.effects.iter().find_map(|effect| match effect {
             Effect::Command { exit_code, .. } => *exit_code,
-            Effect::Edit { .. } | Effect::SkillRead { .. } => None,
+            Effect::Edit { .. } | Effect::SkillRead { .. } | Effect::ExecTrace { .. } => None,
         });
         let mut item = Item::tool_output(&call_id, outcome.output, outcome.is_error);
         let Item::FunctionCallOutput(output) = &mut item else {
@@ -3480,11 +4456,16 @@ impl Loop {
             self.originals.push(item.clone());
             self.emit(Event::Item(item)).await;
         }
-        if let Some((mime, bytes)) = outcome.image {
-            self.append(Item::user(vec![Content::InputImage {
+        let images: Vec<Content> = outcome
+            .image
+            .into_iter()
+            .chain(outcome.extra_images)
+            .map(|(mime, bytes)| Content::InputImage {
                 image_url: data_url(&mime, &bytes),
-            }]))
-            .await?;
+            })
+            .collect();
+        if !images.is_empty() {
+            self.append(Item::user(images)).await?;
         }
         Ok(())
     }
@@ -3541,8 +4522,19 @@ impl Loop {
             discard: retrying,
         })
         .await;
-        self.executor.interrupt_all();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut had_exec = false;
+        for (_, (cancel, reason_slot)) in self.exec_cancels.drain() {
+            *reason_slot.lock() = Some("Canceled by the user.".to_owned());
+            cancel.notify_one();
+            had_exec = true;
+        }
+        if had_exec {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !self.running.is_empty() {
+            self.executor.interrupt_all();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
         self.cancel_ops("Canceled by the user.").await?;
         self.end_turn(Status::Stopped).await;
         Ok(())
@@ -3573,29 +4565,70 @@ impl Loop {
 
     async fn cancel_ops(&mut self, output: &str) -> Result<()> {
         let running: Vec<String> = self.running.keys().cloned().collect();
-        self.abort_ops();
+        let mut had_exec = false;
+        for (_, (cancel, reason_slot)) in self.exec_cancels.drain() {
+            *reason_slot.lock() = Some(output.to_owned());
+            cancel.notify_one();
+            had_exec = true;
+        }
+        if had_exec {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut preserved: HashMap<String, Outcome> = HashMap::new();
+        let exec_hosts: HashMap<String, Arc<CoordinatorCellHost>> =
+            std::mem::take(&mut self.exec_hosts);
+        let aborted: Vec<JoinHandle<()>> = self.abort_ops_returning_handles(false);
+        for handle in aborted {
+            let _ = handle.await;
+        }
+        for host in exec_hosts.values() {
+            host.kill_and_settle_all().await;
+        }
+        while let Ok((id, out)) = self.results.try_recv() {
+            if exec_hosts.contains_key(&id) {
+                preserved.entry(id).or_insert(out);
+            }
+        }
         for call_id in running {
-            self.finish(
-                call_id,
-                Outcome {
+            let outcome = preserved
+                .remove(&call_id)
+                .or_else(|| {
+                    exec_hosts
+                        .get(&call_id)
+                        .and_then(|host| host.recovered_outcome(output))
+                })
+                .unwrap_or_else(|| Outcome {
                     output: output.to_owned(),
                     is_error: true,
                     ..Outcome::default()
-                },
-            )
-            .await?;
+                });
+            self.finish(call_id, outcome).await?;
         }
         Ok(())
     }
 
     fn abort_ops(&mut self) {
+        let _ = self.abort_ops_returning_handles(true);
+        self.exec_hosts.clear();
+    }
+
+    fn abort_ops_returning_handles(&mut self, discard_results: bool) -> Vec<JoinHandle<()>> {
+        for (_, (cancel, _)) in self.exec_cancels.drain() {
+            cancel.notify_one();
+        }
+        let mut handles = Vec::with_capacity(self.running.len());
         for (_, task) in self.running.drain() {
             task.abort();
+            handles.push(task);
         }
         self.canceling.clear();
         self.waits.clear();
+        self.exec_waits.lock().clear();
         self.executor.kill_all();
-        while self.results.try_recv().is_ok() {}
+        if discard_results {
+            while self.results.try_recv().is_ok() {}
+        }
+        handles
     }
 
     async fn slurp(&mut self) -> Result<()> {
@@ -3620,10 +4653,10 @@ async fn recv_event(sink: Option<&mut mpsc::Receiver<StreamEvent>>) -> Option<St
 }
 
 async fn join_model(
-    task: Option<&mut JoinHandle<Result<Completion>>>,
+    task: Option<&mut ActiveTask<Result<Completion>>>,
 ) -> Result<Result<Completion>, tokio::task::JoinError> {
     match task {
-        Some(task) => task.await,
+        Some(task) => (&mut task.handle).await,
         None => std::future::pending().await,
     }
 }
@@ -4159,6 +5192,7 @@ mod tests {
                 read_only: false,
                 web_search: None,
                 release_after: None,
+                code_mode: false,
             },
             history,
             Arc::new(ScriptedClient {

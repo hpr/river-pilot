@@ -70,6 +70,87 @@ pub(crate) struct PhoneLiveSnapshot {
     pub(crate) peer_names: HashMap<String, String>,
 }
 
+type LiveRunningMap = HashMap<(String, String), (u64, Value)>;
+
+/// Shared map of live-emitted `running` items keyed by `(thread_id, item_id)`.
+/// Owned by `Agent` and cloned onto `Store` (writer + reader pool) so every
+/// reader of running-item text resolves the live copy through [`Self::resolve`]
+/// without taking the store write lock.
+#[derive(Clone, Default)]
+pub(crate) struct LiveRunningItems(Arc<parking_lot::Mutex<LiveRunningMap>>);
+
+impl LiveRunningItems {
+    #[cfg(test)]
+    pub(crate) fn set(&self, thread_id: &str, item_id: &str, session: u64, item: Value) {
+        self.0
+            .lock()
+            .insert((thread_id.to_owned(), item_id.to_owned()), (session, item));
+    }
+
+    pub(crate) fn clear(&self, thread_id: &str, item_id: &str, max_rev: Option<u64>) {
+        let mut map = self.0.lock();
+        if map.is_empty() {
+            return;
+        }
+        let key = (thread_id.to_owned(), item_id.to_owned());
+        if map.get(&key).is_some_and(|(_, item)| {
+            max_rev.is_none_or(|max| item["rev"].as_u64().is_none_or(|r| r <= max))
+        }) {
+            map.remove(&key);
+        }
+    }
+
+    pub(crate) fn clear_session(&self, thread_id: &str, session: u64) {
+        self.0
+            .lock()
+            .retain(|(tid, _), (s, _)| !(tid == thread_id && *s == session));
+    }
+
+    pub(crate) fn clear_thread(&self, thread_id: &str) {
+        self.0.lock().retain(|(tid, _), _| tid != thread_id);
+    }
+
+    /// Replaces each owned `running` row in `items` with this host's in-memory
+    /// live running copy when the live copy carries a strictly newer `rev`.
+    /// When `thread_id` is `None`, each item's own `threadId` field is used.
+    pub(crate) fn resolve(&self, thread_id: Option<&str>, items: &mut [Value]) {
+        let map = self.0.lock();
+        if map.is_empty() {
+            return;
+        }
+        for item in items.iter_mut() {
+            if item["state"] != "running" || !item["originThreadId"].is_null() {
+                continue;
+            }
+            let Some(tid) = thread_id.or_else(|| item["threadId"].as_str()) else {
+                continue;
+            };
+            let Some(id) = item["id"].as_str() else {
+                continue;
+            };
+            let Some((_, live)) = map.get(&(tid.to_owned(), id.to_owned())) else {
+                continue;
+            };
+            if live["state"] == "running"
+                && live["rev"]
+                    .as_u64()
+                    .is_some_and(|lr| item["rev"].as_u64().is_none_or(|dr| lr > dr))
+            {
+                let seq = item.get("seq").cloned();
+                *item = live.clone();
+                if let Some(seq) = seq {
+                    item["seq"] = seq;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().len()
+    }
+}
+
 pub struct Store {
     /// The connection to the database, holding the store's lock when this
     /// process holds one (`connect`).
@@ -110,6 +191,9 @@ pub struct Store {
     pub nudge_after_secs: u64,
     /// Safety-net tick settings (`config.ticks`).
     pub ticks: crate::config::Ticks,
+    /// Whether persistent threads' replies to events fold into their turn's
+    /// work (`config.background_replies`, `Store::folds_reply`).
+    pub background_replies: crate::config::BackgroundReplies,
     pub(crate) threads: ThreadCache,
     /// Which host owns each replica thread here, readable without the
     /// store lock: `Core::emit` marks events about them so a peer never
@@ -128,6 +212,8 @@ pub struct Store {
     /// Process-unique ID for this `Store` instance, used to scope deferred
     /// `FLAGGED_THREADS` cache clears to the exact store that deferred them.
     pub(crate) store_id: u64,
+    /// Shared live-emitted `running` items for owned threads, wired in `State::new`.
+    pub(crate) live_running: LiveRunningItems,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1019,34 +1105,165 @@ pub fn connect(
     })
 }
 
-/// The parsed `threads` table, reused until a write on this connection
-/// touches the table, a transaction on it rolls back, or another connection
-/// commits.
+/// The parsed `threads` table in `THREADS_IN_ORDER` order. A refresh re-reads
+/// only the rows `update_hook` saw change, and reloads the whole table after a
+/// rollback, more than `THREAD_CACHE_DIRTY_LIMIT` changed rows, or another
+/// connection's commit (`PRAGMA data_version`).
 #[derive(Default)]
 pub(crate) struct ThreadCache {
-    writes: Arc<AtomicU64>,
-    cached: RefCell<Option<(u64, i64, Vec<Thread>)>>,
+    dirty: Arc<parking_lot::Mutex<ThreadCacheDirty>>,
+    cached: RefCell<Option<CachedThreads>>,
 }
+
+/// Changes to `threads` that `ThreadCache` has not read yet. Inside a
+/// transaction a refresh reads them but keeps them, so a later
+/// `ROLLBACK TO`, which calls no hook, is read back too.
+#[derive(Clone, Default)]
+struct ThreadCacheDirty {
+    rowids: HashSet<i64>,
+    full_reload: bool,
+}
+
+impl ThreadCacheDirty {
+    fn mark(&mut self, rowid: i64) {
+        if self.full_reload {
+            return;
+        }
+        self.rowids.insert(rowid);
+        if self.rowids.len() > THREAD_CACHE_DIRTY_LIMIT {
+            self.invalidate_all();
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        self.full_reload = true;
+        self.rowids.clear();
+    }
+
+    fn is_clean(&self) -> bool {
+        !self.full_reload && self.rowids.is_empty()
+    }
+}
+
+struct CachedThreads {
+    version: i64,
+    threads: Vec<Thread>,
+    rowids: Vec<i64>,
+    by_rowid: HashMap<i64, usize>,
+}
+
+const THREAD_CACHE_DIRTY_LIMIT: usize = 256;
+const THREADS_IN_ORDER: &str =
+    "SELECT rowid, body FROM threads ORDER BY json_extract(body,'$.position'),id";
+const THREADS_BY_ROWID: &str =
+    "SELECT rowid, body FROM threads WHERE rowid IN (SELECT value FROM json_each(?1))";
 
 impl ThreadCache {
     /// Takes a `StoreConnection`, whose `Drop` clears these hooks.
     pub(crate) fn watch(conn: &mut StoreConnection) -> Result<Self> {
         let cache = Self::default();
-        let writes = cache.writes.clone();
+        let dirty = cache.dirty.clone();
         // A bare `DELETE FROM threads` truncates without calling this hook; always delete by id.
         conn.update_hook(Some(
-            move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+            move |_: rusqlite::hooks::Action, _: &str, table: &str, rowid: i64| {
                 if table == "threads" {
-                    writes.fetch_add(1, Ordering::Relaxed);
+                    dirty.lock().mark(rowid);
                 }
             },
         ))?;
-        let writes = cache.writes.clone();
-        conn.rollback_hook(Some(move || {
-            writes.fetch_add(1, Ordering::Relaxed);
-        }))?;
+        let dirty = cache.dirty.clone();
+        conn.rollback_hook(Some(move || dirty.lock().invalidate_all()))?;
         Ok(cache)
     }
+
+    pub(crate) fn invalidate_all(&self) {
+        self.dirty.lock().invalidate_all();
+    }
+}
+
+impl CachedThreads {
+    fn load(conn: &Connection, version: i64) -> Result<Self> {
+        let mut entries = Vec::new();
+        for row in conn
+            .prepare_cached(THREADS_IN_ORDER)?
+            .query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?
+        {
+            let (rowid, body) = row?;
+            entries.push((rowid, parse_thread_row(rowid, &body)?));
+        }
+        Ok(Self::from_sorted(version, entries))
+    }
+
+    fn from_sorted(version: i64, entries: Vec<(i64, Thread)>) -> Self {
+        let (rowids, threads): (Vec<i64>, Vec<Thread>) = entries.into_iter().unzip();
+        let by_rowid = rowids
+            .iter()
+            .enumerate()
+            .map(|(index, &rowid)| (rowid, index))
+            .collect();
+        Self {
+            version,
+            threads,
+            rowids,
+            by_rowid,
+        }
+    }
+
+    /// Re-reads `dirty` rows, sorting again only when one came, went, or
+    /// changed its `(position, id)`.
+    fn apply(mut self, conn: &Connection, dirty: Vec<i64>) -> Result<Self> {
+        if dirty.is_empty() {
+            return Ok(self);
+        }
+        let mut fetched = HashMap::with_capacity(dirty.len());
+        for row in conn
+            .prepare_cached(THREADS_BY_ROWID)?
+            .query_map([serde_json::to_string(&dirty)?], |row| {
+                Ok((row.get(0)?, row.get::<_, String>(1)?))
+            })?
+        {
+            let (rowid, body): (i64, String) = row?;
+            fetched.insert(rowid, parse_thread_row(rowid, &body)?);
+        }
+        let mut reorder = false;
+        let mut removed = HashSet::new();
+        for rowid in dirty {
+            match (self.by_rowid.get(&rowid).copied(), fetched.remove(&rowid)) {
+                (Some(index), Some(thread)) => {
+                    let old = &self.threads[index];
+                    reorder |= (old.position, &old.id) != (thread.position, &thread.id);
+                    self.threads[index] = thread;
+                }
+                (Some(_), None) => {
+                    removed.insert(rowid);
+                    reorder = true;
+                }
+                (None, Some(thread)) => {
+                    self.rowids.push(rowid);
+                    self.threads.push(thread);
+                    reorder = true;
+                }
+                (None, None) => {}
+            }
+        }
+        if !reorder {
+            return Ok(self);
+        }
+        let mut entries: Vec<(i64, Thread)> = self
+            .rowids
+            .into_iter()
+            .zip(self.threads)
+            .filter(|(rowid, _)| !removed.contains(rowid))
+            .collect();
+        entries.sort_unstable_by(|(_, a), (_, b)| {
+            (a.position, a.id.as_str()).cmp(&(b.position, b.id.as_str()))
+        });
+        Ok(Self::from_sorted(self.version, entries))
+    }
+}
+
+fn parse_thread_row(rowid: i64, body: &str) -> Result<Thread> {
+    serde_json::from_str(body).with_context(|| format!("parsing threads row {rowid}"))
 }
 
 /// Logs how long each step of a startup pass takes, as `startup step` info
@@ -1091,12 +1308,75 @@ impl Stopwatch {
 }
 
 pub(crate) const JOURNAL_SIZE_LIMIT: i64 = 64 << 20;
-/// SQLite page cache budget for the main read/write connection (64 MiB;
-/// negative values express KiB in SQLite). Allocated lazily as pages are read.
-pub(crate) const WRITER_CACHE_SIZE_KIB: i64 = -65_536;
-/// SQLite page cache budget for each read-only connection (16 MiB). Allocated
+/// Overrides the main connection's SQLite page cache, in MiB, clamped to
+/// 16..=4096; each read-only connection gets a quarter.
+const SQLITE_CACHE_MIB_ENV: &str = "RIVER_PILOT_SQLITE_CACHE_MIB";
+
+/// Per-connection SQLite page cache budgets in KiB. SQLite allocates them
 /// lazily as pages are read.
-pub(crate) const READER_CACHE_SIZE_KIB: i64 = -16_384;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CacheSizes {
+    pub(crate) writer_kib: i64,
+    pub(crate) reader_kib: i64,
+}
+
+static CACHE_SIZES: std::sync::LazyLock<CacheSizes> = std::sync::LazyLock::new(|| {
+    let sizes = cache_sizes(
+        crate::machine_memory::physical(),
+        std::env::var(SQLITE_CACHE_MIB_ENV).ok().as_deref(),
+    );
+    info!(
+        writer_kib = sizes.writer_kib,
+        reader_kib = sizes.reader_kib,
+        "sqlite page cache budgets"
+    );
+    sizes
+});
+
+/// `PRAGMA cache_size` for the main read/write connection; negative values
+/// are KiB.
+pub(crate) fn writer_cache_size_kib() -> i64 {
+    -CACHE_SIZES.writer_kib
+}
+
+/// `PRAGMA cache_size` for each read-only connection; negative values are
+/// KiB.
+pub(crate) fn reader_cache_size_kib() -> i64 {
+    -CACHE_SIZES.reader_kib
+}
+
+/// Budgets scaled from physical memory: the writer gets `ram / 512` within
+/// 64..=512 MiB and each read-only connection `ram / 2048` within 16..=128
+/// MiB, the floors when the system will not say. An `override_mib` that
+/// parses replaces both.
+pub(crate) fn cache_sizes(ram_bytes: Option<u64>, override_mib: Option<&str>) -> CacheSizes {
+    if let Some(raw) = override_mib {
+        match raw.parse::<i64>() {
+            Ok(mib) => {
+                let clamped = mib.clamp(16, 4096);
+                if clamped != mib {
+                    warn!(
+                        value = raw,
+                        clamped, "{SQLITE_CACHE_MIB_ENV} is outside 16..=4096 MiB; clamped"
+                    );
+                }
+                return CacheSizes {
+                    writer_kib: clamped << 10,
+                    reader_kib: (clamped << 10) / 4,
+                };
+            }
+            Err(error) => {
+                warn!(value = raw, %error, "ignoring {SQLITE_CACHE_MIB_ENV}: not a whole number of MiB")
+            }
+        }
+    }
+    let ram_kib = ram_bytes.map_or(0, |bytes| i64::try_from(bytes >> 10).unwrap_or(i64::MAX));
+    CacheSizes {
+        writer_kib: (ram_kib / 512).clamp(64 << 10, 512 << 10),
+        reader_kib: (ram_kib / 2048).clamp(16 << 10, 128 << 10),
+    }
+}
+
 /// `maintenance.task` key tracking the one-time online backfill of
 /// `thread_unread_items` on upgraded stores.
 pub(crate) const THREAD_UNREAD_ITEMS_BACKFILL: &str = "thread_unread_items_backfill";
@@ -1245,7 +1525,7 @@ impl Store {
         // left at 0 because River Pilot stores can live on NFS/networked
         // filesystems where mmap I/O errors raise unrecoverable SIGBUS, and
         // local OSes already cache hot file pages in the unified buffer cache.
-        conn.pragma_update(None, "cache_size", WRITER_CACHE_SIZE_KIB)?;
+        conn.pragma_update(None, "cache_size", writer_cache_size_kib())?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         if fresh {
             // Before the first table: a new store returns the pages archived
@@ -1461,6 +1741,7 @@ impl Store {
             crate::placement_undo::invalidate_legacy_moves(&tx)?;
             Self::daily_schema(&tx)?;
             Self::watch_schema(&tx)?;
+            Self::staff_schema(&tx)?;
             Self::needs_schema(&tx)?;
             watch.lap("daily, watch, needs schema");
             crate::status_board::schema(&tx)?;
@@ -1533,10 +1814,12 @@ impl Store {
             pending_share_revokes: RefCell::default(),
             nudge_after_secs: crate::config::Nudge::default().after_secs(),
             ticks: crate::config::Ticks::default(),
+            background_replies: crate::config::BackgroundReplies::default(),
             replicas: Arc::default(),
             shared_pin_epochs: Arc::default(),
             boot_tail_key: Arc::new(crate::sync::BootTailKey::random()),
             store_id,
+            live_running: LiveRunningItems::default(),
         };
         watch.lap("daily, watch, welcome schema");
         let last_activity: Option<String> =
@@ -1846,11 +2129,13 @@ impl Store {
             Ok(())
         })?;
         watch.lap("finished delegations");
-        let retired: Vec<Thread> = store
-            .threads()?
-            .into_iter()
-            .filter(|thread| store.owns(thread) && thread.placement == Placement::Retired)
-            .collect();
+        let retired: Vec<Thread> = store.with_threads(|threads| {
+            threads
+                .iter()
+                .filter(|thread| store.owns(thread) && thread.placement == Placement::Retired)
+                .cloned()
+                .collect()
+        })?;
         for id in store.closable_ids(&retired)? {
             if store.has_pending_placement_undo(&id)? {
                 continue;
@@ -1894,7 +2179,7 @@ impl Store {
         let Some(id) = pending else { return Ok(None) };
         let Some(cwd) = cwd()? else { return Ok(None) };
         let cwd = crate::config::workspace_directory(&cwd.to_string_lossy())?;
-        if !self.threads()?.iter().any(|thread| thread.id == id) {
+        if !self.with_threads(|threads| threads.iter().any(|thread| thread.id == id))? {
             self.create(
                 &id,
                 "Welcome to River Pilot",
@@ -1949,7 +2234,7 @@ impl Store {
                 tx.commit()?;
                 return Ok(());
             }
-            2..=11 => return Ok(()),
+            2..=12 => return Ok(()),
             _ => bail!(
                 "Unsupported thread database version {version}; this River Pilot is older than the store"
             ),
@@ -2139,7 +2424,7 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // Same cache and temp_store tuning as the writer, sized for read-only
         // pool connections; `mmap_size` stays 0 for NFS/SIGBUS safety.
-        conn.pragma_update(None, "cache_size", READER_CACHE_SIZE_KIB)?;
+        conn.pragma_update(None, "cache_size", reader_cache_size_kib())?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         Ok(Self {
             threads: ThreadCache::watch(&mut conn)?,
@@ -2157,10 +2442,12 @@ impl Store {
             pending_share_revokes: RefCell::default(),
             nudge_after_secs: self.nudge_after_secs,
             ticks: self.ticks.clone(),
+            background_replies: self.background_replies,
             replicas: self.replicas.clone(),
             shared_pin_epochs: self.shared_pin_epochs.clone(),
             boot_tail_key: self.boot_tail_key.clone(),
             store_id: 0,
+            live_running: self.live_running.clone(),
         })
     }
 
@@ -2685,6 +2972,23 @@ impl Store {
     }
 
     /// The id of every host remembered as a shared daemon.
+    /// Every remote host ID remembered in `peers` or `peer_cursors`, whether
+    /// currently connected or holding any replicated threads.
+    pub(crate) fn remembered_peer_hosts(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT host_id FROM peers UNION SELECT host FROM peer_cursors")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let host = row?;
+            if !host.is_empty() && host != self.host {
+                out.push(host);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn remembered_shared_hosts(&self) -> Result<HashSet<String>> {
         let mut query = self.conn.prepare(
             "SELECT host_id FROM peers WHERE coalesce(json_extract(body,'$.shared'), 0) != 0",
@@ -2766,6 +3070,7 @@ impl Store {
             ) ORDER BY seq",
             [],
         )?;
+        self.live_running.resolve(None, &mut items);
         let mut queued = self.queued(None)?;
         let mut alerts = self.alert_counts()?;
         let mut inbox_pending = self.inbox_counts()?;
@@ -2997,34 +3302,68 @@ impl Store {
 
     /// `threads` without deleted ones: what a reader shows anyone.
     pub fn live_threads(&self) -> Result<Vec<Thread>> {
-        let mut threads = self.threads()?;
-        threads.retain(|thread| !thread.deleted);
-        Ok(threads)
+        self.with_threads(|threads| {
+            threads
+                .iter()
+                .filter(|thread| !thread.deleted)
+                .cloned()
+                .collect()
+        })
     }
 
     pub fn threads(&self) -> Result<Vec<Thread>> {
-        let writes = self.threads.writes.load(Ordering::Relaxed);
+        self.with_threads(<[Thread]>::to_vec)
+    }
+
+    /// Calls `f` with every thread, ordered by position then id, without
+    /// copying them. `f` runs while the cache is borrowed, so it must not
+    /// call `with_threads` or `threads` again.
+    pub fn with_threads<T>(&self, f: impl FnOnce(&[Thread]) -> T) -> Result<T> {
+        self.refresh_threads()?;
+        let cached = self.threads.cached.borrow();
+        Ok(f(cached
+            .as_ref()
+            .map_or(&[][..], |cached| cached.threads.as_slice())))
+    }
+
+    fn refresh_threads(&self) -> Result<()> {
         let version: i64 = self
             .conn
             .query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        if let Some((cached_writes, cached_version, threads)) = &*self.threads.cached.borrow()
-            && (*cached_writes, *cached_version) == (writes, version)
-        {
-            return Ok(threads.clone());
+        let current = self
+            .threads
+            .cached
+            .borrow()
+            .as_ref()
+            .is_some_and(|cached| cached.version == version);
+        if current && self.threads.dirty.lock().is_clean() {
+            return Ok(());
         }
-        let threads = self
-            .conn
-            .prepare("SELECT body FROM threads ORDER BY json_extract(body,'$.position'),id")?
-            .query_map([], |row| row.get::<_, String>(0))?
-            .map(|body| Ok(serde_json::from_str(&body?)?))
-            .collect::<Result<Vec<Thread>>>()?;
-        *self.threads.cached.borrow_mut() = Some((writes, version, threads.clone()));
-        Ok(threads)
+        let mut cached = self
+            .threads
+            .cached
+            .try_borrow_mut()
+            .context("refreshing the thread cache inside `Store::with_threads`")?;
+        let dirty = {
+            let mut dirty = self.threads.dirty.lock();
+            if self.conn.is_autocommit() {
+                std::mem::take(&mut *dirty)
+            } else {
+                dirty.clone()
+            }
+        };
+        *cached = Some(match cached.take() {
+            Some(old) if old.version == version && !dirty.full_reload => {
+                old.apply(&self.conn, dirty.rowids.into_iter().collect())?
+            }
+            _ => CachedThreads::load(&self.conn, version)?,
+        });
+        Ok(())
     }
 
     pub fn startup_snapshot(&self) -> Result<Value> {
         let mut watch = Stopwatch::start("startup snapshot");
-        let items = rows(
+        let mut items = rows(
             &self.conn,
             "SELECT json_set(body,'$.seq',seq) FROM (
                 SELECT body,seq FROM items WHERE json_extract(body,'$.kind')='system' AND json_extract(body,'$.state')!='resolved'
@@ -3037,8 +3376,9 @@ impl Store {
             ) ORDER BY seq",
             [],
         )?;
+        self.live_running.resolve(None, &mut items);
         watch.lap("open items");
-        let threads = self.views(&self.threads()?)?;
+        let threads = self.with_threads(|threads| self.views(threads))??;
         watch.lap("threads");
         let queued = self.queued(None)?;
         watch.lap("queued");
@@ -3328,6 +3668,7 @@ impl Store {
         } else {
             None
         };
+        self.live_running.resolve(Some(id), &mut items);
         let unread = if is_latest_page {
             self.pending_answers(id)?
         } else {
@@ -3403,6 +3744,7 @@ impl Store {
             "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 AND seq>=?2 AND seq<=?3 ORDER BY seq",
             params![id, from, through],
         )?);
+        self.live_running.resolve(Some(id), &mut items);
         for item in &mut items {
             with_needs(&self.conn, id, item)?;
         }
@@ -3422,6 +3764,7 @@ impl Store {
         if items.is_empty() {
             items = inherited_items(&self.conn, id, i64::MIN, i64::MAX, &[item])?;
         }
+        self.live_running.resolve(Some(id), &mut items);
         for item in &mut items {
             with_needs(&self.conn, id, item)?;
         }
@@ -3588,7 +3931,7 @@ impl Store {
                             Some("function_call_output") => {
                                 let out = body["item"]["output"].as_str().unwrap_or_default();
                                 if out != river_pilot_harness::compaction::NOT_YET_AVAILABLE
-                                    && out != river_pilot_harness::context::RUNNING_PLACEHOLDER
+                                    && !river_pilot_harness::context::is_running_placeholder(out)
                                 {
                                     tool_completed.insert(call_id.to_owned());
                                 }
@@ -4262,6 +4605,7 @@ impl Store {
                 ORDER BY items.seq",
             params![id, after_seq, serde_json::to_string(refresh)?, changed_after],
         )?);
+        self.live_running.resolve(Some(id), &mut items);
         let up_to: Option<i64> = self
             .conn
             .query_row("SELECT max(seq) FROM events", [], |row| row.get(0))
@@ -4336,13 +4680,21 @@ impl Store {
             )?;
             let mut found = statement.query(params![id, after_seq])?;
             while let Some(row) = found.next()? {
-                let item: String = row.get(0)?;
-                if !items.is_empty() && bytes + item.len() > limit {
+                let raw: String = row.get(0)?;
+                let mut item = serde_json::from_str::<Value>(&raw)?;
+                self.live_running
+                    .resolve(Some(id), std::slice::from_mut(&mut item));
+                let item_len = if item["state"] == "running" {
+                    item.to_string().len()
+                } else {
+                    raw.len()
+                };
+                if !items.is_empty() && bytes + item_len > limit {
                     more = true;
                     break;
                 }
-                bytes += item.len();
-                items.push(serde_json::from_str::<Value>(&item)?);
+                bytes += item_len;
+                items.push(item);
             }
         }
         Ok(json!({
@@ -4476,7 +4828,8 @@ impl Store {
     /// A transcript item's recorded body, or `None` when the thread has
     /// no item with that ID.
     pub fn item(&self, id: &str, item: &str) -> Result<Option<Value>> {
-        self.conn
+        let mut found = self
+            .conn
             .query_row(
                 "SELECT body FROM items WHERE thread_id=?1 AND id=?2",
                 params![id, item],
@@ -4484,7 +4837,12 @@ impl Store {
             )
             .optional()?
             .map(|body| serde_json::from_str(&body).context("decoding transcript item"))
-            .transpose()
+            .transpose()?;
+        if let Some(ref mut value) = found {
+            self.live_running
+                .resolve(Some(id), std::slice::from_mut(value));
+        }
+        Ok(found)
     }
 
     /// The `rev` stored with `item`, if it has one.
@@ -4539,6 +4897,7 @@ impl Store {
             context_window: None,
             instructions: String::new(),
             instructions_file: None,
+            standing_orders: String::new(),
             scratchpad: String::new(),
             scratchpad_revision: 0,
             rev: 0,
@@ -4574,6 +4933,7 @@ impl Store {
             forked_from: None,
             delegation: None,
             peer_only: false,
+            background_turn: false,
             request_id: None,
             retire_on_idle: false,
             sleep: None,
@@ -4582,6 +4942,7 @@ impl Store {
             publication: None,
             published: None,
             delegate: false,
+            code_mode: false,
             flags: std::collections::BTreeSet::new(),
             allowed: Vec::new(),
             persistent: None,
@@ -4740,7 +5101,7 @@ impl Store {
         let needs_snapshot = self.needs_outbox.borrow().clone();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(self)));
         let rollback = move |this: &mut Self| {
-            this.threads.writes.fetch_add(1, Ordering::Relaxed);
+            this.threads.invalidate_all();
             this.watch_outbox.truncate(queued);
             if let Some(outbox) = &mut this.settled_outbox {
                 outbox.truncate(settled);
@@ -4865,6 +5226,7 @@ impl Store {
         thread.delegation = None;
         thread.instructions.clear();
         thread.instructions_file = None;
+        thread.standing_orders.clear();
         thread.draft.clear();
         thread.document.clear();
         thread.scratchpad.clear();
@@ -4992,8 +5354,11 @@ impl Store {
 
     /// Saves text instructions, or with `file` points the thread at an
     /// instructions file and saves its contents as the text; an empty `file`
-    /// returns it to text instructions. `previous` and `previous_file` must
-    /// match the saved text and file.
+    /// returns it to text instructions, with the standing orders appended.
+    /// While a file is set and `file` is not given, `instructions` replaces
+    /// the standing orders kept beside it and `previous` is their saved
+    /// text. Otherwise `previous` is the saved instructions. `previous_file`
+    /// must match the saved file.
     pub fn update_instructions(
         &mut self,
         id: &str,
@@ -5003,7 +5368,13 @@ impl Store {
         file: Option<&str>,
     ) -> Result<Thread> {
         let thread = self.thread(id)?;
-        if thread.instructions != previous
+        let orders = thread.instructions_file.is_some() && file.is_none();
+        let saved = if orders {
+            &thread.standing_orders
+        } else {
+            &thread.instructions
+        };
+        if saved != previous
             || thread.instructions_file.as_deref() != previous_file.filter(|file| !file.is_empty())
         {
             bail!(
@@ -5012,24 +5383,26 @@ impl Store {
         }
         let mut patch = json!({"id": id});
         match file.map(str::trim) {
-            Some("") => patch["instructionsFile"] = Value::Null,
+            Some("") => {
+                patch["instructionsFile"] = Value::Null;
+                patch["instructions"] = json!(crate::instructions::composed(
+                    instructions.unwrap_or(&thread.instructions),
+                    &thread.standing_orders,
+                ));
+                patch["standingOrders"] = json!("");
+            }
             Some(file) => {
                 patch["instructions"] = json!(crate::instructions::read(&thread, file)?);
                 patch["instructionsFile"] = json!(file);
             }
             None => {
-                if let Some(file) = &thread.instructions_file {
-                    bail!(
-                        "This thread's instructions come from the file {file}. Edit that file, or pass file: \"\" to return to text instructions"
-                    );
-                }
-                if instructions.is_none() {
-                    bail!("instructions must be a string");
-                }
+                let instructions = instructions.context("instructions must be a string")?;
+                patch[if orders {
+                    "standingOrders"
+                } else {
+                    "instructions"
+                }] = json!(instructions);
             }
-        }
-        if let Some(instructions) = instructions.filter(|_| file.is_none_or(str::is_empty)) {
-            patch["instructions"] = json!(instructions);
         }
         self.patch(patch)
     }
@@ -5046,6 +5419,26 @@ impl Store {
         let mut thread = self.thread(id)?;
         if thread.instructions_file.as_deref() != Some(file) || thread.instructions == text {
             return Ok(None);
+        }
+        let warp_orders = thread
+            .warp
+            .as_deref()
+            .and_then(|wid| self.warp(wid).ok())
+            .map(|w| w.standing_orders_str().to_owned())
+            .unwrap_or_default();
+        if !warp_orders.trim().is_empty() || !thread.standing_orders.trim().is_empty() {
+            let effective = crate::instructions::composed_with_warp(
+                text,
+                &warp_orders,
+                &thread.standing_orders,
+            )
+            .len();
+            if effective > crate::instructions::MAX_BYTES {
+                bail!(
+                    "Instructions file {file:?} plus standing orders is {effective} bytes; the limit is {} bytes. Trim the file or standing orders before continuing",
+                    crate::instructions::MAX_BYTES
+                );
+            }
         }
         thread.instructions = text.to_owned();
         self.save_thread(&thread)?;
@@ -5103,12 +5496,14 @@ impl Store {
                 "untitled",
                 "instructions",
                 "instructionsFile",
+                "standingOrders",
                 "placement",
                 "hold",
                 "draft",
                 "document",
                 "scroll",
                 "scrollAnchor",
+                "codeMode",
             ]
             .contains(&key.as_str())
             {
@@ -5123,6 +5518,45 @@ impl Store {
         }
         if thread.title.trim().is_empty() {
             bail!("Thread title must not be empty");
+        }
+        if patch.get("instructions").is_some()
+            && thread.instructions.len() > crate::instructions::MAX_BYTES
+        {
+            bail!(
+                "Thread instructions are {} bytes; the limit is {} bytes. Trim them before saving",
+                thread.instructions.len(),
+                crate::instructions::MAX_BYTES
+            );
+        }
+        if patch.get("instructions").is_some()
+            || patch.get("standingOrders").is_some()
+            || patch.get("warp").is_some()
+        {
+            let warp_orders = thread
+                .warp
+                .as_deref()
+                .and_then(|wid| self.warp(wid).ok())
+                .map(|w| w.standing_orders_str().to_owned())
+                .unwrap_or_default();
+            let thread_orders = if thread.instructions_file.is_some() {
+                thread.standing_orders.as_str()
+            } else {
+                ""
+            };
+            let effective = crate::instructions::composed_with_warp(
+                &thread.instructions,
+                &warp_orders,
+                thread_orders,
+            )
+            .len();
+            if effective > crate::instructions::MAX_BYTES
+                && (!warp_orders.trim().is_empty() || !thread_orders.trim().is_empty())
+            {
+                bail!(
+                    "Effective thread instructions (including standing orders) are {effective} bytes; the limit is {} bytes. Trim them before saving",
+                    crate::instructions::MAX_BYTES
+                );
+            }
         }
         crate::delegation::keeps_pin(&old, thread.placement, old.warp.as_deref())?;
         if patch.get("placement").is_some() {
@@ -5208,6 +5642,42 @@ impl Store {
         for (child, &moves) in children.iter().zip(&child_moves) {
             if moves {
                 crate::delegation::keeps_pin(child, thread.placement, child.warp.as_deref())?;
+            }
+        }
+        if old.placement == Placement::Retired && thread.placement != Placement::Retired {
+            let mut reactivating: Vec<&Thread> = vec![&thread];
+            for (child, &moves) in children.iter().zip(&child_moves) {
+                if moves && child.placement == Placement::Retired {
+                    reactivating.push(child);
+                }
+            }
+            for member in reactivating {
+                let warp_orders = member
+                    .warp
+                    .as_deref()
+                    .and_then(|wid| self.warp(wid).ok())
+                    .map(|w| w.standing_orders_str().to_owned())
+                    .unwrap_or_default();
+                let thread_orders = if member.instructions_file.is_some() {
+                    member.standing_orders.as_str()
+                } else {
+                    ""
+                };
+                if !warp_orders.trim().is_empty() || !thread_orders.trim().is_empty() {
+                    let effective = crate::instructions::composed_with_warp(
+                        &member.instructions,
+                        &warp_orders,
+                        thread_orders,
+                    )
+                    .len();
+                    if effective > crate::instructions::MAX_BYTES {
+                        bail!(
+                            "Restoring thread {} would push effective instructions (including standing orders) to {effective} bytes (limit {} bytes). Trim instructions or standing orders first",
+                            member.id,
+                            crate::instructions::MAX_BYTES
+                        );
+                    }
+                }
             }
         }
         let mut rebase_retired: Vec<String> = Vec::new();
@@ -5312,7 +5782,14 @@ impl Store {
                     crate::placement_undo::invalidate_conn(tx, &child.id)?;
                 }
             }
-            for key in ["title", "hold", "model", "instructions", "instructionsFile"] {
+            for key in [
+                "title",
+                "hold",
+                "model",
+                "instructions",
+                "instructionsFile",
+                "standingOrders",
+            ] {
                 if let Some(new) = patch.get(key) {
                     let before = serde_json::to_value(&old)?;
                     if before[key] != *new {
@@ -5327,11 +5804,15 @@ impl Store {
                     }
                 }
             }
-            sync_flag_schema_version_for_change(
-                tx,
-                !old.flags.is_empty(),
-                !thread.flags.is_empty(),
-            )?;
+            if old.standing_orders != thread.standing_orders {
+                sync_flag_schema_version_conn(tx)?;
+            } else {
+                sync_flag_schema_version_for_change(
+                    tx,
+                    !old.flags.is_empty(),
+                    !thread.flags.is_empty(),
+                )?;
+            }
             Ok(())
         })?;
         record_flagged_thread(&self.host, &thread.id, &thread.flags);
@@ -5480,6 +5961,7 @@ impl Store {
                     && [
                         &thread.draft,
                         &thread.instructions,
+                        &thread.standing_orders,
                         &thread.scratchpad,
                         &thread.hold,
                         &thread.document,
@@ -5674,6 +6156,36 @@ impl Store {
             authorize_warp_write(st, gate, WTarget::Move(id), wid)?;
             #[cfg(test)]
             crate::team_sharing::rpcs::test_hook("after_authorize_warp_write", id);
+            if let Some(target_wid) = wid
+                && let Ok(target_warp) = st.warp(target_wid)
+                && !target_warp.standing_orders_str().is_empty()
+            {
+                let warp_orders = target_warp.standing_orders_str();
+                for m in all
+                    .iter()
+                    .filter(|m| fam.contains(&m.id) && m.placement != Placement::Retired)
+                {
+                    let thread_orders = if m.instructions_file.is_some() {
+                        m.standing_orders.as_str()
+                    } else {
+                        ""
+                    };
+                    let effective = crate::instructions::composed_with_warp(
+                        &m.instructions,
+                        warp_orders,
+                        thread_orders,
+                    )
+                    .len();
+                    if effective > crate::instructions::MAX_BYTES {
+                        bail!(
+                            "Assigning thread {} to warp {:?} would push effective instructions to {effective} bytes (limit {} bytes). Trim instructions or standing orders first",
+                            m.id,
+                            target_warp.name,
+                            crate::instructions::MAX_BYTES
+                        );
+                    }
+                }
+            }
             for m in all.iter_mut().filter(|m| fam.contains(&m.id)) {
                 m.warp = wid.map(str::to_owned);
             }
@@ -6204,6 +6716,11 @@ impl Store {
         if completion.is_some() {
             thread.raise_unread();
         }
+        if turn_ended {
+            // Until the session takes input from the user, what the thread
+            // says next is background (`folds_reply`).
+            thread.background_turn = true;
+        }
         if event["kind"] == "retry" {
             thread.retry = serde_json::from_value(event["retry"].clone())?;
         }
@@ -6400,6 +6917,10 @@ impl Store {
         if event["kind"] == "reply"
             && let (Some(input_id), Some(item_id)) =
                 (event["inputId"].as_str(), event["itemId"].as_str())
+            // A folded reply (`folds_reply`) is background work, never the
+            // reply to the user's request; one to a thread caller still goes
+            // back to it as the request's result.
+            && !(event["folded"] == true && event["to"].is_null())
         {
             let current = conn.execute(
                 "UPDATE requests SET body=json_set(body,'$.completionReplyId',?4) WHERE id=?1 AND thread_id=?2 AND json_extract(body,'$.state')='active' AND json_extract(body,'$.inputId')=?3",
@@ -6508,7 +7029,16 @@ impl Store {
                 )
                 .optional()?;
             if let Some(queued) = queued {
-                let message = serde_json::from_str(&queued)?;
+                let message: crate::queue::QueuedMessage = serde_json::from_str(&queued)?;
+                // A row from before messages had a type counts as the
+                // user's: it never folds what follows.
+                if message
+                    .message
+                    .as_ref()
+                    .is_none_or(crate::message::Message::foreground)
+                {
+                    thread.background_turn = false;
+                }
                 let item = crate::action::user_item(&message, at.clone());
                 let user = json!({"kind":"item","threadId":id,"item":item}).to_string();
                 conn.execute(
@@ -7377,7 +7907,8 @@ pub(crate) fn ensure_flag_schema_version_conn(
         .max(crate::artifact_shares::fence(conn)?)
         .max(crate::team_sharing::external_caller_fence(conn)?)
         .max(crate::placement_undo::fence(conn)?)
-        .max(crate::fork::inheritance_fence(conn)?);
+        .max(crate::fork::inheritance_fence(conn)?)
+        .max(crate::instructions::standing_orders_fence(conn)?);
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if current != target {
         #[cfg(test)]
@@ -7564,6 +8095,17 @@ pub(crate) fn sync_flag_schema_version_conn(conn: &rusqlite::Connection) -> Resu
         2
     };
     ensure_flag_schema_version_conn(conn, target)
+}
+
+pub(crate) fn fence_warp_orders_conn(conn: &rusqlite::Connection) -> Result<()> {
+    atomically_conn(conn, "fence_warp_orders", |conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO maintenance(task, through, done) VALUES('warp_orders_fenced', 0, 1)",
+            [],
+        )?;
+        sync_flag_schema_version_conn(conn)?;
+        Ok(())
+    })
 }
 
 /// A UUID derived from `key` by digest: the same key, the same id, in the

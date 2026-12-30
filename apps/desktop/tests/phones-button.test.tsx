@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { listen } from '@tauri-apps/api/event';
 import { act as action, backend } from '../src/api';
-import { phonesConnections, phonesStatus } from '../src/lab/fixtures/phones';
+import { hostedStatus, phonesConnections, phonesStatus } from '../src/lab/fixtures/phones';
 import { openWebUrl } from '../src/openLink';
 import { PhonesButton } from '../src/PhonesButton';
 import type { ConnectionsConfig, PhoneStatus, ProviderPreset } from '../src/types';
@@ -60,11 +60,17 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
-const show = (connections: ConnectionsConfig | null, moving?: string, movingOn?: boolean) =>
+const show = (
+  connections: ConnectionsConfig | null,
+  moving?: string,
+  movingOn?: boolean,
+  hostedRelays?: boolean,
+) =>
   act(async () =>
     root.render(
       <PhonesButton
         connections={connections}
+        hostedRelays={hostedRelays}
         moving={moving}
         movingOn={movingOn}
         iosApp={iosApp}
@@ -118,6 +124,23 @@ it('says what phones are for while none is paired, with Pair a phone the one thi
     patch: { connections: { phones: true } },
   });
   expect(document.querySelector('.phone-pairing')!.textContent).toContain('Making a code…');
+});
+
+it('goes by River Pilot’s relays where they are chosen, and by the public ones in a build without them', async () => {
+  const publicly = 'n0.computer’s public relays';
+  const { hosted } = hostedStatus;
+  status = { ...offStatus, hosted };
+  await show(off, undefined, undefined, true);
+  await click(button());
+  expect(popover()!.textContent).toContain('Traffic is encrypted end to end.');
+  expect(popover()!.textContent).not.toContain(publicly);
+  await act(async () => emitPhones!({ ...status, hosted: null }));
+  expect(popover()!.textContent).toContain(publicly);
+  // On, and in use: there is nothing left to apply.
+  await act(async () => emitPhones!(hostedStatus));
+  await show(phonesConnections, undefined, undefined, true);
+  expect(popover()!.textContent).not.toContain('Applying…');
+  expect(named('Pair a phone').disabled).toBe(false);
 });
 
 it('pairs from the popover: a click in the dialog keeps both, and Escape closes the dialog first', async () => {

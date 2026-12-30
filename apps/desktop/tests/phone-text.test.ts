@@ -5,13 +5,14 @@ import {
   describe as statusLine,
   deviceType,
   lastActive,
+  lookupInEffect,
   parseRelays,
   portMapped,
   relayHost,
 } from '../src/phoneText';
 import { phonesFlow } from '../src/PrivacySettings';
 import { spaced } from '../src/PhonePairing';
-import type { ConnectionsConfig, PhoneEndpoint, PhoneStatus } from '../src/types';
+import type { ConnectionsConfig, PhoneEndpoint, PhoneStatus, ShownConnections } from '../src/types';
 
 const on: ConnectionsConfig = { phones: true, relays: 'public', listen: 'all', port: 41641 };
 const relay = 'https://relay-b.example./';
@@ -103,6 +104,36 @@ it('takes a setting as applied only once the daemon runs with it', () => {
   // No file yet: only "off" is applied.
   expect(applied({ ...on, phones: false }, null)).toBe(true);
   expect(applied(on, null)).toBe(false);
+});
+
+it('takes lookup as public with any of River Pilot’s relays, unless one is set', () => {
+  const relays = ['https://one.example/', 'https://two.example/'];
+  const hosted = { relays, chosen: true, without: null };
+  const lookup = (relays: ShownConnections['relays'], set?: string) =>
+    lookupInEffect({ ...on, relays, lookup: set }, hosted);
+  expect(lookup('hosted')).toBe('public');
+  expect(lookup(['https://one.example'])).toBe('public');
+  expect(lookup(['https://relay.example.com/', 'https://two.example/'])).toBe('public');
+  expect(lookup(['https://relay.example.com/'])).toBe('none');
+  expect(lookup('none')).toBe('none');
+  expect(lookup('hosted', 'none')).toBe('none');
+  expect(lookup('none', 'public')).toBe('public');
+  // A build that offers none, or an older daemon: they are the user's own.
+  expect(lookupInEffect({ ...on, relays }, null)).toBe('none');
+  expect(lookupInEffect({ ...on, relays })).toBe('none');
+  // So a lookup set to what it was by itself changes nothing.
+  const automatic = { ...on, relays: 'hosted' as const };
+  expect(applied({ ...automatic, lookup: 'public' }, on, hosted)).toBe(true);
+  expect(applied({ ...automatic, lookup: 'none' }, on, hosted)).toBe(false);
+});
+
+it('tells River Pilot’s relays from the public ones they are saved as', () => {
+  const hosted = { relays: ['https://one.example/'], chosen: true, without: null };
+  const theirs = { ...on, relays: 'hosted' as const };
+  expect(applied(theirs, on, hosted)).toBe(true);
+  expect(applied(on, on, hosted)).toBe(false);
+  expect(applied(theirs, on, { ...hosted, chosen: false })).toBe(false);
+  expect(applied(on, on, { ...hosted, chosen: false })).toBe(true);
 });
 
 it('says whether phones can reach this computer, from where, or why not', () => {

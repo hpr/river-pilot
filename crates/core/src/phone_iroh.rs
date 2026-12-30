@@ -73,6 +73,25 @@ pub struct Reach {
     pub fallback: Option<WssDetails>,
 }
 
+impl Reach {
+    /// Whether it names no way to reach the computer over Iroh: a lookup only
+    /// says which relay it is on. An app keeps what it is told, and could not
+    /// dial this computer again once it is started anew, so a phone is never
+    /// told this.
+    pub(crate) fn names_nothing(&self) -> bool {
+        self.relays.is_empty() && self.addrs.is_empty()
+    }
+
+    /// What a connected phone is told of it, if anything.
+    pub(crate) fn to_tell(&self) -> Option<DaemonControl> {
+        (!self.names_nothing()).then(|| DaemonControl::Settings {
+            relays: self.relays.clone(),
+            lookup: self.lookup.clone(),
+            addrs: self.addrs.clone(),
+        })
+    }
+}
+
 /// The path changes the next welcomed session follows, in place of its
 /// connection's, for a test to move a session between paths.
 #[cfg(test)]
@@ -610,6 +629,12 @@ impl PhoneProtocol {
                 }
             }
         };
+        // An endpoint learns its own addresses a moment after it starts. Without
+        // a relay there is nothing to tell a phone before that: it tries again.
+        let reach = self.reach.borrow().clone();
+        if reach.names_nothing() {
+            return connection.refuse(Close::new(CloseCode::RETRY, "retry"));
+        }
         let welcomed = match connection.welcome(phone.id.clone()) {
             Ok(welcomed) => welcomed,
             Err(_) => return,
@@ -624,6 +649,9 @@ impl PhoneProtocol {
         }
         let generation = phone.generation().to_owned();
         let sender = SessionSender::new(send);
+        // Held until the welcome is out: what every phone is told meanwhile
+        // must not come before it.
+        let mut stream = sender.send.clone().lock_owned().await;
         self.lines.join(&phone.id, &generation, &welcomed, &sender);
         let listed = Listed {
             lines: self.lines.clone(),
@@ -656,7 +684,8 @@ impl PhoneProtocol {
             crate::phones::changed(&self.core);
             return;
         }
-        let reach = self.reach.borrow().clone();
+        let now = self.reach.borrow().clone();
+        let reach = if now.names_nothing() { reach } else { now };
         // What the welcome tells: a change after it is pushed, however soon.
         let told = (
             reach.relays.clone(),
@@ -673,14 +702,23 @@ impl PhoneProtocol {
             fallback: reach.fallback.map(Box::new),
             transport_known,
         };
-        if tokio::time::timeout(crate::phone_server::SEND_TIMEOUT, sender.control(&welcome))
-            .await
-            .map_or(true, |res| res.is_err())
+        if tokio::time::timeout(
+            crate::phone_server::SEND_TIMEOUT,
+            send_control(&mut stream, &welcome),
+        )
+        .await
+        .map_or(true, |res| res.is_err())
         {
+            // Before the stream is free: half a welcome may be on it.
+            welcomed.close(&Close::new(
+                CloseCode::RESYNC,
+                "the phone stopped taking frames",
+            ));
             drop(listed);
             crate::phones::changed(&self.core);
             return;
         }
+        drop(stream);
         self.record_open(&phone.id, &generation, &welcomed, device_info)
             .await;
         let session = PhoneSession {
@@ -821,16 +859,14 @@ impl PhoneProtocol {
                         return;
                     }
                     let now = reach.borrow_and_update().clone();
+                    let Some(settings) = now.to_tell() else {
+                        continue;
+                    };
                     let current = (now.relays, now.lookup, now.addrs);
                     if current == told {
                         continue;
                     }
-                    told = current.clone();
-                    let settings = DaemonControl::Settings {
-                        relays: current.0,
-                        lookup: current.1,
-                        addrs: current.2,
-                    };
+                    told = current;
                     // Within the time a phone may take to take a frame,
                     // as every other write to it: one that does not is
                     // closed, and comes back to the settings it missed.
@@ -1036,6 +1072,11 @@ async fn send_control(send: &mut SendStream, control: &DaemonControl) -> Result<
         .context("sending a control message")
 }
 
+/// How long a phone may take over the last thing it is told. Whoever changed
+/// the settings expects the endpoint back within ten seconds, so a phone that
+/// does not answer must not use them up.
+pub(crate) const LAST_FRAME: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The sending half of a phone's stream, shared by its session and the
 /// replies the protocol sends itself.
 #[derive(Clone)]
@@ -1070,30 +1111,24 @@ impl SessionSender {
 
     /// Sends `control` as the stream's last frame, then closes `connection`
     /// with `close` once the phone has acknowledged all of it: a close sent
-    /// sooner would drop what is not yet delivered. The write gets the time
-    /// a phone may take to take a frame (`phone_server::SEND_TIMEOUT`); the
-    /// wait for the acknowledgement ends with the connection itself, and has
-    /// no timer of its own. The stream stays locked to the close, so no
-    /// other frame finds it finished and ends the session another way.
+    /// sooner would drop what is not yet delivered. After [`LAST_FRAME`] it is
+    /// closed all the same. The stream stays locked to the close, so no other
+    /// frame finds it finished and ends the session another way.
     async fn last(&self, control: &DaemonControl, connection: &Welcomed, close: &Close) {
-        // The wait for the stream counts too: a write another task holds it
-        // for is bounded only by the phone.
-        let written = tokio::time::timeout(crate::phone_server::SEND_TIMEOUT, async {
-            let mut send = self.send.lock().await;
-            let written = send_control(&mut send, control).await;
-            (send, written)
-        })
-        .await;
-        if let Ok((mut send, Ok(()))) = written
-            && send.finish().is_ok()
-        {
-            let quic = connection.connection();
+        let mut stream = None;
+        let _ = tokio::time::timeout(LAST_FRAME, async {
+            let send = stream.insert(self.send.lock().await);
+            send_control(send, control).await?;
+            send.finish()?;
             tokio::select! {
                 _ = send.stopped() => {}
-                _ = quic.closed() => {}
+                _ = connection.connection().closed() => {}
             }
-        }
+            anyhow::Ok(())
+        })
+        .await;
         connection.close(close);
+        drop(stream);
     }
 }
 

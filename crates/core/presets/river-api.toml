@@ -5,7 +5,7 @@
 # catalog billed per token from your River API balance.
 id = "river-api"
 name = "River API"
-description = "Pay-as-you-go River API token balance with personal or team wallets, private zero-data-retention inference, and the full River model catalog."
+description = "River API's pay-as-you-go token balance with personal or team wallets, private zero-data-retention inference, and the full River model catalog."
 connect = "sign-in"
 signIn = "river-api"
 order = 6

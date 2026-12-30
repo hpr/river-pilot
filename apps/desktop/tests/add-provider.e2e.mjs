@@ -31,16 +31,20 @@ const sheet = () => $('dialog.add-provider');
 // Keys go to this window's focused element, not through the display, which
 // a spec running beside this one shares (`browser.keys` would reach its
 // window when it has the focus).
-async function press(key) {
-  await browser.execute((key) => {
-    const target = document.activeElement ?? document.body;
-    target.dispatchEvent(
-      new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
-    );
-  }, key);
+async function press(key, init = {}) {
+  await browser.execute(
+    (key, init) => {
+      const target = document.activeElement ?? document.body;
+      target.dispatchEvent(
+        new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }),
+      );
+    },
+    key,
+    init,
+  );
 }
 
-async function addCustom(baseUrl) {
+async function typeCustom(baseUrl) {
   await $('button=Add provider').click();
   await sheet().waitForDisplayed();
   const search = sheet().$('[aria-label="Search providers"]');
@@ -55,6 +59,11 @@ async function addCustom(baseUrl) {
   const url = sheet().$('[aria-label="Provider base URL"]');
   await url.waitForDisplayed();
   await url.setValue(baseUrl);
+  return url;
+}
+
+async function addCustom(baseUrl) {
+  await typeCustom(baseUrl);
   await sheet().$('button[type="submit"]').click();
 }
 
@@ -62,11 +71,10 @@ describe('Add provider', () => {
   it('checks a server by listing its models, adds it at once, and removes it', async () => {
     await openProviders();
     // The fixture's own providers say how they stand.
-    await browser.waitUntil(async () =>
-      /^Connected · \d+ models?$/.test(
-        await $('[data-provider="openai"] .provider-status').getText(),
-      ),
+    await browser.waitUntil(
+      async () => (await $('[data-provider="openai"] .provider-status').getText()) === 'Connected',
     );
+    assert.match(await $('[data-provider="openai"] .provider-count').getText(), /^\d+ models?$/);
     const before = await providers();
     // The fixture server again, under another name for its host.
     const baseUrl = process.env.RIVER_PILOT_TEST_MODEL_URL.replace('127.0.0.1', 'localhost');
@@ -91,13 +99,14 @@ describe('Add provider', () => {
     // The row counts its models as the sheet did: one rule for both.
     await browser.waitUntil(
       async () =>
-        (await row.$('.provider-status').getText()) ===
-        `Connected · ${checked} ${checked === '1' ? 'model' : 'models'}`,
+        (await row.$('.provider-status').getText()) === 'Connected' &&
+        (await row.$('.provider-count').getText()) ===
+          `${checked} ${checked === '1' ? 'model' : 'models'}`,
       { timeoutMsg: `the row does not say the ${checked} models the sheet said` },
     );
-    // No thread uses it: Remove takes it away without asking.
-    await row.$('.provider-options summary').click();
-    await row.$(`[aria-label="Remove ${added.id}"]`).click();
+    // No thread uses it: Remove, on its page, takes it away without asking.
+    await row.$('.provider-summary').click();
+    await $(`.provider-page [aria-label="Remove ${added.id}"]`).click();
     await browser.waitUntil(async () =>
       (await providers()).every((provider) => provider.id !== added.id),
     );
@@ -113,6 +122,7 @@ describe('Add provider', () => {
     await first.click();
     const key = sheet().$('[aria-label="API key"]');
     await key.waitForDisplayed();
+    assert.equal(await sheet().$('h2').getText(), 'OpenRouter');
     assert.equal(await key.getAttribute('type'), 'password');
     assert.equal(
       await sheet().$('a.add-provider-link').getAttribute('href'),
@@ -131,7 +141,8 @@ describe('Add provider', () => {
     const fixture = process.env.RIVER_PILOT_TEST_MODEL_URL;
     await url.setValue(fixture);
     assert.equal(await url.getValue(), fixture);
-    await key.setValue('fixture-key');
+    // Switching away from the environment remounts the password field.
+    await sheet().$('input[aria-label="API key"]').setValue('fixture-key');
     await sheet().$('button[type="submit"]').click();
     await sheet().$('.add-provider-done').waitForDisplayed();
     const added = (await providers()).find((p) => p.preset === 'openrouter');
@@ -139,10 +150,12 @@ describe('Add provider', () => {
     assert.equal(added.api, 'chat');
     assert.match(added.credential, /^session:key-/);
     assert.ok(!JSON.stringify(added).includes('fixture-key'));
-    await sheet().$('button=Done').click();
+    await sheet().$('button=Add another').click();
+    await sheet().$('[aria-label="Search providers"]').waitForDisplayed();
+    await sheet().$('[aria-label="Close"]').click();
     await sheet().waitForExist({ reverse: true });
-    await $(`[data-provider="${added.id}"] .provider-options summary`).click();
-    await $(`[aria-label="Remove ${added.id}"]`).click();
+    await $(`[data-provider="${added.id}"] .provider-summary`).click();
+    await $(`.provider-page [aria-label="Remove ${added.id}"]`).click();
     await browser.waitUntil(async () => (await providers()).every((p) => p.id !== added.id));
   });
 
@@ -156,6 +169,11 @@ describe('Add provider', () => {
     assert.equal(
       await alert.getText(),
       'Couldn’t reach 127.0.0.1:9. Check the address and your connection.',
+    );
+    // The check says where it stopped: the server was never reached.
+    assert.equal(
+      await sheet().$('.add-provider-steps [data-step="reach"]').getAttribute('data-state'),
+      'failed',
     );
     assert.deepEqual(await providers(), before);
     await sheet().$('button=Save anyway').click();
@@ -171,5 +189,22 @@ describe('Add provider', () => {
       (provider) => provider.baseUrl === 'http://127.0.0.1:9/v1',
     );
     await $(`[data-provider="${saved.id}"]`).waitForDisplayed();
+  });
+
+  it('leaves the Escape that drops a half-typed word to the input method', async () => {
+    await $('.settings-window').waitForDisplayed();
+    const address = 'http://127.0.0.1:9/v1';
+    const url = await typeCustom(address);
+    // Chromium marks the press as composing; WebKit only gives it key code 229.
+    for (const init of [{ isComposing: true }, { keyCode: 229 }]) {
+      await press('Escape', init);
+      assert.ok(await $('.settings-window').isDisplayed(), 'Settings is still open');
+      assert.ok(await url.isDisplayed(), 'the form is still open');
+      assert.equal(await url.getValue(), address);
+    }
+    // The next press is the sheet's: back to its list.
+    await press('Escape');
+    await url.waitForExist({ reverse: true });
+    assert.ok(await sheet().isDisplayed());
   });
 });

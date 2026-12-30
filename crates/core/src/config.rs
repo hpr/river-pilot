@@ -98,6 +98,12 @@ pub struct Config {
     /// reads both.
     #[serde(skip_deserializing)]
     pub sidebar_tabs: SidebarTabs,
+    /// Whether persistent threads' replies to events fold into their turn's
+    /// work, from `background-replies.toml`: its own file, so builds that
+    /// reject unknown keys in `config.toml` still read the rest after a
+    /// rollback.
+    #[serde(skip_deserializing)]
+    pub background_replies: BackgroundReplies,
     /// Where a web link the user opens goes, from `web-links.toml`: its own
     /// file, so builds that reject unknown keys in `config.toml` still read
     /// the rest after a rollback.
@@ -176,6 +182,11 @@ pub struct Config {
     /// with `connections`, in the same config event.
     #[serde(skip_deserializing)]
     pub phones_moved: bool,
+    /// Whether the build's own relays are chosen ([`HOSTED_RELAYS`]). Then
+    /// `connections` says public relays, and [`crate::relay_access::read`] what
+    /// that means here. Sent to clients, never in `config.toml`.
+    #[serde(skip_deserializing)]
+    pub hosted_relays: bool,
     /// Live host setting from `send-after-turn.toml`, sent to clients but
     /// never read from or written into the strict, rollback-compatible
     /// `config.toml` schema.
@@ -244,6 +255,10 @@ pub struct Config {
     /// The catalog revision this snapshot was applied with. Never persisted.
     #[serde(skip)]
     pub key_generation: u64,
+    /// Custom provider IDs skipped due to missing, malformed, or mismatched
+    /// `origin` / `modelsOrigin` in `api-keys/provider-headers.toml`.
+    #[serde(skip)]
+    pub provider_headers_skipped: Vec<String>,
     /// Not the settings in use, but what they would be without an account
     /// (`crate::providers::Catalog::without`): what it lists is for its
     /// caller alone. Never persisted.
@@ -284,6 +299,11 @@ pub struct Config {
     pub pigeon_post: bool,
     /// Full-text search across threads (`crate::search`).
     pub search: Search,
+    /// Enable Code Mode (`exec` QuickJS subprocess + RISC top-level tool surface)
+    /// by default for newly created threads (`code-mode.toml`). Sent to clients,
+    /// never written into `config.toml`; older strict readers ignore the file.
+    #[serde(skip_deserializing)]
+    pub code_mode: bool,
 }
 
 /// What a message does to a model call that has committed nothing yet when it
@@ -1019,6 +1039,33 @@ impl ProviderOverflow {
     }
 }
 
+/// Opt-in default for Code Mode (`code-mode.toml`), kept beside `config.toml`
+/// so older strict `config.toml` readers remain rollback-compatible.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct CodeModeSetting {
+    code_mode: bool,
+}
+
+impl CodeModeSetting {
+    fn path(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("code-mode.toml")
+    }
+
+    fn load(config_path: &Path) -> Result<Self> {
+        load_side_file(&Self::path(config_path))
+    }
+
+    fn patch_code_mode(config_path: &Path, value: Value) -> Result<()> {
+        ensure!(value.is_boolean(), "codeMode must be a boolean");
+        patch_side_file::<Self>(
+            &Self::path(config_path),
+            serde_json::json!({ "codeMode": value }),
+            "code-mode",
+        )
+    }
+}
+
 /// Whether River Pilot checks for updates on its own (Settings → Privacy), from
 /// `updates.toml` beside `config.toml`. The window's update loop follows it
 /// from the config it is sent, and the installers' background checks follow
@@ -1271,6 +1318,24 @@ pub struct SidebarTabs {
 
 impl_side_file!(SidebarTabs, "sidebar-tabs.toml", "sidebar tabs");
 
+/// Persistent threads' replies to events, from `background-replies.toml`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct BackgroundReplies {
+    /// What a persistent thread writes in a turn that took no input from
+    /// the user (only peer events, other threads' requests and answers,
+    /// safety-net ticks and restart notices) is recorded as background work,
+    /// which every client folds into the turn's work (`Store::folds_reply`).
+    /// Off by default.
+    pub fold: bool,
+}
+
+impl_side_file!(
+    BackgroundReplies,
+    "background-replies.toml",
+    "background replies"
+);
+
 /// Where a web link the user opens goes, from `web-links.toml`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -1345,13 +1410,19 @@ fn patch_side_file<T: serde::de::DeserializeOwned + Serialize + Default>(
     patch: Value,
     what: &str,
 ) -> Result<()> {
+    write_side_file_or_remove(path, Some(&patched_side_file::<T>(path, patch, what)?))
+}
+
+/// The text of the side file at `path` with `patch` merged in.
+fn patched_side_file<T: serde::de::DeserializeOwned + Serialize + Default>(
+    path: &Path,
+    patch: Value,
+    what: &str,
+) -> Result<String> {
     let current = serde_json::to_value(load_side_file::<T>(path)?)?;
     let setting: T =
         from_config(merge(current, patch)).with_context(|| format!("{what} patch rejected"))?;
-    if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent)?;
-    }
-    replace_file(path, &toml::to_string_pretty(&setting)?)
+    Ok(toml::to_string_pretty(&setting)?)
 }
 
 /// Limits and endpoint for the `web_search` tool, from `web-search.toml`
@@ -1568,14 +1639,40 @@ pub(crate) fn migrate_connections(
     Ok(Some(phones))
 }
 
-/// Merges `patch` into `connections.toml`, for the phones' own code: the
-/// port the first start picked.
-pub(crate) fn patch_connections(config_path: &Path, patch: Value) -> Result<()> {
-    patch_side_file::<river_pilot_net::settings::Connections>(
-        &connections_path(config_path),
-        patch,
-        "connections",
-    )
+/// The line of `connections.toml` that says the build's own relays are chosen.
+/// A build that has none, or is from before them, reads public ones there and
+/// works. [`patch_connections`] writes it and [`hosted_relays`] reads it.
+///
+/// Every version writes that file whole from its settings, without comments. So
+/// if an older one changes the relays, and even back to public, the choice is
+/// gone. Never write that file with what keeps comments (`toml_edit`, say).
+pub(crate) const HOSTED_RELAYS: &str = r#"relays = "public" # River Pilot's own relays are chosen. Without this comment, the public ones are."#;
+
+fn hosted_relays(config_path: &Path) -> bool {
+    fs_err::read_to_string(connections_path(config_path))
+        .is_ok_and(|text| text.lines().any(|line| line == HOSTED_RELAYS))
+}
+
+/// Merges `patch` into `connections.toml`, and is all that writes it. `"hosted"`
+/// as its relays are the build's own.
+pub(crate) fn patch_connections(config_path: &Path, mut patch: Value) -> Result<()> {
+    let hosted = match patch.get_mut("relays") {
+        Some(relays) if relays == "hosted" => {
+            let offered = crate::relay_access::offered();
+            anyhow::ensure!(offered, "This build has no relays of its own");
+            *relays = "public".into();
+            true
+        }
+        Some(_) => false,
+        None => hosted_relays(config_path),
+    };
+    let path = connections_path(config_path);
+    let mut text =
+        patched_side_file::<river_pilot_net::settings::Connections>(&path, patch, "connections")?;
+    if hosted {
+        text = text.replace(r#"relays = "public""#, HOSTED_RELAYS);
+    }
+    write_side_file_or_remove(&path, Some(&text))
 }
 
 /// Writes `phones.toml` as a rollback fallback (`crate::phones::provision`)
@@ -1754,6 +1851,7 @@ impl Config {
         config.connections = None;
         config.phones_moving = None;
         config.phones_moved = false;
+        config.hosted_relays = false;
         config.keep_awake = false;
         config
     }
@@ -1767,6 +1865,7 @@ impl Default for Config {
             default_model: "claude-opus-5-5".to_owned(),
             default_model_explicit: false,
             key_generation: 0,
+            provider_headers_skipped: Vec::new(),
             supposed: false,
             default_effort: "high".to_owned(),
             default_workspace: String::new(),
@@ -1780,6 +1879,7 @@ impl Default for Config {
                 ("claude-haiku-4-5*", 200_000),
                 ("claude-opus-4-5*", 200_000),
                 ("claude-sonnet-4-5*", 200_000),
+                ("deepseek-ai/DeepSeek-V4.1-Flash-1214", 200_000),
                 ("gemini-3.8-flash", 1_000_000),
                 ("gemini-4-*", 1_000_000),
                 ("gemini-4-argon", 1_048_576),
@@ -1794,7 +1894,10 @@ impl Default for Config {
                 let mut context_windows = vec![window];
                 if model.starts_with("gpt-")
                     || (model.starts_with("claude-") && window < 1_000_000)
-                    || model == "moonshotai/Kimi-K3.1-Pro"
+                    || matches!(
+                        model,
+                        "deepseek-ai/DeepSeek-V4.1-Flash-1214" | "moonshotai/Kimi-K3.1-Pro"
+                    )
                 {
                     context_windows.push(1_000_000);
                 }
@@ -1831,6 +1934,7 @@ impl Default for Config {
             title_bar: TitleBar::default(),
             sidebar: Sidebar::default(),
             sidebar_tabs: SidebarTabs::default(),
+            background_replies: BackgroundReplies::default(),
             web_links: WebLinks::default(),
             pr_links: PrLinks::default(),
             briefs: Briefs::default(),
@@ -1845,6 +1949,7 @@ impl Default for Config {
             connections: None,
             phones_moving: None,
             phones_moved: false,
+            hosted_relays: false,
             worktrees: Worktrees::default(),
             send_after_turn: SendAfterTurn::default(),
             auto_overflow_to_wallet: false,
@@ -1872,6 +1977,7 @@ impl Default for Config {
             nudge: Nudge::default(),
             pigeon_post: false,
             search: Search::default(),
+            code_mode: false,
         }
     }
 }
@@ -1884,8 +1990,9 @@ const TOKEN_SET: &str = "token";
 /// has them loads without them; providers replace them.
 const RETIRED_ENDPOINTS: [&str; 5] = ["openai", "codex", "anthropic", "meta", "gemini"];
 
-/// Keys `tokenId` and `headerId`, which change when a stored secret does but
-/// reveal nothing about it, so clients can refresh what depends on it.
+/// Keys `tokenId`, `headerId` and `headersId`, which change when a stored
+/// secret does but reveal nothing about it, so clients can refresh what
+/// depends on it.
 static TOKEN_IDS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 /// What clients and the action log receive for a daemon token or a header.
@@ -1915,6 +2022,9 @@ pub fn redact(value: &mut Value) {
                     *provider = SET.into();
                     continue;
                 };
+                if provider.contains_key("headers") {
+                    provider.insert("headers".to_owned(), SET.into());
+                }
                 let Some(credential) = provider
                     .get("credential")
                     .filter(|credential| !credential.is_null())
@@ -2034,6 +2144,16 @@ impl Config {
     pub fn for_clients(&self) -> Result<Value> {
         let mut value = serde_json::to_value(self)?;
         redact(&mut value);
+        for (provider, shown) in self
+            .providers
+            .iter()
+            .zip(value["providers"].as_array_mut().into_iter().flatten())
+        {
+            if !provider.headers.is_empty() {
+                shown["headersId"] =
+                    format!("{:016x}", TOKEN_IDS.hash_one(&provider.headers)).into();
+            }
+        }
         Ok(value)
     }
 
@@ -2345,11 +2465,12 @@ pub(crate) fn parse_toml(text: &str, path: &Path) -> Result<toml::Value> {
             .unwrap_or("");
         let line = before.matches('\n').count() + 1;
         let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-        anyhow!(
-            "parsing {}:{line}:{column}: {}",
-            path.display(),
-            error.message()
-        )
+        // Past the syntax, its message quotes a number that is too large.
+        let problem = match toml::de::DeTable::parse(text) {
+            Ok(_) => "a value that can't be read, such as a number that is too large",
+            Err(_) => error.message(),
+        };
+        anyhow!("parsing {}:{line}:{column}: {problem}", path.display())
     })
 }
 
@@ -2374,7 +2495,122 @@ pub fn load(path: &Path) -> Result<Config> {
     load_locked(path)
 }
 
+pub const PROVIDER_HEADERS_FILE: &str = "api-keys/provider-headers.toml";
+const PROVIDER_HEADERS_SKIPPED: &str = "Custom provider headers skipped";
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProviderHeadersFile {
+    providers: BTreeMap<String, ProviderHeaderEntry>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct ProviderHeaderEntry {
+    origin: String,
+    models_origin: Option<String>,
+    headers: BTreeMap<String, String>,
+}
+
+pub fn provider_headers_path(config_path: &Path) -> PathBuf {
+    config_path
+        .with_file_name("api-keys")
+        .join("provider-headers.toml")
+}
+
+fn is_link_or_reparse(path: &Path) -> bool {
+    fs_err::symlink_metadata(path).is_ok_and(|meta| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            meta.file_type().is_symlink()
+        }
+    })
+}
+
+fn load_provider_headers(config_path: &Path, providers: &mut [Provider]) -> Result<Vec<String>> {
+    for provider in providers.iter_mut() {
+        provider.headers = crate::provider::CustomHeaders::default();
+    }
+    let path = provider_headers_path(config_path);
+    if path.parent().is_some_and(is_link_or_reparse) || is_link_or_reparse(&path) {
+        bail!(
+            "reading {}: refusing symlinked {PROVIDER_HEADERS_FILE}",
+            path.display()
+        );
+    }
+    // Keep `path` for `config::unloaded` without quoting raw TOML secret values.
+    let file: ProviderHeadersFile = load_side_file(&path).map_err(|_| {
+        anyhow!(
+            "reading {}: invalid {PROVIDER_HEADERS_FILE}",
+            path.display()
+        )
+    })?;
+    let mut skipped = Vec::new();
+    for (id, entry) in file.providers {
+        let mut valid = BTreeMap::new();
+        for (raw_name, raw_value) in entry.headers {
+            let (name, _) = river_pilot_harness::auth::custom_header(&raw_name, &raw_value)
+                .with_context(|| format!("reading {}: provider `{id}`", path.display()))?;
+            let canonical = name.as_str().to_owned();
+            ensure!(
+                !valid.contains_key(&canonical),
+                "reading {}: duplicate header `{canonical}` for provider `{id}`",
+                path.display()
+            );
+            valid.insert(canonical, raw_value.trim_matches([' ', '\t']).to_owned());
+        }
+        let Some(provider) = providers.iter_mut().find(|p| p.id == id) else {
+            tracing::warn!(provider = %id, "{PROVIDER_HEADERS_FILE} names unknown provider; ignoring");
+            continue;
+        };
+        ensure!(
+            provider.is_custom(),
+            "reading {}: provider `{id}` is a built-in preset; custom headers only apply to custom providers",
+            path.display()
+        );
+        let origin_ok = crate::provider::valid_http_origin(&entry.origin)
+            && crate::provider::same_origin(&entry.origin, &provider.base_url);
+        let models_ok = match (
+            entry.models_origin.as_deref(),
+            provider.models.url.as_deref(),
+        ) {
+            (Some(m), _) if !crate::provider::valid_http_origin(m) => false,
+            (_, None) => true,
+            (Some(m), Some(u)) => crate::provider::same_origin(m, u),
+            (None, Some(u)) => crate::provider::same_origin(&entry.origin, u),
+        };
+        if !origin_ok || !models_ok {
+            tracing::warn!(
+                provider = %id,
+                "{PROVIDER_HEADERS_FILE}: skipping custom headers because origin does not match provider address"
+            );
+            skipped.push(id);
+            continue;
+        }
+        provider.headers = crate::provider::CustomHeaders::from_map(valid);
+    }
+    Ok(skipped)
+}
+
+pub(crate) fn sync_provider_headers_notice(core: &Core, skipped: &[String]) {
+    crate::errors::withdraw(core, PROVIDER_HEADERS_SKIPPED);
+    if skipped.is_empty() {
+        return;
+    }
+    let text = format!(
+        "Custom headers for {} in {PROVIDER_HEADERS_FILE} were skipped because the configured origin does not match the provider's address. Update {PROVIDER_HEADERS_FILE} and save it again.",
+        skipped.join(", ")
+    );
+    crate::errors::needs_you(core, PROVIDER_HEADERS_SKIPPED, &text);
+}
+
 fn load_side_files(config: &mut Config, path: &Path) -> Result<()> {
+    config.provider_headers_skipped = load_provider_headers(path, &mut config.providers)?;
     config.worktree_timeout = WorktreeTimeout::load(path)?;
     config.steering = Steering::load(path)?;
     config.compaction = Compaction::load(path)?;
@@ -2382,6 +2618,7 @@ fn load_side_files(config: &mut Config, path: &Path) -> Result<()> {
     config.http = Http::load(path)?;
     config.send_after_turn = SendAfterTurn::load(path)?;
     config.auto_overflow_to_wallet = ProviderOverflow::load(path)?.auto_overflow_to_wallet;
+    config.code_mode = CodeModeSetting::load(path)?.code_mode;
     config.review_effort = ReviewEffort::load(path)?;
     config.memory = Memory::load(path)?;
     config.memory_agent = MemoryAgent::load(path)?;
@@ -2394,6 +2631,7 @@ fn load_side_files(config: &mut Config, path: &Path) -> Result<()> {
     config.title_bar = TitleBar::load(path)?;
     config.sidebar = Sidebar::load(path)?;
     config.sidebar_tabs = SidebarTabs::load(path)?;
+    config.background_replies = BackgroundReplies::load(path)?;
     config.web_links = WebLinks::load(path)?;
     config.pr_links = PrLinks::load(path)?;
     config.briefs = Briefs::load(path)?;
@@ -2408,6 +2646,7 @@ fn load_side_files(config: &mut Config, path: &Path) -> Result<()> {
     config.connections = load_connections(path)?;
     config.phones_moving = connections_pending(path)?;
     config.phones_moved = phones_moved(path);
+    config.hosted_relays = hosted_relays(path);
     Ok(())
 }
 
@@ -2467,6 +2706,7 @@ fn resolve_config(mut settings: Value) -> Result<Config> {
     root.remove("keybindings");
     root.remove("sendAfterTurn");
     root.remove("autoOverflowToWallet");
+    root.remove("codeMode");
     root.remove("reviewEffort");
     root.remove("memory");
     root.remove("memoryAgent");
@@ -2480,6 +2720,7 @@ fn resolve_config(mut settings: Value) -> Result<Config> {
     root.remove("titleBar");
     root.remove("sidebar");
     root.remove("sidebarTabs");
+    root.remove("backgroundReplies");
     root.remove("webLinks");
     root.remove("prLinks");
     root.remove("briefs");
@@ -2493,6 +2734,7 @@ fn resolve_config(mut settings: Value) -> Result<Config> {
     root.remove("connections");
     root.remove("phonesMoving");
     root.remove("phonesMoved");
+    root.remove("hostedRelays");
     if let Some(models) = settings.get_mut("models").and_then(Value::as_object_mut) {
         for (model, entry) in models {
             let mut inherited = defaults.model_info(model);
@@ -4483,6 +4725,7 @@ impl WatchedSettings {
                 crate::keybindings::file(path),
                 SendAfterTurn::path(path),
                 ProviderOverflow::path(path),
+                CodeModeSetting::path(path),
                 ReviewEffort::path(path),
                 Memory::path(path),
                 MemoryAgent::path(path),
@@ -4495,6 +4738,7 @@ impl WatchedSettings {
                 TitleBar::path(path),
                 Sidebar::path(path),
                 SidebarTabs::path(path),
+                BackgroundReplies::path(path),
                 WebLinks::path(path),
                 PrLinks::path(path),
                 Briefs::path(path),
@@ -4513,10 +4757,15 @@ impl WatchedSettings {
                 Compaction::path(path),
                 Ticks::path(path),
                 Http::path(path),
+                provider_headers_path(path),
             ] {
-                if let Some(name) = file.file_name() {
-                    let end = settings.follow(&folder.join(name), Some(WatchFor::Contents));
-                    settings.ends.insert(folder.join(name), end);
+                if let Ok(rel) = file.strip_prefix(directory) {
+                    if let Some(sub) = rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        settings.follow(&folder.join(sub), None);
+                    }
+                    let target = folder.join(rel);
+                    let end = settings.follow(&target, Some(WatchFor::Contents));
+                    settings.ends.insert(target, end);
                 }
             }
         }
@@ -4966,6 +5215,16 @@ fn invalidate_written_api_keys(core: &Core, path: &Path, stored_api_keys: &[Stri
     }
 }
 
+/// Drops what the providers of sign-in `account` last listed, for a change at
+/// its service to how it gets their models, which no setting or session here
+/// shows.
+pub(crate) fn forget_listings(core: &Core, account: &str) {
+    let _publish = lock_publish();
+    let accounts = BTreeSet::from([account]);
+    let generation = core.state.catalog.forget_keys(&file_for(core), &accounts);
+    core.state.config.lock().key_generation = generation;
+}
+
 /// `patch`, only while `holds` says the config file still holds what the
 /// patch was made for (`patch_file_where`); whether it was applied.
 pub async fn patch_where(
@@ -5139,7 +5398,11 @@ fn apply_published_with_secrets(
         }
     }
     crate::nudge::configure(core, config.nudge.after_secs())?;
-    state.store.lock().ticks = config.ticks.clone();
+    {
+        let mut store = state.store.lock();
+        store.ticks = config.ticks.clone();
+        store.background_replies = config.background_replies;
+    }
     rustls_provider::set_http1_only(config.http.http1_only);
     state.sign_ins.configure(&config.sign_ins);
     for (account, rev) in state.sign_ins.source_revisions() {
@@ -5162,6 +5425,8 @@ fn apply_published_with_secrets(
     state.memory.set_ceiling(crate::memory::ceiling_bytes(
         config.smallest_context_window(),
     ));
+    let chosen = |config: &Config| (config.connections.clone(), config.hosted_relays);
+    let connections_changed = chosen(&state.config.lock()) != chosen(&config);
     let (
         providers_changed,
         cleanup_changed,
@@ -5170,6 +5435,7 @@ fn apply_published_with_secrets(
         changed_standalone_providers,
         changed_endpoint_api_keys,
         dropped_accounts,
+        skipped_headers_changed,
     ) = {
         let current = state.config.lock();
         let mut changed_standalone = Vec::new();
@@ -5181,6 +5447,7 @@ fn apply_published_with_secrets(
                     && new.base_url == old.base_url
                     && new.auth == old.auth
                     && new.credential == old.credential
+                    && new.headers == old.headers
             });
             if still_same {
                 continue;
@@ -5218,6 +5485,7 @@ fn apply_published_with_secrets(
             changed_standalone,
             changed_keys,
             dropped,
+            current.provider_headers_skipped != config.provider_headers_skipped,
         )
     };
     crate::update_setting::set(config.updates.automatic);
@@ -5261,8 +5529,15 @@ fn apply_published_with_secrets(
     // Before the UI learns of the change, so a search it reruns already sees
     // the reindexing a new tool-output setting starts.
     crate::search::configure(core)?;
+    if skipped_headers_changed {
+        sync_provider_headers_notice(core, &config.provider_headers_skipped);
+    }
     core.emit("river-pilot-config", config.for_window(state)?)?;
     crate::phones::configure_locked(core);
+    if connections_changed {
+        // The endpoint may have nothing to change, and then says nothing.
+        crate::phones::changed(core);
+    }
     let now_hosted =
         crate::team_sharing::hosted_sharing_config_on(&config, state.peers.is_shared());
     crate::team_sharing::apply_hosted_transition(core, had_hosted, now_hosted);
@@ -5445,6 +5720,11 @@ fn patch_locked(
             ProviderOverflow::path,
             ProviderOverflow::patch_auto_overflow,
         ),
+        (
+            "codeMode",
+            CodeModeSetting::path,
+            CodeModeSetting::patch_code_mode,
+        ),
         ("reviewEffort", ReviewEffort::path, ReviewEffort::patch),
         ("memory", Memory::path, Memory::patch),
         ("memoryAgent", MemoryAgent::path, MemoryAgent::patch),
@@ -5460,6 +5740,11 @@ fn patch_locked(
         ("titleBar", TitleBar::path, TitleBar::patch),
         ("sidebar", Sidebar::path, Sidebar::patch),
         ("sidebarTabs", SidebarTabs::path, SidebarTabs::patch),
+        (
+            "backgroundReplies",
+            BackgroundReplies::path,
+            BackgroundReplies::patch,
+        ),
         ("webLinks", WebLinks::path, WebLinks::patch),
         ("prLinks", PrLinks::path, PrLinks::patch),
         ("briefs", Briefs::path, Briefs::patch),
@@ -5660,6 +5945,7 @@ fn keep_stored_tokens(current: &toml::Value, patch: &mut Value) {
         .filter_map(Value::as_object_mut)
     {
         provider.remove("tokenId");
+        provider.remove("headersId");
         if provider.get("credential").and_then(Value::as_str) == Some(TOKEN_SET)
             && let Some(id) = provider.get("id").and_then(Value::as_str)
             && let Some(credential) = stored(id)
@@ -5827,6 +6113,7 @@ pub fn unloaded(config: &Path, error: &anyhow::Error) -> PathBuf {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
     entries
         .map(|entry| entry.path())
+        .chain([provider_headers_path(config)])
         .filter(|file| said.contains(&*file.to_string_lossy()))
         .max_by_key(|file| file.as_os_str().len())
         .or_else(|| {

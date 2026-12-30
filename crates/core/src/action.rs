@@ -145,6 +145,8 @@ pub enum Action {
         warp: String,
         name: Option<String>,
         color: Option<u8>,
+        #[serde(default, rename = "standingOrders")]
+        standing_orders: Option<String>,
     },
     /// A read of memory, or a change to it, made by the user.
     Memory {
@@ -274,6 +276,13 @@ pub enum Action {
         id: String,
         delegate: bool,
     },
+    /// Enable or disable Code Mode (`exec` QuickJS subprocess + RISC toolset) on a thread.
+    SetCodeMode {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        #[serde(rename = "codeMode")]
+        code_mode: bool,
+    },
     /// Sets or clears an extension-owned boolean flag on a thread.
     SetFlag {
         #[schemars(transform = thread_ref)]
@@ -339,6 +348,16 @@ pub enum Action {
     Stop {
         #[schemars(transform = thread_ref)]
         id: String,
+    },
+    /// Clears a thread's history and scratchpad and has it rebuild its
+    /// situation from live state. Its instructions, standing orders,
+    /// watches, board items and pull requests stay.
+    Roll {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        /// Why, or what to look at first; the thread reads it.
+        #[serde(default)]
+        note: String,
     },
     /// Stops every running turn and pauses every persistent thread's tick,
     /// including threads that act for the user when `include_acting`;
@@ -557,6 +576,7 @@ pub fn on_behalf_permits(authority: crate::delegation::Authority, action: &Actio
         action,
         Action::Resume { .. }
             | Action::Stop { .. }
+            | Action::Roll { .. }
             | Action::KillThread { .. }
             | Action::KillThreadAndTools { .. }
             | Action::KillRequest { .. }
@@ -673,6 +693,7 @@ impl Action {
             | Self::SetReportsTo { id, .. }
             | Self::SetPersistent { id, .. }
             | Self::SetDelegate { id, .. }
+            | Self::SetCodeMode { id, .. }
             | Self::SetFlag { id, .. }
             | Self::SaveDraft { id, .. }
             | Self::Send { id, .. }
@@ -681,6 +702,7 @@ impl Action {
             | Self::DeleteQueued { id, .. }
             | Self::SendQueued { id, .. }
             | Self::Stop { id }
+            | Self::Roll { id, .. }
             | Self::KillThread { id }
             | Self::KillThreadAndTools { id }
             | Self::KillRequest { id, .. }
@@ -803,6 +825,8 @@ pub fn permitted(actor: &Actor, action: &Action) -> bool {
             | Action::SetReportsTo { .. }
             | Action::SetPersistent { .. }
             | Action::SetDelegate { .. }
+            | Action::SetCodeMode { .. }
+            | Action::Roll { .. }
             | Action::SetFlag { .. }
             | Action::SaveDraft { .. }
             | Action::SetView { .. }
@@ -1134,7 +1158,13 @@ pub(crate) async fn dispatch_with_receipt(
             patch_thread(core, &actor, &id, json!({"title":title, "untitled": false}))?
         }
         Action::SetInstructions { id, instructions } => {
-            patch_thread(core, &actor, &id, json!({"instructions":instructions}))?
+            patch_thread_with(core, &actor, &id, |store| {
+                let key = match store.thread(&id)?.instructions_file {
+                    Some(_) => "standingOrders",
+                    None => "instructions",
+                };
+                Ok(json!({key: instructions}))
+            })?
         }
         Action::SetScratchpad { id, text, revision } => {
             let thread = state.store.lock().set_scratchpad(&id, &text, revision)?;
@@ -1352,6 +1382,9 @@ pub(crate) async fn dispatch_with_receipt(
             crate::sleep::check_due(core);
             json!(thread)
         }
+        Action::SetCodeMode { id, code_mode } => {
+            patch_thread(core, &actor, &id, json!({ "codeMode": code_mode }))?
+        }
         Action::SetDelegate { id, delegate } => {
             if !matches!(actor, Actor::User | Actor::Peer(_)) {
                 bail!("Only the user can mark a thread as acting for them");
@@ -1497,6 +1530,17 @@ pub(crate) async fn dispatch_with_receipt(
                 {
                     bail!("Cannot assign a thread on a shared host to a personal warp");
                 }
+                if let Some(target_warp) = warp.as_deref() {
+                    let has_orders = state
+                        .store
+                        .lock()
+                        .resolve_warp(target_warp)
+                        .ok()
+                        .is_some_and(|w| !w.standing_orders_str().is_empty());
+                    if has_orders {
+                        crate::warps::require_warp_orders_support(core, [host.as_str()])?;
+                    }
+                }
                 let assigned = crate::peers::forward_to_owner(
                     core,
                     &id,
@@ -1600,21 +1644,82 @@ pub(crate) async fn dispatch_with_receipt(
             crate::delegation::flush_watches(core, actor.thread());
             json!(warp)
         }
-        Action::UpdateWarp { warp, name, color } => {
+        Action::UpdateWarp {
+            warp,
+            name,
+            color,
+            standing_orders,
+        } => {
             if let Some(host) = shared_warp_host(core, &warp) {
+                if standing_orders.is_some() {
+                    crate::warps::require_warp_orders_support(core, [host.as_str()])?;
+                }
                 return crate::peers::forward(
                     core,
                     &host,
                     crate::session::Request::Act {
-                        action: Action::UpdateWarp { warp, name, color },
+                        action: Action::UpdateWarp {
+                            warp,
+                            name,
+                            color,
+                            standing_orders,
+                        },
                     },
                 )
                 .await;
             }
-            let warp = state
-                .store
-                .lock()
-                .update_warp(&warp, name.as_deref(), color)?;
+            if let Some(orders) = standing_orders.as_deref()
+                && !orders.trim().is_empty()
+            {
+                {
+                    let store = state.store.lock();
+                    let target = store.warp(&warp)?;
+                    let trimmed = orders.trim();
+                    if trimmed.len() > crate::instructions::MAX_BYTES {
+                        anyhow::bail!(
+                            "Standing orders exceed {} bytes ({} bytes)",
+                            crate::instructions::MAX_BYTES,
+                            trimmed.len()
+                        );
+                    }
+                    for member in store.members_of(&[target.id.as_str()])? {
+                        if member.placement == crate::model::Placement::Retired {
+                            continue;
+                        }
+                        let thread_orders = if member.instructions_file.is_some() {
+                            member.standing_orders.as_str()
+                        } else {
+                            ""
+                        };
+                        let combined = crate::instructions::composed_with_warp(
+                            &member.instructions,
+                            trimmed,
+                            thread_orders,
+                        )
+                        .len();
+                        if combined > crate::instructions::MAX_BYTES {
+                            anyhow::bail!(
+                                "Warp standing orders would push thread {} effective instructions to {combined} bytes (limit {} bytes)",
+                                member.id,
+                                crate::instructions::MAX_BYTES
+                            );
+                        }
+                    }
+                }
+                let mut visited = std::collections::HashSet::new();
+                crate::warps::require_mesh_supports_warp_orders(core, &mut visited).await?;
+            }
+            let warp = {
+                let mut store = state.store.lock();
+                let mut updated = store.update_warp(&warp, name.as_deref(), color)?;
+                if let Some(orders) = standing_orders.as_deref() {
+                    if !orders.trim().is_empty() {
+                        crate::warps::require_local_peers_support_warp_orders(core, &store, [])?;
+                    }
+                    updated = store.set_warp_standing_orders(&updated.id, orders)?;
+                }
+                updated
+            };
             crate::warps::emit_warps(core)?;
             json!(warp)
         }
@@ -1626,6 +1731,34 @@ pub(crate) async fn dispatch_with_receipt(
                 .is_some_and(|target| shared_warp_host(core, target).is_some())
             {
                 bail!("Cannot assign a personal thread to a warp owned by a shared host");
+            }
+            if let Some(target_warp) = warp.as_deref() {
+                let remote_hosts: Vec<String> = {
+                    let store = state.store.lock();
+                    let has_orders = store
+                        .resolve_warp(target_warp)
+                        .ok()
+                        .is_some_and(|w| !w.standing_orders_str().is_empty());
+                    if has_orders {
+                        store
+                            .family(&id)
+                            .ok()
+                            .map(|fam| {
+                                fam.into_iter()
+                                    .filter_map(|tid| store.thread(&tid).ok())
+                                    .filter(|m| {
+                                        m.placement != Placement::Retired && m.host != state.host
+                                    })
+                                    .map(|m| m.host)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let refs: Vec<&str> = remote_hosts.iter().map(String::as_str).collect();
+                crate::warps::require_warp_orders_support(core, refs)?;
             }
             let threads = move_or_assign(core, &actor, &id, warp.as_deref(), None)?;
             crate::warps::emit_warps(core)?;
@@ -1857,6 +1990,16 @@ pub(crate) async fn dispatch_with_receipt(
         Action::Stop { id } => {
             stop(core, &id).await?;
             Value::Null
+        }
+        Action::Roll { id, note } => {
+            crate::staff::roll(
+                core,
+                &actor,
+                &id,
+                &note,
+                pressed.unwrap_or_else(|| state.agent.epochs(&id)),
+            )
+            .await?
         }
         Action::StopAll { include_acting } => {
             // Every target is marked and its queue paused first, so a stop
@@ -2100,7 +2243,7 @@ const KILLS_RUN_FOR: chrono::TimeDelta = chrono::TimeDelta::days(6);
 const KILLS_AHEAD: chrono::TimeDelta = chrono::TimeDelta::days(1);
 
 /// The user's Stop: pauses the thread's queue and ends its turn.
-async fn stop(core: &Core, id: &str) -> Result<()> {
+pub(crate) async fn stop(core: &Core, id: &str) -> Result<()> {
     admit_stop(core, &mut core.state.store.lock(), id)?;
     end_turn(core, id).await
 }

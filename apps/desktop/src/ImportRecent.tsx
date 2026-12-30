@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { workflow } from './api';
 import { onBackdropClick, useEscape } from './hooks';
 import { errorText, report } from './report';
@@ -282,11 +282,11 @@ export function ImportRecent({
   );
 }
 
-/** A rule with "or" in its middle, between two ways to begin. */
-export function Or() {
+/** A rule with a word in its middle, "or" between two ways to begin unless told another. */
+export function Or({ children = 'or' }: { children?: ReactNode }) {
   return (
     <div className="setup-or" role="separator">
-      or
+      {children}
     </div>
   );
 }

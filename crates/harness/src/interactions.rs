@@ -21,7 +21,8 @@ use crate::{
         Content, FunctionCall, FunctionCallTag, Item, Message, MessageTag, Reasoning,
         ReasoningSource, ReasoningTag, Role,
     },
-    messages::{IMAGE_LEFT_OUT, LeftOut, Upload, fingerprint},
+    messages::{IMAGE_LEFT_OUT, LeftOut, fingerprint},
+    request_body::RequestBody,
     responses::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
         PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
@@ -505,6 +506,14 @@ impl InteractionsClient {
         })
     }
 
+    pub fn with_extra_headers<'a>(
+        mut self,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self> {
+        self.authorizer = self.authorizer.with_extra_headers(headers)?;
+        Ok(self)
+    }
+
     pub fn with_header(mut self, header: Option<&str>) -> Result<Self> {
         if let Some(header) = header {
             let (name, value) = crate::responses::request_header(header)?;
@@ -574,11 +583,11 @@ impl InteractionsClient {
                     })
                     .await
                     .context("Listing Interactions models")?;
-                let (text, max_request_bytes) =
+                let listing =
                     crate::auth::read_listing_body(sent, url.as_str(), "Interactions models")
                         .await?;
                 let body: Value =
-                    serde_json::from_str(&text).context("Decoding Interactions models")?;
+                    serde_json::from_str(&listing.text).context("Decoding Interactions models")?;
                 for model in body["models"]
                     .as_array()
                     .context("Interactions model list has no models array")?
@@ -595,7 +604,8 @@ impl InteractionsClient {
                     {
                         models.push(ModelEntry {
                             id: id.to_owned(),
-                            max_request_bytes,
+                            max_request_bytes: listing.max_request_bytes,
+                            accepts_zstd: listing.accepts_zstd,
                             ..ModelEntry::default()
                         });
                     }
@@ -651,50 +661,31 @@ impl InteractionsClient {
         resends: Option<&AtomicU32>,
     ) -> Result<Completion, RequestError> {
         let url = self.endpoint().url("interactions");
-        let upload = match image_parts(body) {
-            0 => None,
-            images => {
-                let bytes: Arc<[u8]> = serde_json::to_vec(body)
-                    .map_err(|error| {
-                        RequestError::Terminal(format!("encoding the request: {error}"))
-                    })?
-                    .into();
-                let upload = Upload {
-                    size: bytes.len(),
-                    images,
-                    handed_over: Arc::default(),
-                };
-                Some((upload, bytes))
-            }
-        };
+        let outgoing = RequestBody::new(body, image_parts(body), &self.dialect).await?;
+        let upload = outgoing.upload();
         let started = Instant::now();
         let build = |http: &reqwest::Client| {
             let request = http
                 .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .header("Api-Revision", API_REVISION)
                 .headers(self.headers.clone());
-            match &upload {
-                Some((upload, bytes)) => request
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .header(reqwest::header::CONTENT_LENGTH, upload.size)
-                    .body(upload.body(Arc::clone(bytes))),
-                None => request.json(body),
-            }
+            outgoing.attach(request)
         };
         // A preview (one with a byte budget) is sent once: a rejected
         // sign-in is not refreshed for it. Vertex sends no response headers
         // until the model starts answering, which a large uncached prompt can
         // take minutes to do: `first_byte_timeout`, not `idle_timeout`, bounds
         // that wait, and a missed first byte is an answered retry.
-        let send = async {
+        let send = outgoing.deliver(|| async {
             if byte_budget.is_some() {
-                self.authorizer.send_once("interactions", build).await
+                self.authorizer.send_once("interactions", &build).await
             } else {
                 self.authorizer
                     .send_described(
-                        build,
-                        |error| match &upload {
-                            Some((upload, _)) if error.is_timeout() && !error.is_connect() => {
+                        &build,
+                        |error| match upload {
+                            Some(upload) if error.is_timeout() && !error.is_connect() => {
                                 stalled.store(upload.unfinished(), Ordering::Relaxed);
                                 format!(
                                     "request to interactions failed: no reply began within {}s of sending {upload}",
@@ -707,12 +698,12 @@ impl InteractionsClient {
                     )
                     .await
             }
-        };
+        });
         let sent = tokio::time::timeout(self.retry.first_byte_timeout, send)
             .await
             .map_err(|_| {
-                let message = match &upload {
-                    Some((upload, _)) => {
+                let message = match upload {
+                    Some(upload) => {
                         stalled.store(upload.unfinished(), Ordering::Relaxed);
                         format!(
                             "Gemini sent no response headers within {:?} of sending {upload}",
@@ -737,8 +728,8 @@ impl InteractionsClient {
                 return Err(terminal(format!("HTTP {status}")));
             }
             let mut upload_stalled = false;
-            let late = match &upload {
-                Some((upload, _)) if status == reqwest::StatusCode::REQUEST_TIMEOUT => {
+            let late = match upload {
+                Some(upload) if status == reqwest::StatusCode::REQUEST_TIMEOUT => {
                     upload_stalled = upload.unfinished();
                     stalled.store(upload_stalled, Ordering::Relaxed);
                     format!(" (sending {upload})")
@@ -789,6 +780,8 @@ impl InteractionsClient {
                     .unavailable(status, &self.endpoint().base_url, repeatable)
             });
         }
+        // Not kept while the answer streams.
+        drop(outgoing);
         let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
         let routing = Routing::observe(self.endpoint(), body, response.headers())
             .with_attempt(sent_at, auth_resends);
@@ -959,6 +952,10 @@ impl ResponsesClient for InteractionsClient {
             };
             result
         })
+    }
+
+    fn omits_tools_on_read_only(&self, _model: &str) -> bool {
+        true
     }
 }
 

@@ -115,6 +115,7 @@ describe('Model selection confirmation', () => {
     const original = initial.model;
     await $('[aria-label="Model"]').click();
     await $('.quick-summary').waitForDisplayed();
+    await $('.quick-promo-add').waitForDisplayed();
     const placement = await browser.execute(() => {
       const composer = document
         .querySelector('.composer .model-button')
@@ -133,6 +134,7 @@ describe('Model selection confirmation', () => {
     assert.deepEqual(changed, { ...initial, effort: changed.effort });
     await $('.quick-model').waitForDisplayed();
     await search().setValue('mini');
+    await $('.quick-promo').waitForExist({ reverse: true });
     await $('.quick-summary').$(`button=${initial.effort}`).click();
     await browser.waitUntil(async () => (await thread()).effort === initial.effort);
     assert.deepEqual(await thread(), initial);
@@ -425,13 +427,7 @@ describe('Model selection confirmation', () => {
     }
   });
 
-  it('opens Add provider in Settings from the model picker', async () => {
-    await $('[aria-label="Model"]').click();
-    await openFullPicker();
-    await search().waitForDisplayed();
-    const addButton = $('.palette-search').$('button=Add provider');
-    await addButton.waitForDisplayed();
-    await addButton.click();
+  async function checkProviderSheet() {
     await $('.palette').waitForExist({ reverse: true });
     await $('.settings-window').waitForDisplayed();
     const sheet = $('dialog.add-provider');
@@ -442,5 +438,24 @@ describe('Model selection confirmation', () => {
     await $('.provider-list').waitForDisplayed();
     await $('[aria-label="Close settings"]').click();
     await $('.settings-window').waitForExist({ reverse: true });
+  }
+
+  it('opens Add provider from the full picker and retires the quick offer only when used', async () => {
+    await $('[aria-label="Model"]').click();
+    await openFullPicker();
+    const addButton = $('.palette-search').$('button=Add providers');
+    await addButton.waitForDisplayed();
+    assert.equal(await $('.quick-promo').isExisting(), false);
+    await addButton.click();
+    await checkProviderSheet();
+
+    await $('[aria-label="Model"]').click();
+    await $('.quick-promo-add').click();
+    await checkProviderSheet();
+    await $('[aria-label="Model"]').click();
+    await $('.quick-model').waitForDisplayed();
+    assert.equal(await $('.quick-promo').isExisting(), false);
+    await browser.keys('Escape');
+    await $('.palette').waitForExist({ reverse: true });
   });
 });

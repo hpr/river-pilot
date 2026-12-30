@@ -2227,6 +2227,7 @@ private struct TranscriptEntriesStack: View, Equatable {
     let composerSubmissions: [String: RequestSubmission]
     let hasCurrentSnapshot: Bool
     let onRestoreDraft: (String, [Attachment]) -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.key == rhs.key
@@ -2310,6 +2311,12 @@ private struct TranscriptEntriesStack: View, Equatable {
     var body: some View {
         let store = model.store
         let streamRows = unifiedStreamRows
+        let liveTasksID: String? = threadIsRunning
+            ? entries.last { entry in
+                guard case .item(let item) = entry else { return false }
+                return item.kind == .assistant && MarkdownParser.hasTaskList(item.text)
+            }?.id
+            : nil
         let tailActiveWorkID: String? = {
             guard threadStatus == .running, pendingRequestIDs.isEmpty,
                   steering.isEmpty, sendingNow.isEmpty, outboxed.isEmpty,
@@ -2367,6 +2374,7 @@ private struct TranscriptEntriesStack: View, Equatable {
                                             MessageView(
                                                 item: item, hostId: key.host, store: store, fromTitle: item.from.flatMap { fromTitles[$0] },
                                                 concludes: conclusions.contains(item.id),
+                                                liveTasks: item.id == liveTasksID,
                                                 onOpenThread: { model.open(host: key.host, thread: $0) })
                                                 .equatable()
                                         }
@@ -2438,7 +2446,8 @@ private struct TranscriptEntriesStack: View, Equatable {
             }
             }
             .scrollTargetLayout()
-            .font(ReadingSize.font(readingSize))
+            .font(ReadingSize.font(readingSize, for: dynamicTypeSize))
+            .environment(\.readingFontSize, readingSize)
             .padding(.horizontal, Theme.Metrics.reading)
             .padding(.top, 10)
             .padding(.bottom, 6)
@@ -2588,6 +2597,8 @@ struct MessageView: View, Equatable {
     let fromTitle: String?
     /// It ends a run of work: a hairline parts them.
     var concludes = false
+    /// Whether this is the newest assistant task-list message of a running thread (desktop `LiveTasks`).
+    var liveTasks = false
     let onOpenThread: (String) -> Void
 
     nonisolated static func == (lhs: MessageView, rhs: MessageView) -> Bool {
@@ -2595,6 +2606,7 @@ struct MessageView: View, Equatable {
             && lhs.hostId == rhs.hostId
             && lhs.fromTitle == rhs.fromTitle
             && lhs.concludes == rhs.concludes
+            && lhs.liveTasks == rhs.liveTasks
     }
 
     private var sent: String? { item.kind == .user ? item.date.map { Theme.sentTime($0) } : nil }
@@ -2619,6 +2631,7 @@ struct MessageView: View, Equatable {
                         text: item.text,
                         isStreaming: item.state == .running || item.state == .pending
                     )
+                        .environment(\.liveTasks, liveTasks)
                         // A long press is the message's menu; a code block keeps its own selection.
                         .textSelection(.disabled)
                         .contentShape(Rectangle())

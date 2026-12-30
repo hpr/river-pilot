@@ -2523,6 +2523,45 @@ fn facts_query_seeks_indexes_without_scanning_history() -> Result<()> {
             "{kind}"
         );
     }
+    // Verify production FACTS_BATCH also seeks indexes without scanning base history tables.
+    let batch_payload = json!([
+        [
+            id,
+            "replied",
+            json!({"itemId":"1"}).to_string(),
+            "2026-01-02T00:00:00.000Z",
+            1,
+            0
+        ],
+        [
+            id,
+            "warp",
+            json!({"id":id}).to_string(),
+            "2026-01-02T00:00:00.000Z",
+            2,
+            0
+        ],
+        [
+            id,
+            "merge",
+            json!({"url":"https://github.com/org/repo/pull/1","outcome":"queued"}).to_string(),
+            "2026-01-02T00:00:00.000Z",
+            3,
+            0
+        ],
+    ])
+    .to_string();
+    let mut batch_stmt = store.conn.prepare(status_board::facts_batch_query())?;
+    let batch_rows: Vec<String> = batch_stmt
+        .query_map([batch_payload], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(batch_rows.len(), 3);
+    assert!(batch_rows.iter().all(|row| row.starts_with('{')));
+    assert_eq!(
+        batch_stmt.get_status(StatementStatus::FullscanStep),
+        0,
+        "FACTS_BATCH must not full-scan history tables"
+    );
     Ok(())
 }
 
@@ -2592,5 +2631,456 @@ fn a_decision_a_thread_waits_on_counts_as_waiting_until_dismissed() -> Result<()
     store.set_need_dismissed(&worker, &need.id, Some(&need.version), true)?;
     let stats = status_board::stats(&store.conn, None, None)?;
     assert_eq!(stats["threads"]["waiting"], 0);
+    Ok(())
+}
+
+#[test]
+fn batched_facts_matches_single_row_queries_across_all_activity_kinds() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let warp_a = store.create_warp("Warp Alpha")?;
+    let warp_b = store.create_warp("Warp Beta")?;
+    let parent = create(&mut store, "Coordinator — Main")?;
+    let worker = create(&mut store, "Worker: build & ship")?;
+    let peer = create(&mut store, "Peer Caller")?;
+    let retired = create(&mut store, "Retired Worker")?;
+    let via_child = create(&mut store, "Delegated Child")?;
+    store.conn.execute(
+        "UPDATE threads SET body = json_set(body, '$.warp', ?2, '$.parent', ?3) WHERE id = ?1",
+        params![&worker, &warp_a.id, &parent],
+    )?;
+    store.conn.execute(
+        "UPDATE threads SET body = json_set(body, '$.warp', ?2) WHERE id = ?1",
+        params![&parent, &warp_b.id],
+    )?;
+    store.conn.execute(
+        "INSERT INTO human_decisions VALUES('dec-1', ?1, json_object('title', 'Approve release'))",
+        [&parent],
+    )?;
+    store.conn.execute(
+        "INSERT INTO requests VALUES('req-1', ?1, json_object('caller', json_object('kind', 'thread', 'thread', ?2)))",
+        params![&worker, &peer],
+    )?;
+    store.conn.execute(
+        "INSERT INTO items VALUES(?1, 'req-1', json_object('id', 'req-1', 'kind', 'user', 'at', '2026-12-29T00:00:01.000Z', 'text', 'Go'), 1)",
+        [&worker],
+    )?;
+    let pr_url = "https://github.com/acme/app/pull/42";
+    store.save_pr(
+        &parent,
+        json!({
+            "id": pr_url, "url": pr_url, "number": 42, "title": "Fix race in batch query",
+            "state": "OPEN", "checks": "passed", "via": via_child,
+            "lastCheckedAt": "2026-12-29T00:01:00Z"
+        }),
+    )?;
+
+    // Seed every status-board record kind, including NULL thread, human actor, unicode whitespace,
+    // warp moves, delegation, replies with caller, merges, resolved needs, and questions (100+ rows).
+    let base_records: Vec<(Option<&str>, &str, &str, Value)> = vec![
+        (
+            Some(&worker),
+            "spawn",
+            "Spawned worker",
+            json!({"actorThread": &parent, "warp": &warp_a.id}),
+        ),
+        (
+            Some(&worker),
+            "plan_delegated",
+            "Delegated plan",
+            json!({"to": &worker, "from": &parent, "warp": &warp_b.id}),
+        ),
+        (
+            Some(&worker),
+            "warp",
+            "Moved warp",
+            json!({"actorKind": "human", "warp": &warp_b.id, "warpName": "Warp Beta"}),
+        ),
+        (
+            Some(&worker),
+            "warp",
+            "Moved implicit warp",
+            json!({"from": &parent}),
+        ),
+        (
+            None,
+            "warp_dissolved",
+            "Dissolved warp",
+            json!({"warpName": "Old Warp", "threads": 3, "retired": 1}),
+        ),
+        (
+            Some(&worker),
+            "milestone",
+            "Finished perf win",
+            json!({"title": "Perf win", "state": "completed", "via": &via_child}),
+        ),
+        (
+            Some(&parent),
+            "pr",
+            "Opened PR #42",
+            json!({"url": pr_url, "number": 42, "title": "Fix race", "state": "OPEN", "via": &via_child}),
+        ),
+        (
+            Some(&parent),
+            "merge",
+            "Queued PR #42",
+            json!({"url": pr_url, "outcome": "queued"}),
+        ),
+        (
+            Some(&parent),
+            "merged",
+            "Merged PR #42",
+            json!({"url": pr_url, "number": 42, "title": "Fix race"}),
+        ),
+        (
+            Some(&worker),
+            "resolved",
+            "Resolved decision",
+            json!({"id": "dec-1", "title": "Approve release", "resolution": "resolved_by_thread"}),
+        ),
+        (
+            Some(&worker),
+            "commit",
+            "Committed patch",
+            json!({"oid": "abcdef1234567890", "branch": "main", "subject": "Batch facts"}),
+        ),
+        (
+            Some(&worker),
+            "head",
+            "Updated head",
+            json!({"oid": "1234567890abcdef", "branch": "main", "subject": "Rebase"}),
+        ),
+        (
+            Some(&worker),
+            "worktree",
+            "Created worktree",
+            json!({"branch": "feat/batch"}),
+        ),
+        (
+            Some(&worker),
+            "replied",
+            "Finished task",
+            json!({"itemId": "item-r1", "caller": &peer, "actorThread": " \u{2003} "}),
+        ),
+        (
+            Some(&retired),
+            "settings",
+            "Retired thread",
+            json!({"placement": "retired", "actorKind": "human"}),
+        ),
+    ];
+    for i in 0..105 {
+        let (tid, kind, text, data) = &base_records[i % base_records.len()];
+        let at = format!("2026-12-29T00:{:02}:{:02}.000Z", (i + 1) / 60, (i + 1) % 60);
+        store.conn.execute(
+            "INSERT INTO journal(at, thread_id, kind, text, data) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![at, tid, kind, format!("{text} #{i}"), data.to_string()],
+        )?;
+    }
+    for i in 0..10 {
+        store.ask(
+            &worker,
+            json!({"questions": [{"question": format!("Confirm batch step {i}?") }]}),
+        )?;
+    }
+
+    for client in [false, true] {
+        let (single, batched) =
+            status_board::compare_single_vs_batched(&store.conn, &store.host, 100, client)?;
+        assert_eq!(batched.len(), 100, "client={client}");
+        assert_eq!(
+            serde_json::to_string(&batched)?,
+            serde_json::to_string(&single)?,
+            "batched facts query must match 100 individual facts queries byte-for-byte (client={client})"
+        );
+    }
+    // Verify client_page SQL seeks threads by PK instead of running a correlated SCAN threads.
+    for source in [0_u8, 1_u8] {
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            status_board::client_page_sql_for_test(source)
+        );
+        let mut stmt = store.conn.prepare(&sql)?;
+        let plan: Vec<String> = stmt
+            .query_map(
+                &params![
+                    "9999-12-31T23:59:59.999Z",
+                    1_i64,
+                    i64::MAX,
+                    101_i64,
+                    Some(&store.host),
+                    &store.host
+                ][..5 + usize::from(source == 0)],
+                |row| row.get::<_, String>(3),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        assert!(
+            plan.iter().all(|line| !line.contains("SCAN threads")),
+            "client_page source={source} must not full-scan threads: {plan:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn client_page_exists_matches_legacy_in_query_on_edge_cases() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let local_thread = create(&mut store, "Local Worker")?;
+    let remote_thread = create(&mut store, "Remote Worker")?;
+    let deleted_local = create(&mut store, "Deleted Local")?;
+    let deleted_remote = create(&mut store, "Deleted Remote")?;
+    let reviewer = create(&mut store, "Reviewer Thread")?;
+
+    // Questions across local, remote, and a thread that is then deleted.
+    for tid in [&local_thread, &remote_thread, &deleted_local] {
+        store.ask(
+            tid,
+            json!({"questions": [{"question": format!("Ask {tid}?") }]}),
+        )?;
+    }
+
+    store.conn.execute(
+        "UPDATE threads SET body = json_set(body, '$.host', 'remote-host') WHERE id IN (?1, ?2)",
+        params![&remote_thread, &deleted_remote],
+    )?;
+    store.conn.execute(
+        "UPDATE threads SET body = json_set(body, '$.deleted', json('true')) WHERE id IN (?1, ?2)",
+        params![&deleted_local, &deleted_remote],
+    )?;
+    store.conn.execute(
+        "UPDATE threads SET body = json_set(body, '$.role', json_object('kind', 'reviewer', 'author', ?2)) WHERE id = ?1",
+        params![&reviewer, &local_thread],
+    )?;
+
+    // Seed pr, merged, merge, and non-PR rows across local, remote, deleted, reviewer, NULL-thread,
+    // and dangling (thread no longer exists) records.
+    let pr_url = "https://github.com/acme/app/pull/77";
+    let entries: Vec<(Option<&str>, &str, &str, Value)> = vec![
+        (
+            Some(&local_thread),
+            "pr",
+            "Local PR",
+            json!({"url": pr_url, "number": 77, "title": "Local", "state": "OPEN"}),
+        ),
+        (
+            Some(&local_thread),
+            "merged",
+            "Local merged",
+            json!({"url": pr_url, "number": 77, "title": "Local"}),
+        ),
+        (
+            Some(&local_thread),
+            "merge",
+            "Local merge",
+            json!({"url": pr_url, "outcome": "queued"}),
+        ),
+        (
+            Some(&local_thread),
+            "commit",
+            "Local commit",
+            json!({"oid": "1111111111", "branch": "main", "subject": "ok"}),
+        ),
+        // Remote-host thread: pr/merged/merge stay visible; commit/replied are hidden.
+        (
+            Some(&remote_thread),
+            "pr",
+            "Remote PR",
+            json!({"url": pr_url, "number": 78, "title": "Remote", "state": "OPEN"}),
+        ),
+        (
+            Some(&remote_thread),
+            "merged",
+            "Remote merged",
+            json!({"url": pr_url, "number": 78, "title": "Remote"}),
+        ),
+        (
+            Some(&remote_thread),
+            "merge",
+            "Remote merge",
+            json!({"url": pr_url, "outcome": "armed"}),
+        ),
+        (
+            Some(&remote_thread),
+            "commit",
+            "Remote commit",
+            json!({"oid": "2222222222", "branch": "main", "subject": "hidden"}),
+        ),
+        (
+            Some(&remote_thread),
+            "replied",
+            "Remote reply",
+            json!({"itemId": "rem-1"}),
+        ),
+        // Deleted threads (local and remote): even pr/merged/merge must be hidden.
+        (
+            Some(&deleted_local),
+            "pr",
+            "Deleted local PR",
+            json!({"url": pr_url, "number": 79, "title": "Del", "state": "OPEN"}),
+        ),
+        (
+            Some(&deleted_local),
+            "merged",
+            "Deleted local merged",
+            json!({"url": pr_url, "number": 79, "title": "Del"}),
+        ),
+        (
+            Some(&deleted_local),
+            "merge",
+            "Deleted local merge",
+            json!({"url": pr_url, "outcome": "queued"}),
+        ),
+        (
+            Some(&deleted_remote),
+            "pr",
+            "Deleted remote PR",
+            json!({"url": pr_url, "number": 80, "title": "DelR", "state": "OPEN"}),
+        ),
+        (
+            Some(&deleted_remote),
+            "merged",
+            "Deleted remote merged",
+            json!({"url": pr_url, "number": 80, "title": "DelR"}),
+        ),
+        (
+            Some(&deleted_remote),
+            "merge",
+            "Deleted remote merge",
+            json!({"url": pr_url, "outcome": "armed"}),
+        ),
+        // Reviewer thread: lifecycle kinds hidden by the other predicates, commit stays visible.
+        (
+            Some(&reviewer),
+            "spawn",
+            "Reviewer spawn",
+            json!({"actorThread": &local_thread}),
+        ),
+        (
+            Some(&reviewer),
+            "commit",
+            "Reviewer commit",
+            json!({"oid": "3333333333", "branch": "main", "subject": "rev"}),
+        ),
+        // NULL thread_id journal row.
+        (
+            None,
+            "warp_dissolved",
+            "Null thread dissolve",
+            json!({"warpName": "Gone", "threads": 1, "retired": 0}),
+        ),
+    ];
+    for (idx, (tid, kind, text, data)) in entries.iter().enumerate() {
+        let at = format!("2026-12-29T01:00:{:02}.000Z", idx + 1);
+        store.conn.execute(
+            "INSERT INTO journal(at, thread_id, kind, text, data) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![at, tid, kind, text, data.to_string()],
+        )?;
+    }
+    // Journal rows (pr, merged, merge, commit) and a question whose thread no longer exists.
+    store.conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    for (idx, (kind, data)) in [
+        (
+            "pr",
+            json!({"url": pr_url, "number": 81, "title": "Ghost", "state": "OPEN"}),
+        ),
+        (
+            "merged",
+            json!({"url": pr_url, "number": 81, "title": "Ghost"}),
+        ),
+        ("merge", json!({"url": pr_url, "outcome": "queued"})),
+        (
+            "commit",
+            json!({"oid": "4444444444", "branch": "main", "subject": "ghost"}),
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        store.conn.execute(
+            "INSERT INTO journal(at, thread_id, kind, text, data) VALUES(?1, 'nonexistent-thread', ?2, 'Ghost row', ?3)",
+            params![format!("2026-12-29T01:01:{:02}.000Z", idx + 1), kind, data.to_string()],
+        )?;
+    }
+    store.conn.execute(
+        "INSERT INTO items VALUES('nonexistent-thread', 'q-ghost', json_object('id','q-ghost','kind','question','at','2026-12-29T01:01:10.000Z','text','Ghost?'), 9999)",
+        [],
+    )?;
+    store.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+
+    // Compare the exact legacy `IN (SELECT id FROM threads ...)` SQL against the new `EXISTS` SQL
+    // for both source=0 (journal) and source=1 (items).
+    for source in [0_u8, 1_u8] {
+        let new_sql = status_board::client_page_sql_for_test(source);
+        let old_sql = if source == 0 {
+            new_sql.replace(
+                "EXISTS (SELECT 1 FROM threads WHERE threads.id=journal.thread_id AND json_extract(threads.body,'$.deleted') IS NOT 1 AND (json_extract(threads.body,'$.host')=?5 OR journal.kind IN ('pr','merged','merge')))",
+                "thread_id IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted') IS NOT 1 AND (json_extract(body,'$.host')=?5 OR journal.kind IN ('pr','merged','merge')))",
+            )
+        } else {
+            new_sql.replace(
+                "EXISTS (SELECT 1 FROM threads WHERE threads.id=items.thread_id AND json_extract(threads.body,'$.host')=?5 AND json_extract(threads.body,'$.deleted') IS NOT 1)",
+                "thread_id IN (SELECT id FROM threads WHERE json_extract(body,'$.host')=?5 AND json_extract(body,'$.deleted') IS NOT 1)",
+            )
+        };
+        assert_ne!(
+            old_sql, new_sql,
+            "failed to construct legacy IN SQL for source={source}"
+        );
+
+        type PageRow = (String, i64, Option<String>, String, String, String);
+        let run = |sql: &str| -> Result<Vec<PageRow>> {
+            let mut stmt = store.conn.prepare(sql)?;
+            let rows = stmt
+                .query_map(
+                    &params![
+                        "9999-12-31T23:59:59.999Z",
+                        1_i64,
+                        i64::MAX,
+                        100_i64,
+                        Some(&store.host),
+                        &store.host
+                    ][..5 + usize::from(source == 0)],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+        let old_rows = run(&old_sql)?;
+        let new_rows = run(&new_sql)?;
+        assert_eq!(
+            new_rows, old_rows,
+            "EXISTS query must match legacy IN query row-for-row and in exact order (source={source})"
+        );
+        if source == 0 {
+            let texts: Vec<&str> = new_rows.iter().map(|r| r.5.as_str()).collect();
+            assert!(texts.contains(&"Remote PR"), "{texts:?}");
+            assert!(texts.contains(&"Remote merged"), "{texts:?}");
+            assert!(texts.contains(&"Remote merge"), "{texts:?}");
+            assert!(texts.contains(&"Reviewer commit"), "{texts:?}");
+            assert!(!texts.contains(&"Remote commit"), "{texts:?}");
+            assert!(!texts.contains(&"Deleted local PR"), "{texts:?}");
+            assert!(!texts.contains(&"Deleted remote PR"), "{texts:?}");
+            assert!(!texts.contains(&"Reviewer spawn"), "{texts:?}");
+            assert!(!texts.contains(&"Ghost row"), "{texts:?}");
+            assert!(!texts.contains(&"Null thread dissolve"), "{texts:?}");
+        } else {
+            assert_eq!(
+                new_rows.len(),
+                1,
+                "only local non-deleted question should match: {new_rows:?}"
+            );
+            assert_eq!(new_rows[0].2.as_deref(), Some(local_thread.as_str()));
+        }
+    }
     Ok(())
 }

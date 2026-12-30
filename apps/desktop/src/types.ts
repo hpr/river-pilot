@@ -30,6 +30,8 @@ export interface Thread {
   instructions: string;
   /** A file whose current contents are the thread's instructions. */
   instructionsFile?: string;
+  /** What the model reads after the instructions file, while one is set. */
+  standingOrders?: string;
   /** The thread this one answers to; its notify_user messages go there. */
   reportsTo?: string;
   /** The agent's own working state, injected into every model call. */
@@ -131,6 +133,8 @@ export interface Thread {
   style?: ThreadStyle;
   /** The user marked this thread as acting for them. */
   delegate?: boolean;
+  /** Opt-in Code Mode (`exec` QuickJS subprocess + minimal RISC top-level toolset). */
+  codeMode?: boolean;
   /** Extension-owned boolean flags persisted with the thread. */
   flags?: string[];
   /** The rules the user allowed for the rest of this thread; its calls under them do not ask. */
@@ -169,6 +173,8 @@ export interface Warp {
   style?: WarpStyle;
   /** The host id of the shared daemon that owns this warp, for one copied from it. */
   sharedHost?: string;
+  /** Lane-wide standing orders inherited live by every thread in this warp. */
+  standingOrders?: string;
 }
 
 /** `user`, or the ID of the thread that wrote it. */
@@ -664,6 +670,8 @@ export interface PullRequest {
   baseRefName: string;
   reviewDecision: string;
   checks: string;
+  /** Why required checks could not be read from branch rulesets or protection, when unknown. */
+  requiredChecksError?: string;
   checkDetails?: {
     name: string;
     state: 'failed' | 'pending' | 'passed' | 'skipped' | 'cancelled';
@@ -824,6 +832,18 @@ export interface Question {
   answer?: Answer;
 }
 
+export type ExecStepState = 'running' | 'waiting_approval' | 'done' | 'error' | 'halted';
+
+export interface ExecTraceEntry {
+  seq: number;
+  line?: number;
+  tool: string;
+  summary: string;
+  state: ExecStepState;
+  durationMs?: number;
+  error?: string;
+}
+
 export interface Item {
   id: string;
   seq?: number;
@@ -878,6 +898,8 @@ export interface Item {
     prUrl?: string;
     /** How a shell command ended; missing when unknown, as from an earlier host. */
     exitCode?: number;
+    /** Per-line nested tool execution trace for Code Mode `exec` calls. */
+    execTrace?: ExecTraceEntry[];
   };
   at?: string;
   doneAt?: string;
@@ -1078,6 +1100,10 @@ export interface SharingOffer {
   asked: boolean;
   /** The offer the service promotes with the sharing, in its words and limits now; absent, none. */
   promotion?: SharingPromotion;
+  /** Where the account's sharing stands, in the service's words: all there is to show of a plan that offers none. */
+  notice?: string;
+  /** Whether a plan upgrade turned sharing off, unanswered since. Absent on older hosts. */
+  stoppedOnUpgrade?: boolean;
 }
 
 /** An offer a service promotes with its data sharing: shown and asked for in the model menu, for its models only. */
@@ -1170,6 +1196,8 @@ export interface BillingPlanView {
   includedCreditsMicroUsd: number;
   allowPaygOverage: boolean;
   checkoutEnabled: boolean;
+  /** What the service says the plan means for recording conversations. Absent, nothing is said. */
+  traceNotice?: string;
 }
 export interface BillingSubscriptionView {
   id: string;
@@ -1183,8 +1211,70 @@ export interface BillingSubscriptionView {
   planDisplayName?: string | null;
 }
 export interface BillingCreditSummary {
+  /** Everything that can be spent, promotional and plan credits included: what automatic reload goes by. */
   balanceMicroUsd: number;
   overagePaused: boolean;
+  /** The part of it that was bought: the only part ever shown in dollars. */
+  purchasedBalanceMicroUsd?: number;
+  /** Whether any were ever bought, spent since or not. Absent from an older service. */
+  hasPurchasedCredits?: boolean;
+}
+/** What an account's owner can change here, named as the daemon's methods are. */
+export type BillingChange =
+  | { kind: 'set_spend_limit'; monthlyLimitMicroUsd: number | null }
+  | { kind: 'set_auto_reload'; enabled: false }
+  | {
+      kind: 'set_auto_reload';
+      enabled: true;
+      thresholdMicroUsd: number;
+      reloadAmountMicroUsd: number;
+      monthlyLimitMicroUsd: number;
+      /** The owner chose the button under the consent text. */
+      consentAccepted: true;
+      chargeImmediately: boolean;
+      /** Of the automatic reload shown when they chose it. */
+      revision: number;
+    }
+  | { kind: 'request_refund'; requestedMicroUsd: number; note: string };
+/** The account's cap on credit purchases in a UTC month, before tax. */
+export interface BillingSpendLimit {
+  monthlyLimitMicroUsd: number | null;
+  monthSpentMicroUsd: number;
+  remainingMicroUsd: number | null;
+  resetsAtMs: number;
+}
+export interface BillingAutoReload {
+  eligible: boolean;
+  enabled: boolean;
+  /** Goes up with every change to it or its card. Without it, it can only be turned off. */
+  revision?: number | null;
+  thresholdMicroUsd: number | null;
+  reloadAmountMicroUsd: number | null;
+  card: ProviderWalletCardSummary | null;
+  pausedReason: string | null;
+  consecutiveFailures: number;
+  nextAttemptAtMs: number | null;
+  inFlightReload: boolean;
+  /** Here whenever `eligible` is true. */
+  limits: {
+    minThresholdMicroUsd: number;
+    minReloadMicroUsd: number;
+    maxReloadMicroUsd: number;
+  } | null;
+}
+export interface BillingRefundSummary {
+  enabled: boolean;
+  eligible: boolean;
+  refundableMicroUsd: number;
+  minRefundMicroUsd: number;
+  openRequest: { requestedMicroUsd: number; createdAtMs: number } | null;
+  /** How the last request ended. `customerMessage` is what staff wrote for the customer to read. */
+  latestResult: {
+    requestedMicroUsd: number;
+    status: string;
+    resolvedAtMs: number;
+    customerMessage: string | null;
+  } | null;
 }
 export interface ProviderBillingSnapshot {
   account: string;
@@ -1194,6 +1284,8 @@ export interface ProviderBillingSnapshot {
   paygEligible: boolean;
   minTopupUsd: number;
   plan?: BillingPlanView | null;
+  /** `BillingPlanView.traceNotice` of the plan the account is on now. */
+  traceNotice?: string;
   subscription?: BillingSubscriptionView | null;
   credits: BillingCreditSummary;
   availablePlans?: BillingPlanView[];
@@ -1201,6 +1293,37 @@ export interface ProviderBillingSnapshot {
   canChangeSubscription?: boolean;
   canCheckoutTopup: boolean;
   canOpenPortal: boolean;
+  /** The service's page for getting help. */
+  supportUrl?: string;
+  /** Where credits can be bought. Absent from an older service, which sells them everywhere. */
+  billingCountryGate?: { enforced: boolean; allowed: boolean; reason?: string | null } | null;
+  /** Whether it has ever had a payment or a paid plan. Absent from an older service. */
+  hasBillingHistory?: boolean;
+  /**
+   * Whether the service has opened the three below to this account. Without it none shows, but
+   * for the switch that turns off automatic reload where it is on.
+   */
+  billingControlsEnabled?: boolean;
+  spendLimit?: BillingSpendLimit | null;
+  autoReload?: BillingAutoReload | null;
+  refundSummary?: BillingRefundSummary | null;
+  /**
+   * The window's own: turning automatic reload on got no answer. The account is being read to
+   * find out, or could not be, or shows no change yet, so that it may still be taken.
+   */
+  reloadUnsure?: 'checking' | 'unread' | 'pending';
+  /** The window's own: which reading of the account this is. */
+  reading?: number;
+  /** The window's own: a refund request turned automatic reload off since it was read. */
+  offForRefund?: true;
+  /**
+   * The window's own: the highest revision a change was answered with since it was read, one to
+   * automatic reload and one to the monthly limit. Turning it on or editing it changes both.
+   */
+  answeredRevision?: number;
+  limitRevision?: number;
+  /** The window's own: the saved card was not read since the terms that name it were opened. */
+  cardUnchecked?: true;
 }
 export interface ProviderBillingList {
   accounts: string[];
@@ -1331,6 +1454,26 @@ export interface ModelOption extends ModelGroup {
   nextMessage?: boolean;
   /** Other compatible model, explicitly offered by the host. */
   nextMessageCompatible?: boolean;
+  /**
+   * How the signed-in account gets it, when its service says (`modelOffer.ts`);
+   * null where the host could not read it, or once it may have changed, until
+   * the model is listed again.
+   */
+  offer?: ModelOffer | null;
+}
+
+/** `ModelOffer` in crates/harness/src/responses.rs. */
+export interface ModelOffer {
+  badge?: string;
+  offerLabel?: string;
+  /** Offered only while the account shares its data. */
+  requiresTraceSharing: boolean;
+  /** `included_with_payg` is included up to the plan's limit, then paid as used. */
+  billingMode: 'included' | 'included_with_payg' | 'payg';
+  /** Its use costs nothing and counts toward no limit. */
+  isFree: boolean;
+  isPromo: boolean;
+  promoEndsAtMs?: number;
 }
 
 /**
@@ -1445,6 +1588,16 @@ export interface ProviderPreset {
   description: string;
   connect: 'key' | 'sign-in' | 'local' | 'custom';
   keyUrl?: string;
+  /**
+   * How its API keys start. Absent when its keys carry no mark of their own, and from a host
+   * that predates the field.
+   */
+  keyPrefixes?: string[];
+  /**
+   * Whether the variable its providers read their key from is set on the host. Absent from
+   * older hosts.
+   */
+  keyInEnvironment?: boolean;
   signIn?: string;
   /** The sign-in it adds as `signIns[signIn]`. */
   oauth?: SignInConfig;
@@ -1483,6 +1636,10 @@ export interface ProviderPreset {
     changeSubscriptionUrl?: string;
     checkoutTopupUrl?: string;
     portalUrl?: string;
+    spendLimitUrl?: string;
+    autoReloadUrl?: string;
+    autoReloadSetupUrl?: string;
+    refundRequestsUrl?: string;
     product?: string;
   };
   providers: ProviderConfig[];
@@ -1561,6 +1718,12 @@ export interface Config {
    */
   sidebarTabs?: { needsYou: boolean };
   /**
+   * Whether a persistent thread's replies in a turn no input from the user reached fold into the
+   * turn's work (`background-replies.toml`). The daemon records them as `display: 'background'`.
+   * Absent on older daemons: nothing folds, and Settings does not offer the setting.
+   */
+  backgroundReplies?: { fold: boolean };
+  /**
    * Whether a web link the user opens goes to the default browser instead of a browser tab
    * (`web-links.toml`). Absent on older daemons: links open in a browser tab, and Settings does
    * not offer the setting.
@@ -1625,6 +1788,11 @@ export interface Config {
    * wrote later.
    */
   phonesMoved?: boolean;
+  /**
+   * River Pilot's own relays are chosen. `connections` then says public ones,
+   * which a build without them uses. Absent from an older daemon.
+   */
+  hostedRelays?: boolean;
   /** The river-pilot-daemon this River Pilot drives instead of running its own core. */
   attach: { host: string; command: string[] };
   /** Limits and endpoint for agents' web_search tool. Absent from an older daemon's config. */
@@ -1660,6 +1828,8 @@ export interface Config {
   };
   keepAwake: boolean;
   warpStyling: boolean;
+  /** Enable Code Mode (`exec` QuickJS subprocess + minimal RISC toolset) by default for new threads. */
+  codeMode: boolean;
   /** Opt-in interactive HTML page replies (`river-pilot.reply`) and `interactive-page` skill. */
   pageReplies: boolean;
   /** Experimental Daily page. */
@@ -1720,7 +1890,7 @@ export type ListenSetting = 'all' | string[];
 export interface ConnectionsConfig {
   phones: boolean;
   relays: RelaysSetting;
-  /** Absent: n0.computer's DNS with public relays, none otherwise. */
+  /** Absent: n0.computer's DNS with public or hosted relays, none otherwise. */
   lookup?: LookupSetting;
   listen: ListenSetting;
   /** UDP; 0 until the first start picks one and saves it. */
@@ -1732,6 +1902,14 @@ export interface ConnectionsConfig {
    */
   portMapping?: boolean;
 }
+
+/**
+ * The same as this window shows and changes it: `hosted` where River Pilot's
+ * own relays are chosen, which the daemon never sends (`Config.hostedRelays`).
+ */
+export type ShownConnections = Omit<ConnectionsConfig, 'relays'> & {
+  relays: RelaysSetting | 'hosted';
+};
 
 /** A fresh install's `connections.toml`, as the daemon reads a missing one. */
 export const DEFAULT_CONNECTIONS: ConnectionsConfig = {
@@ -1815,6 +1993,15 @@ export interface PairedPhone {
   pairedVia?: string;
 }
 
+/** River Pilot's own relays, which only some builds offer. */
+export interface HostedRelays {
+  relays: string[];
+  /** Whether they are chosen, for the `connections` that come with it. */
+  chosen: boolean;
+  /** Why this computer is not using them though its settings ask for them. */
+  without: 'team' | 'devices' | 'down' | 'unregistered' | null;
+}
+
 /** What Settings → Phones shows, as `phones` and `river-pilot-phones` report it. */
 export interface PhoneStatus {
   /** `phones.toml`, for the older `wss://` path. */
@@ -1826,6 +2013,8 @@ export interface PhoneStatus {
   notice?: 'relays' | null;
   /** Another endpoint with this computer's key is on the relay. */
   duplicateKey?: boolean;
+  /** `null` in a build that offers none; absent from an older daemon. */
+  hosted?: HostedRelays | null;
   /**
    * The daemon turns phones off by itself once none is paired. One from
    * before that leaves it out, and the user needs the switch.
@@ -1869,6 +2058,10 @@ export interface PhonePairing {
   text: string;
   /** Unix milliseconds. */
   expiresAt: number;
+  /** The one relay the link names, if it is just one. Absent, as `directOnly`, from an older daemon. */
+  relay?: string | null;
+  /** No relay lets a new phone in with it. */
+  directOnly?: boolean;
 }
 
 /** A phone that presented a code and waits for Allow, as one attempt. */
@@ -1892,9 +2085,10 @@ export type PhoneOfferState =
   /**
    * `remaining`: whole seconds left by the daemon's clock, rounded up, 0
    * once expired: what the countdown shows. A daemon from before Iroh sends
-   * none.
+   * none. `relay`: the one this computer is on now, in a build that offers
+   * hosted relays.
    */
-  | { state: 'open'; expiresAt: number; remaining?: number }
+  | { state: 'open'; expiresAt: number; remaining?: number; relay?: string | null }
   | { state: 'pairing' }
   | PhoneAttempt
   | { state: 'paired'; device: string; name: string }
@@ -1938,6 +2132,7 @@ export const defaultConfig: Config = {
   titleBar: { warpName: true },
   sidebar: { foldIdle: true },
   sidebarTabs: { needsYou: false },
+  backgroundReplies: { fold: false },
   webLinks: { defaultBrowser: false },
   prLinks: { defaultBrowser: false },
   briefs: { richHtml: false },
@@ -1997,6 +2192,7 @@ export const defaultConfig: Config = {
   },
   keepAwake: true,
   warpStyling: false,
+  codeMode: false,
   pageReplies: false,
   daily: false,
   pigeonPost: false,
@@ -2037,6 +2233,7 @@ export type Action =
   | { action: 'make_independent'; id: string }
   | { action: 'set_parent'; id: string; parent: string }
   | { action: 'set_delegate'; id: string; delegate: boolean }
+  | { action: 'set_code_mode'; id: string; codeMode: boolean }
   | { action: 'set_flag'; id: string; flag: string; enabled: boolean }
   | { action: 'set_unread'; id: string; unread: boolean }
   | { action: 'dismiss_alert'; id: string; item: string }
@@ -2106,6 +2303,7 @@ export type Action =
       attachments?: Attachment[];
     }
   | { action: 'stop'; id: string }
+  | { action: 'roll'; id: string; note?: string }
   | { action: 'stop_all'; includeActing?: boolean }
   | { action: 'resume_all' }
   | { action: 'kill_thread'; id: string }
@@ -2164,6 +2362,8 @@ export interface RuntimeEvent {
     | 'compacting'
     | 'tools'
     | 'skillRead'
+    | 'execTrace'
+    | 'execProgress'
     | 'queue'
     | 'inbox'
     | 'retry';
@@ -2192,6 +2392,10 @@ export interface RuntimeEvent {
   estimated?: boolean;
   compactions?: number;
   breakdown?: ThreadStats['context'];
+  callId?: string;
+  entries?: ExecTraceEntry[];
+  emittedPreview?: string;
+  rawNestedOutputBytes?: number;
   payload?: unknown;
 }
 

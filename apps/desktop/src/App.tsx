@@ -17,6 +17,7 @@ import {
 } from 'react';
 import { WarpDirectory, useWarpDirectory } from './dockDecisions';
 import { getExtensionBadge } from './extensions';
+import { applyExecEvent, clearExecTrace } from './execTrace';
 import { flushSync } from 'react-dom';
 import { moving, settleLayoutMotion } from './layoutMotion';
 import { copyText } from './clipboard';
@@ -26,23 +27,20 @@ import {
   clearLeakedGlobalViews,
   createNavigation,
   NavigationContext,
+  samePlace,
   savedThreadLocation,
   type Location,
+  type NavigationDirection,
   type NavigationEntry,
   type NavigateOptions,
 } from './navigation';
-import { attachNavigationInputs, type NavigationDirection } from './navigationInputs';
+import { attachNavigationInputs, keyboardNavigationDirection } from './navigationInputs';
 import { attachSwipeNavigation } from './swipeNavigation';
 import { attachUiZoom } from './uiZoom';
 import { replayTouchpadPinches } from './touchpadPinch';
 import { replayLinuxFileDrops } from './linuxFileDrop';
 import { attachFrameKeys } from './frameKeys';
-import {
-  attachPagePreviews,
-  onPreviewHistory,
-  onPreviewSwipe,
-  WORKSPACE_FRAME_INTERACT,
-} from './pagePreview';
+import { attachPagePreviews, onPreviewSwipe, WORKSPACE_FRAME_INTERACT } from './pagePreview';
 import { deleteThreadNonceAcks } from './HtmlPreview';
 import { revokeThreadPageGrants } from './pageBridge';
 
@@ -128,6 +126,7 @@ import {
 } from './state';
 import {
   createTranscriptCache,
+  followTurnsTrim,
   rereadStale,
   shouldStartupPrefetch,
   STARTUP_PREFETCH_LIMIT,
@@ -210,6 +209,7 @@ import { SetupPresets } from './HowItWorks';
 import { ImportDialog } from './ImportRecent';
 import { HostGlyph } from './HostGlyph';
 import { coalesceToFrame } from './nextFrame';
+import { createLiveQueue } from './liveQueue';
 import { ChiefHint } from './ChiefHint';
 import {
   DELEGATE_TOOLTIP,
@@ -247,6 +247,7 @@ import {
   loadHosts,
   runsOn,
   selfHostId,
+  subscribeHostReturns,
   subscribeHosts,
 } from './hosts';
 import { ThreadFiles } from './Markdown';
@@ -289,8 +290,10 @@ import {
   chords,
   hasCustomHeader,
   hasOpenDialog,
+  modalOpen,
   imeKey,
   isDisplacedMenuShortcut,
+  isMac,
   isSentAction,
   label,
   openPlace,
@@ -314,7 +317,7 @@ import {
 import {
   cachedComposerDraft,
   type ComposerDraft,
-  draftPresenceStore,
+  draftPresenceFor,
   hasComposerDraft,
   clearFirstRoute,
   confirmFirstRoute,
@@ -458,6 +461,7 @@ import { StatusBar } from './StatusBar';
 import { StatusDock } from './StatusDock';
 import { useChatgpt, useChatgptOffered } from './ChatgptControls';
 import { SetupAddProvider } from './SetupAddProvider';
+import type { SheetOpening } from './AddProvider';
 import { Welcome, type WelcomeState } from './Welcome';
 import { usePresets } from './ProviderSettings';
 import { askModelAvailability, useModelAvailability } from './model-availability';
@@ -498,6 +502,7 @@ import {
   stopAllPlan,
   stopAllThreads,
 } from './stopAll';
+import { HistoryButton } from './HistoryButton';
 import {
   CYCLE_HOST,
   HandoffPicker,
@@ -692,6 +697,8 @@ const BOOTSTRAP_RETRY_MS = 1_000;
 /** Set once the user has seen where the Chief of Staff is, or turned down setting one up. */
 const CHIEF_HINT_KEY = 'river-pilot-chief-hint';
 
+/** How many places a held Back or Forward button lists. */
+const HISTORY_PLACES = 15;
 const SIDEBAR_MIN = 200;
 const WORKSPACE_MIN = 240;
 const PANE_COLLAPSE_DISTANCE = 100;
@@ -749,6 +756,7 @@ export function App() {
     ),
   );
   useLayoutEffect(() => followTranscripts(transcripts), [transcripts]);
+  useLayoutEffect(() => followTurnsTrim(transcripts), [transcripts]);
   const [warps, setWarps] = useState<Warp[]>([]);
   const [closable, setClosable] = useState<ReadonlySet<string>>(() => new Set());
   /** Groups whose quiet threads the user unfolded, by warp ID, or '' for threads outside any warp. */
@@ -1012,14 +1020,9 @@ export function App() {
     sync();
     return navigation.subscribe(sync);
   }, [navigation, selectionStore, snapshotStore, splitStore, stateRef]);
-  useEffect(() => navigation.bind(window), [navigation]);
   // Usage analytics: which page, never whose (`usage.ts`).
   useEffect(() => trackViews(navigation), [navigation]);
   useEffect(() => trackForeground(), []);
-  useEffect(
-    () => onPreviewHistory((delta, key) => navigation.onSubframeTraversal(delta, key)),
-    [navigation],
-  );
   // While the setup wizard has the window, Back goes back through its steps: each step offers
   // its way back (`SetupBack`), and there is nothing to go forward to.
   const settingUpNow = useRef(false);
@@ -1029,10 +1032,24 @@ export function App() {
     setupBack.current = back;
     setSetupHasBack(!!back);
   }, []);
-  /** Back or Forward, from the title bar or a shortcut; false where there was nowhere to go. */
+  /** The places Back and Forward pass over (`passesOver`), as last rendered. */
+  const passedOver = useRef<(place: Location) => boolean>(() => false);
+  /**
+   * Back or Forward, however it was asked for; false where there was nowhere to go. A dialog that
+   * has the window keeps it: what it asks about stays on screen behind it. The place shows before
+   * this returns, so a step right after starts from it: what it passes over and the scroll it
+   * leaves behind are read off the screen.
+   */
   const goHistory = useCallback(
-    (direction: NavigationDirection) => {
-      if (!settingUpNow.current) return navigation.go(direction);
+    (direction: NavigationDirection, to?: NavigationEntry) => {
+      if (modalOpen()) return false;
+      if (!settingUpNow.current)
+        return flushSync(() => {
+          const went = navigation.go(direction, passedOver.current, to);
+          // The menu was opened on the place left behind.
+          if (went) setMenu(undefined);
+          return went;
+        });
       if (direction !== 'back' || !setupBack.current) return false;
       setupBack.current();
       return true;
@@ -1176,15 +1193,60 @@ export function App() {
   const warpFilter = location.warpFilter;
   const statusEvent = location.statusEvent;
   const [revealRequest, setRevealRequest] = useState(0);
-  const reveal =
-    location.item || location.need || location.latest
-      ? {
-          threadId: selected,
-          itemId: location.item,
-          needId: location.need,
-          nonce: `${location.item ?? ''}:${location.need ?? ''}:${location.latest ?? false}:${revealRequest}`,
-        }
-      : undefined;
+  // Back or Forward to another place in the conversations opens the chat where it was read there.
+  // One to or from a document beside the same chat leaves the chat where it is, and so does one
+  // to a chat already on screen in the other half of a split.
+  const chatPlace = [
+    location.destination,
+    selected,
+    location.item,
+    location.need,
+    location.latest,
+  ].join(' ');
+  const readThere = navigationState.current.view?.chat;
+  // What the place itself shows, a need or an item found, is shown again.
+  const readAt = location.need || readThere === 'item' ? undefined : readThere;
+  /** The threads whose chats the last render showed, each with its place. */
+  const [chatsShown, setChatsShown] = useState<Readonly<Record<string, string>>>({});
+  const [arrived, setArrived] = useState<{
+    place: string;
+    thread: string;
+    count: number;
+    request: number;
+    openAt?: PaneReveal['openAt'];
+    /** The chat was on screen already. */
+    stays?: boolean;
+  }>({ place: chatPlace, thread: selected, count: 0, request: revealRequest, openAt: readAt });
+  const here =
+    arrived.place === chatPlace
+      ? arrived
+      : {
+          place: chatPlace,
+          thread: selected,
+          count: arrived.count + 1,
+          request: revealRequest,
+          openAt: readAt,
+          stays:
+            !location.need &&
+            readThere !== undefined &&
+            arrived.thread !== selected &&
+            chatsShown[selected] === chatPlace,
+        };
+  if (here !== arrived) setArrived(here);
+  const stepped = here.request === revealRequest;
+  const reveal: PaneReveal | undefined =
+    location.destination || (stepped && here.stays)
+      ? undefined
+      : stepped && here.openAt !== undefined
+        ? { threadId: selected, openAt: here.openAt, nonce: `back:${here.count}` }
+        : location.item || location.need || location.latest
+          ? {
+              threadId: selected,
+              itemId: location.item,
+              needId: location.need,
+              nonce: `${location.item ?? ''}:${location.need ?? ''}:${location.latest ?? false}:${revealRequest}:${here.count}`,
+            }
+          : undefined;
   const [fullScreen, setFullScreen] = useState<FullScreen>('none');
   const [widths, setWidths] = useState({
     left: Math.max(SIDEBAR_MIN, Number(localStorage.getItem('river-pilot-left')) || 260),
@@ -1300,11 +1362,12 @@ export function App() {
   const tabsUp = takeover && !activity;
   // A thread comes up as the place in history has it: its document in front, or its chat
   // where that place names none, though other tabs are open.
-  const [chatFront, setChatFront] = useState(!location.document);
+  const chatWasFront = !location.document || !!navigationState.current.view?.chatFront;
+  const [chatFront, setChatFront] = useState(chatWasFront);
   const [chatFrontIn, setChatFrontIn] = useState(selected);
   if (chatFrontIn !== selected) {
     setChatFrontIn(selected);
-    setChatFront(!location.document);
+    setChatFront(chatWasFront);
   }
   // Going to a place in the conversation shows it: the sheet over it closes, and the chat
   // comes in front of the pane's tabs where they are in its place.
@@ -1312,8 +1375,11 @@ export function App() {
   if (revealShown !== reveal?.nonce) {
     setRevealShown(reveal?.nonce);
     if (reveal) {
-      closeSheet();
-      setChatFront(true);
+      // A step back to a place with a document in front has it in front again.
+      const known = navigationState.current.view?.chatFront !== undefined;
+      const shows = !(stepped && known) || chatWasFront;
+      if (shows) closeSheet();
+      setChatFront(shows);
     }
   }
   /** A tab of the pane is in front of the chat, in the chat's place. */
@@ -1493,18 +1559,21 @@ export function App() {
   const split = sideThread ? splitHere : undefined;
   const sideId = split ? sideThread?.id : undefined;
   const [keptReveals, setKeptReveals] = useState<Readonly<Record<string, PaneReveal>>>({});
-  const reveals = keepReveals(
-    keptReveals,
-    reveal,
-    [thread?.id, sideId].filter((id): id is string => !!id),
+  // A page takes the chats' place.
+  const chats = location.destination ? [] : [thread?.id, sideId].filter((id): id is string => !!id);
+  const places = Object.fromEntries(
+    chats.map((id) => [id, id === selected ? chatPlace : (chatsShown[id] ?? '')]),
   );
+  if (JSON.stringify(places) !== JSON.stringify(chatsShown)) setChatsShown(places);
+  const reveals = keepReveals(keptReveals, reveal, chats);
   if (reveals !== keptReveals) setKeptReveals(reveals);
   const fail = useCallback((error: unknown) => reportUnscoped(error), []);
   const presets = usePresets(fail);
   const chatgptOffered = useChatgptOffered(presets) === true;
   const chatgpt = useChatgpt(chatgptOffered);
   // "Add provider" over the setup wizard, with no Settings under it.
-  const [addingProvider, setAddingProvider] = useState(false);
+  // "Add provider" over the setup wizard, and what the wizard opened it on.
+  const [addingProvider, setAddingProvider] = useState<SheetOpening | null>(null);
   // Nothing River Pilot can use, after first run: no provider set up, or none to
   // take the default or a model in its place. A daemon too old to say
   // calls for setup only when no provider is set up at all.
@@ -1575,6 +1644,7 @@ export function App() {
       pressed(config, 'next_tab', event) ||
       pressed(config, 'focus_left_pane', event) ||
       pressed(config, 'focus_right_pane', event) ||
+      keyboardNavigationDirection(event, config) !== undefined ||
       (!context?.fromBrowser &&
         (pressed(config, 'find_in_chat', event) ||
           (hasCustomHeader() && isDisplacedMenuShortcut(config, event)))),
@@ -2435,6 +2505,17 @@ export function App() {
       void stop.then((unlisten) => unlisten()).catch(() => {});
     };
   }, [initialized, pumpIntents, transcripts, retryCloses, stateRef]);
+  const shownRef = useRef<Pick<Thread, 'id' | 'host'>[]>([]);
+  useEffect(() => {
+    shownRef.current = [thread, sideThread].filter((shown) => shown !== undefined);
+  }, [thread, sideThread]);
+  useEffect(() => {
+    if (!initialized) return;
+    return subscribeHostReturns((host) => {
+      const shown = shownRef.current.filter((entry) => entry.host === host);
+      if (shown.length) transcripts.reread(shown.map((entry) => entry.id));
+    });
+  }, [initialized, transcripts]);
   // Stop All Threads: one confirmation that says what the window sees will
   // happen, then the daemon stops every running turn and pauses every
   // persistent tick, and what waits, until Resume Stopped Threads (a restart
@@ -3432,14 +3513,24 @@ export function App() {
     },
     [setWarpCollapsed, navigate, navigation],
   );
+  /**
+   * Opens a thread just made, as a step of its own: Back returns to where it was asked for. The
+   * empty window, whose message box makes one, is no place to return to: the thread takes its place.
+   */
+  const showCreated = useCallback(
+    (id: string) => {
+      const { thread, destination } = navigation.getState().current.location;
+      select(id, { replace: !thread && !destination });
+    },
+    [navigation, select],
+  );
   /** Selects a created thread unless a later click created another or navigation moved since its click. */
   const selectCreated = useCallback(
     (id: string, atClick: Location) => {
       const unmoved = navigation.getState().current.location === atClick;
-      if (!closeRequested.current.has(id) && unmoved && lastCreate.current === id)
-        select(id, { replace: true });
+      if (!closeRequested.current.has(id) && unmoved && lastCreate.current === id) showCreated(id);
     },
-    [navigation, select],
+    [navigation, showCreated],
   );
   // Whether the New Thread dialog shows, as `createQuick`'s folder fallback
   // asks: as rendered, and at once where it opens the dialog itself.
@@ -3576,7 +3667,7 @@ export function App() {
       });
       if (opensAtOnce) {
         openedFrom.current.set(id, navigation.getState().current.location);
-        select(id, { replace: true });
+        showCreated(id);
       }
       const locationAtClick = navigation.getState().current.location;
       const creation = runThreadWorkflow(id, 'quick', settings ? undefined : config, {
@@ -3604,8 +3695,12 @@ export function App() {
           if (!awaitingRow.current.has(id)) return s;
           const position = s.threads.find((t) => t.id === id)?.position ?? created.position;
           const thread = { ...created, position };
+          const applied = applyMetadataEvent(s, { kind: 'thread', threadId: id, thread });
+          const pending = [...pendingIntents.current.values()]
+            .filter((intent) => intent.threadId === id)
+            .sort((a, b) => a.at - b.at);
           return hideClosing(
-            applyMetadataEvent(s, { kind: 'thread', threadId: id, thread }),
+            pending.length ? reapplyPending(applied, pending) : applied,
             closing.current,
           );
         });
@@ -3667,7 +3762,7 @@ export function App() {
       navigation,
       forgetCreated,
       setWarpCollapsed,
-      select,
+      showCreated,
       selectCreated,
       transcripts,
       fail,
@@ -3841,6 +3936,40 @@ export function App() {
   /** Forgets a create whose answer was lost, here only; a host row that arrives later is an ordinary row. */
   const [selectThreadIdsFn] = useState(createThreadIdsSelector);
   const threadIds = useSnapshot(snapshotStore, selectThreadIdsFn);
+  /**
+   * Whether Back and Forward pass over `place`: the empty window, which River Pilot shows when it
+   * has no thread to show; a chat whose thread is gone, deleted or discarded; or one that would
+   * look the same, as the page on screen does, or a thread's chat from a document of its put-away
+   * pane.
+   */
+  const passesOver = (place: Location) => {
+    const { thread, document, destination } = place;
+    if (!destination && (thread ? loaded && !threadIds.has(thread) : !document)) return true;
+    const shown = navigation.getState().current.location;
+    // A page is the same one whichever thread it was opened from.
+    if (destination && destination === shown.destination) return true;
+    const chat = (at: Location) => ({ ...at, document: undefined, statusEvent: undefined });
+    return (
+      !rightVisible &&
+      (!document || document.id === shown.document?.id) &&
+      samePlace(chat(place), chat(shown))
+    );
+  };
+  useLayoutEffect(() => {
+    passedOver.current = passesOver;
+  });
+  /** Where Back and Forward go: what their buttons and menu items name, or are off for want of. */
+  const steps = {
+    back: navigation.next('back', passesOver),
+    forward: navigation.next('forward', passesOver),
+  };
+  /** Whether each has somewhere to go. In setup, Back is the wizard's way back a step. */
+  const canGoBack = settingUp ? setupHasBack : !!steps.back;
+  const canGoForward = !settingUp && !!steps.forward;
+  useEffect(() => {
+    if (!isMac()) return;
+    invoke('set_history_menu', { back: canGoBack, forward: canGoForward }).catch(fail);
+  }, [canGoBack, canGoForward, fail]);
   const draftRecovery = useMemo(
     () => ({
       threadIds,
@@ -4164,6 +4293,7 @@ export function App() {
     const applyRows = (batch: Batch) => {
       const previous = rowsStore.get();
       const changes = rowsStore.apply(batch);
+      liveQueue.dropForRows(changes);
       transcripts.applyRows(changes);
       for (const thread of changes.threads) confirm(thread);
       for (const id of changes.deletedThreads) {
@@ -4227,6 +4357,10 @@ export function App() {
       }
       if (loaded && pigeons.current && event.kind === 'item' && event.item) pigeonPost(event.item);
     };
+    const liveQueue = createLiveQueue((threadId, item) => {
+      if (disposed) return;
+      transcripts.applyLive(threadId, item);
+    });
     const pendingResolvedItems: Item[] = [];
     // Local row batches and linked-host events arrive in bursts: coalesce both
     // into at most one window snapshot update per animation frame.
@@ -4269,11 +4403,19 @@ export function App() {
           // Open transcripts take item rows at once; the rest waits for the bootstrap.
           const changes = applyBatch(emptyRows, payload).changes;
           for (const thread of changes.threads) if (thread.forkedFrom) everForked.add(thread.id);
+          liveQueue.dropForRows(changes);
+          for (const item of changes.items) {
+            if (item.kind === 'tool' && item.state !== 'running' && item.tool?.name === 'exec') {
+              clearExecTrace(item.id);
+            }
+          }
           transcripts.applyRows(changes);
           buffered.push(payload);
         }),
         await listen<RuntimeEvent>('river-pilot-event', ({ payload }) => {
+          if (applyExecEvent(payload)) return;
           if (payload.thread?.forkedFrom) everForked.add(payload.thread.id);
+          liveQueue.dropForEvent(payload);
           transcripts.apply(payload);
           if (ready) applyPeer(payload);
           else {
@@ -4285,7 +4427,7 @@ export function App() {
           rowsStore.peer({ threadId: payload, changed: true });
         }),
         await listen<{ threadId: string; item: Item }>('river-pilot-live', ({ payload }) => {
-          transcripts.applyLive(payload.threadId, payload.item);
+          liveQueue.push(payload.threadId, payload.item);
         }),
         await listen<TranscriptStaleNotice>('river-pilot-transcript-stale', ({ payload }) => {
           if (!payload?.threads?.length) return;
@@ -4305,6 +4447,7 @@ export function App() {
         await listen('river-pilot-rebase', () => {
           // Another store: every cached page and row is from the old one.
           showFrame.cancel();
+          liveQueue.clear();
           pendingResolvedItems.length = 0;
           everForked.clear();
           transcripts.reset();
@@ -4563,12 +4706,16 @@ export function App() {
         for (const id of snapshot.deletedThreads ?? []) {
           everForked.delete(id);
           clearThreadPageData(id);
+          liveQueue.clear(id);
         }
         for (const thread of snapshot.threads ?? [])
           if (thread.deleted) {
             everForked.delete(thread.id);
             clearThreadPageData(thread.id);
+            liveQueue.clear(thread.id);
           }
+        // A frame from before these rows may show a reply deleted since.
+        liveQueue.clear();
         transcripts.applyRows(changes);
         transcripts.reconcileControls(rowsStore.get().threads.keys(), [
           ...rowsStore.get().items.values(),
@@ -4690,6 +4837,7 @@ export function App() {
       // selection and every open document register with the new session.
       stops.push(
         await listen('river-pilot-resync', () => {
+          liveQueue.clear();
           void loadHosts().catch(() => {});
           setSession((generation) => generation + 1);
           // A bootstrap the link interrupted has no cursor to resume; read the rows again.
@@ -4731,6 +4879,7 @@ export function App() {
     return () => {
       disposed = true;
       showFrame.cancel();
+      liveQueue.dispose();
       pendingResolvedItems.length = 0;
       stops.forEach((stop) => stop());
     };
@@ -4969,7 +5118,7 @@ export function App() {
     configRef.current = config;
   }, [config]);
   // Discard queued cold-catalog shortcut presses as soon as an overlay opens,
-  // selection changes, or the target thread's state changes.
+  // selection changes, or the target thread's model settings or host change.
   useLayoutEffect(() => {
     const queued = pendingCycle.current;
     if (!queued) return;
@@ -4978,8 +5127,6 @@ export function App() {
       !thread ||
       thread.id !== queued.threadId ||
       thread.deleted ||
-      thread.status === 'running' ||
-      thread.status === 'waiting' ||
       thread.model !== queued.model ||
       thread.effort !== queued.effort ||
       threadContextWindow(thread) !== queued.contextWindow ||
@@ -5167,14 +5314,20 @@ export function App() {
         case 'cycle_favorite_model':
         case 'cycle_effort':
         case 'cycle_context': {
-          if (!local || settings || palette) break;
+          // Read the live thread from the store so quick repeated presses
+          // before React commits (and presses right after creating or switching
+          // a thread) step from the latest optimistic selection.
+          const current = selectedRef.current
+            ? snapshotStore.threadById(stateRef.current).get(selectedRef.current)
+            : undefined;
+          if (!current || current.deleted || settings || palette) break;
           e.preventDefault();
-          if (e.repeat || local.status === 'running' || local.status === 'waiting') break;
+          if (e.repeat) break;
           const action = hit.action;
-          const initialModel = local.model || config.defaultModel;
-          const initialWindow = threadContextWindow(local);
+          const initialModel = current.model || config.defaultModel;
+          const initialWindow = threadContextWindow(current);
           // The efforts a model takes on the host that runs the thread.
-          const host = fileHost(local);
+          const host = fileHost(current);
           // Whether this window's daemon can list that host's models.
           const canListHost = !host || daemonCapabilities.includes(HOST_MODELS);
           // Accumulate successive cycle shortcuts while a catalog load for this
@@ -5182,9 +5335,9 @@ export function App() {
           const existing = pendingCycle.current;
           if (
             existing &&
-            existing.threadId === local.id &&
-            existing.model === local.model &&
-            existing.effort === local.effort &&
+            existing.threadId === current.id &&
+            existing.model === current.model &&
+            existing.effort === current.effort &&
             existing.contextWindow === initialWindow &&
             existing.host === host
           ) {
@@ -5258,14 +5411,14 @@ export function App() {
           // Only the host running this thread knows what its providers offer.
           const loading = canListHost ? ensureModelCatalog(config, host) : undefined;
           if (!loading) {
-            applyCycles(local, config, [{ action, ran }]);
+            applyCycles(current, config, [{ action, ran }]);
             break;
           }
           const queued: PendingCycle = {
-            threadId: local.id,
+            threadId: current.id,
             host,
-            model: local.model,
-            effort: local.effort,
+            model: current.model,
+            effort: current.effort,
             contextWindow: initialWindow,
             actions: [{ action, ran }],
           };
@@ -5273,20 +5426,18 @@ export function App() {
           void loading.then(() => {
             if (!cycleMounted.current || pendingCycle.current !== queued) return;
             pendingCycle.current = null;
-            const latest = stateRef.current;
-            const current = latest.threads.find((candidate) => candidate.id === queued.threadId);
+            if (selectedRef.current !== queued.threadId) return;
+            const resolved = snapshotStore.threadById(stateRef.current).get(queued.threadId);
             if (
-              !current ||
-              current.deleted ||
-              current.status === 'running' ||
-              current.status === 'waiting' ||
-              current.model !== queued.model ||
-              current.effort !== queued.effort ||
-              threadContextWindow(current) !== queued.contextWindow ||
-              fileHost(current) !== queued.host
+              !resolved ||
+              resolved.deleted ||
+              resolved.model !== queued.model ||
+              resolved.effort !== queued.effort ||
+              threadContextWindow(resolved) !== queued.contextWindow ||
+              fileHost(resolved) !== queued.host
             )
               return;
-            applyCycles(current, configRef.current, queued.actions);
+            applyCycles(resolved, configRef.current, queued.actions);
           });
           break;
         }
@@ -5430,6 +5581,7 @@ export function App() {
   }, [
     config,
     readRoots,
+    snapshotStore,
     stateRef,
     select,
     forgetPlacementSelection,
@@ -6181,34 +6333,37 @@ export function App() {
           {mirror ? paneButton('left') : listButton('left')}
           {!mirror && hiddenInbox}
           {(['back', 'forward'] as const).map((direction) => {
-            const destination = navigationState[direction].at(-1);
-            const label = direction === 'back' ? 'Back' : 'Forward';
-            // In setup, Back is the wizard's way back a step, where the step has one.
-            const somewhere = settingUp ? direction === 'back' && setupHasBack : !!destination;
+            const destination = steps[direction];
+            const name = direction === 'back' ? 'Back' : 'Forward';
+            const shortcut = label(
+              config,
+              direction === 'back' ? 'navigate_back' : 'navigate_forward',
+            );
             return (
-              <button
+              <HistoryButton
                 key={direction}
-                className="pane-toggle"
-                aria-label={label}
-                disabled={!somewhere}
-                title={
-                  !settingUp && destination ? `${label} to ${destinationTitle(destination)}` : label
+                direction={direction}
+                disabled={direction === 'back' ? !canGoBack : !canGoForward}
+                here={navigationState.current}
+                title={[
+                  !settingUp && destination ? `${name} to ${destinationTitle(destination)}` : name,
+                  shortcut && `(${shortcut})`,
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
+                go={() => goHistory(direction)}
+                places={() =>
+                  settingUp
+                    ? []
+                    : navigation
+                        .places(direction, passesOver)
+                        .slice(0, HISTORY_PLACES)
+                        .map((entry) => ({
+                          label: destinationTitle(entry),
+                          run: () => goHistory(direction, entry),
+                        }))
                 }
-                onClick={() => {
-                  goHistory(direction);
-                }}
-              >
-                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
-                  <path
-                    d={direction === 'back' ? 'M10 3 5 8l5 5' : 'm6 3 5 5-5 5'}
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-              </button>
+              />
             );
           })}
           {customHeader && (
@@ -6219,8 +6374,8 @@ export function App() {
               canOpenFile={!!thread && isLocal(thread)}
               canSplit={!!thread && !activity && thread.placement !== 'retired'}
               inSplit={!!split && !activity}
-              canNavigateBack={settingUp ? setupHasBack : navigationState.back.length > 0}
-              canNavigateForward={!settingUp && navigationState.forward.length > 0}
+              canNavigateBack={canGoBack}
+              canNavigateForward={canGoForward}
               devDebug={devDebug}
               newThread={menuNewThread}
               newThreadDialog={menuNewThreadDialog}
@@ -6249,6 +6404,7 @@ export function App() {
           {initialized && !settingUp && !sharedClient && config.connections !== undefined && (
             <PhonesButton
               connections={config.connections}
+              hostedRelays={config.hostedRelays}
               moving={config.phonesMoving ?? undefined}
               movingOn={config.phones?.enabled}
               iosApp={presets?.find((preset) => preset.iosAppUrl)}
@@ -6606,7 +6762,12 @@ export function App() {
                                     key={revealHere ? `${shown.id}:${revealHere.nonce}` : shown.id}
                                     reveal={revealHere?.itemId}
                                     revealNeed={revealHere?.needId}
-                                    revealLatest={!!revealHere && !revealHere.itemId}
+                                    revealLatest={
+                                      !!revealHere &&
+                                      !revealHere.itemId &&
+                                      revealHere.openAt === undefined
+                                    }
+                                    openAt={revealHere?.openAt}
                                     fileDrop={paneDrop ?? registerFileDrop}
                                     threadDrop={registerThreadDrop}
                                     fork={
@@ -6643,7 +6804,7 @@ export function App() {
               prepare={workspaceRequired ? (launched?.root ?? '') : undefined}
               config={config}
               presets={presets}
-              addProvider={() => setAddingProvider(true)}
+              addProvider={setAddingProvider}
               providers={() => setSettings('endpoints')}
               setUp={setUpWelcome}
               startFirstThread={async () => !!(await createQuick())}
@@ -6807,7 +6968,7 @@ export function App() {
                 setState((s) =>
                   applyMetadataEvent(s, { kind: 'thread', threadId: t.id, thread: t }),
                 );
-                select(t.id, { replace: true });
+                showCreated(t.id);
                 setCreating(false);
               }}
             />
@@ -6909,9 +7070,10 @@ export function App() {
         <SetupAddProvider
           config={config}
           presets={presets}
+          opening={addingProvider}
           chatgpt={chatgpt}
           setUp={setUpWelcome}
-          close={() => setAddingProvider(false)}
+          close={() => setAddingProvider(null)}
           fail={fail}
         />
       )}
@@ -7449,6 +7611,37 @@ const SidebarThread = memo(function SidebarThread({
         edits={edits}
         details={pending ? [`Not confirmed yet: ${pending}`] : undefined}
       />
+      {pending ? (
+        <span className="thread-meta thread-pending">Pending</span>
+      ) : (
+        !compact && <ThreadMeta thread={t} onClick={open} />
+      )}
+      <ThreadActions t={t} closes={closes} handlers={handlers} />
+      <ThreadPullRequests threadId={t.id} />
+      <ThreadSimulators threadId={t.id} />
+      <span className="thread-host" aria-describedby={`thread-tooltip-${t.id}`} onClick={open}>
+        <HostGlyph thread={t} />
+      </span>
+      {totalNeeds > 0 && (
+        <button
+          className="thread-needs-human"
+          title={needsLabel}
+          aria-label={needsLabel}
+          onClick={() => {
+            if (hiddenSubthreadNeeds > 0) {
+              handlers.current.expandSubthreads(t.id);
+              if (needs === 0) return;
+            }
+            if (rowSelected) {
+              window.dispatchEvent(new CustomEvent(OPEN_WORKSPACE_VIEW, { detail: 'needs' }));
+            } else {
+              handlers.current.openFromSidebar(t.id);
+            }
+          }}
+        >
+          {totalNeeds}
+        </button>
+      )}
       {hasSubthreads && (
         <button
           type="button"
@@ -7484,37 +7677,6 @@ const SidebarThread = memo(function SidebarThread({
           )}
         </button>
       )}
-      {pending ? (
-        <span className="thread-meta thread-pending">Pending</span>
-      ) : (
-        !compact && <ThreadMeta thread={t} onClick={open} />
-      )}
-      {totalNeeds > 0 && (
-        <button
-          className="thread-needs-human"
-          title={needsLabel}
-          aria-label={needsLabel}
-          onClick={() => {
-            if (hiddenSubthreadNeeds > 0) {
-              handlers.current.expandSubthreads(t.id);
-              if (needs === 0) return;
-            }
-            if (rowSelected) {
-              window.dispatchEvent(new CustomEvent(OPEN_WORKSPACE_VIEW, { detail: 'needs' }));
-            } else {
-              handlers.current.openFromSidebar(t.id);
-            }
-          }}
-        >
-          {totalNeeds}
-        </button>
-      )}
-      <ThreadPullRequests threadId={t.id} />
-      <ThreadSimulators threadId={t.id} />
-      <span className="thread-host" aria-describedby={`thread-tooltip-${t.id}`} onClick={open}>
-        <HostGlyph thread={t} />
-      </span>
-      <ThreadActions t={t} closes={closes} handlers={handlers} />
     </div>
   );
 });
@@ -8357,8 +8519,9 @@ const SidebarRowSlot = memo(function SidebarRowSlot({
 }) {
   const t = node.thread;
   const { current, rowSelected, unread } = useRowSelection(selectionStore, t.id, t.unread);
+  const presenceStore = useMemo(() => draftPresenceFor(t.id), [t.id]);
   const getDraft = useCallback(() => hasComposerDraft(t), [t]);
-  const draft = useActivitySafeStore(draftPresenceStore, getDraft);
+  const draft = useActivitySafeStore(presenceStore, getDraft);
   const getSlice = useMemo(() => {
     const select = (env: SidebarRowEnv): SidebarRowSlice => {
       const pair = env.pairShown;

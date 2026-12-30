@@ -302,6 +302,10 @@ test('the phones scenes answer everything Settings → Phones reads', async () =
     'phones-leaked',
     'phones-moving',
     'phones-move-now',
+    'phones-hosted',
+    'phones-hosted-full',
+    'phones-direct-only',
+    'phones-new-code',
   ] as const) {
     const report = installHost(scenes[name]);
     for (const method of ['phones', 'phone_addresses', 'phone_pair', 'phone_pair_state'])
@@ -317,7 +321,11 @@ test('the phones scenes answer everything Settings → Phones reads', async () =
       expect((config as { phonesMoving?: unknown }).phonesMoving, name).toBe(
         'sams-mac.tail1234.ts.net',
       );
-    } else expect(config.connections, name).toMatchObject({ phones: true, relays: 'public' });
+    } else {
+      expect(config.connections, name).toMatchObject({ phones: true, relays: 'public' });
+      const chosen = /hosted|direct|new-code/.test(name);
+      expect(!!(config as { hostedRelays?: unknown }).hostedRelays, name).toBe(chosen);
+    }
     expect([...report.unanswered], name).toEqual([]);
     clearMocks();
   }

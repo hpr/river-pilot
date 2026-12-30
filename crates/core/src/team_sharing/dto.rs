@@ -435,48 +435,6 @@ impl ExternalBrief {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ExternalGrantSummary {
-    pub share_id: String,
-    pub target_kind: ShareTargetKind,
-    pub target_id: String,
-    pub title: String,
-    pub permission: SharePermission,
-    #[serde(default)]
-    pub writes_paused: bool,
-    pub version: i64,
-    #[serde(default)]
-    pub host_ids: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ExternalGrantsList {
-    #[serde(default = "default_dto_version")]
-    pub version: u32,
-    pub share_set_version: i64,
-    #[serde(default)]
-    pub truncated: bool,
-    #[serde(default)]
-    pub grants: Vec<ExternalGrantSummary>,
-}
-
-impl ExternalGrantsList {
-    pub fn bounded(mut self, budget_bytes: usize) -> Result<Self> {
-        while serialized_len(&self)? > budget_bytes && !self.grants.is_empty() {
-            let keep = self.grants.len() / 2;
-            self.grants.truncate(keep);
-            self.truncated = true;
-        }
-        ensure!(
-            serialized_len(&self)? <= budget_bytes,
-            "ExternalGrantsList exceeds {budget_bytes}-byte wire budget"
-        );
-        Ok(self)
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalContextKind {

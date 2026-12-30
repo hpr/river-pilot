@@ -885,20 +885,32 @@ impl Live {
     }
 }
 
-fn live_msg((thread, item): &(String, String), sent: Option<&Value>, latest: &Value) -> DataMsg {
-    let text = |value: &Value| value["text"].as_str().map(str::to_owned);
-    let without_text = |value: &Value| {
-        let mut value = value.clone();
-        if let Some(object) = value.as_object_mut() {
-            object.remove("text");
-            object.remove("rev");
-        }
-        value
+fn same_except_text_and_rev(a: &Value, b: &Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return a == b;
     };
+    let mut a_count = 0usize;
+    for (key, value) in a {
+        if key == "text" || key == "rev" {
+            continue;
+        }
+        a_count += 1;
+        if b.get(key) != Some(value) {
+            return false;
+        }
+    }
+    let b_count = b
+        .keys()
+        .filter(|key| *key != "text" && *key != "rev")
+        .count();
+    a_count == b_count
+}
+
+fn live_msg((thread, item): &(String, String), sent: Option<&Value>, latest: &Value) -> DataMsg {
     if let Some(sent) = sent
-        && let (Some(before), Some(after)) = (text(sent), text(latest))
-        && after.starts_with(&before)
-        && without_text(sent) == without_text(latest)
+        && let (Some(before), Some(after)) = (sent["text"].as_str(), latest["text"].as_str())
+        && after.starts_with(before)
+        && same_except_text_and_rev(sent, latest)
     {
         return DataMsg::Live {
             thread: thread.clone(),
@@ -961,18 +973,22 @@ impl Rebuilt {
             );
             return None;
         };
-        let text = held["text"].as_str().unwrap_or_default();
-        if text.len() as u64 != from {
+        let held_len = held["text"].as_str().map_or(0, str::len);
+        if held_len as u64 != from {
             error!(
                 thread = key.0,
                 item = key.1,
                 from,
-                held = text.len(),
+                held = held_len,
                 "a live append that does not extend the held text"
             );
             return None;
         }
-        held["text"] = Value::String(format!("{text}{append}"));
+        if let Some(Value::String(text)) = held.get_mut("text") {
+            text.push_str(&append);
+        } else {
+            held["text"] = Value::String(append);
+        }
         if let Some(rev) = rev {
             held["rev"] = rev.into();
         }
@@ -1073,6 +1089,29 @@ mod tests {
             .apply(thread, item, from, append, whole, rev)
             .expect("the append extends the held text");
         assert_eq!((&held["text"], &held["rev"]), (&json!("hello"), &json!(9)));
+    }
+
+    #[test]
+    fn live_msg_sends_whole_item_when_metadata_other_than_text_or_rev_changes() {
+        let key = ("thread".to_owned(), "item".to_owned());
+        let base = json!({"id":"item","state":"running","text":"he","rev":1});
+        for changed in [
+            json!({"id":"item","state":"running","text":"hello","rev":2,"phase":"final_answer"}),
+            json!({"id":"item","text":"hello","rev":2}),
+            json!({"id":"item","state":"complete","text":"hello","rev":2}),
+        ] {
+            let DataMsg::Live { whole, .. } = live_msg(&key, Some(&base), &changed) else {
+                panic!("expected DataMsg::Live");
+            };
+            assert!(
+                whole.is_some(),
+                "metadata change must emit a whole frame: {changed}"
+            );
+        }
+        assert!(same_except_text_and_rev(
+            &json!({"id":"item","state":"running","text":"a","rev":1}),
+            &json!({"id":"item","state":"running","text":"abcdef","rev":9}),
+        ));
     }
 
     #[test]
@@ -1278,6 +1317,7 @@ mod tests {
                 shared: false,
                 os: None,
                 home: None,
+                iroh: None,
             };
             let serve_core = core.clone();
             let serve_clients = clients.clone();
@@ -1418,6 +1458,7 @@ mod tests {
             shared: false,
             os: None,
             home: None,
+            iroh: None,
         };
         let serve_core = core.clone();
         let serve_clients = clients.clone();

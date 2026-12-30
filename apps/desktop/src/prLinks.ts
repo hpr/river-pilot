@@ -269,6 +269,30 @@ function githubPath(found: Repository) {
   return found.url.slice('https://github.com/'.length);
 }
 
+/**
+ * Lower-case short names of known non-workspace repositories (`repositories`
+ * and attached `prs`) whose bare mention in prose can make `#N` ambiguous.
+ */
+export function otherRepositoryNames(
+  repoUrl?: string,
+  repositories: readonly string[] = [],
+  prs?: PrContext,
+): string[] {
+  const workspace = githubRepository(repoUrl);
+  if (!workspace) return [];
+  const names = new Set<string>();
+  for (const url of repositories) {
+    const found = githubRepository(url);
+    if (found && found.path !== workspace.path) names.add(found.name);
+  }
+  for (const url of prs?.known ? prs.prs : []) {
+    const match = pullRequest.exec(url);
+    const found = match && repository(match[1], match[2]);
+    if (found && found.path !== workspace.path) names.add(found.name);
+  }
+  return [...names];
+}
+
 function githubRepository(value?: string): Repository | undefined {
   const match =
     value && new RegExp(`^https://github\\.com/(${owner})/(${repo})/?$`, 'i').exec(value);

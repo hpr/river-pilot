@@ -82,3 +82,15 @@ it('opens below a trigger near the top of a short transcript, never past the win
   expect(Number.parseFloat(menu.style.maxHeight)).toBeLessThanOrEqual(600 - 62 - 8);
   expect(menu.querySelectorAll('.running-row button')).toHaveLength(24);
 });
+
+it('closes on Escape, but not on the one that drops a half-typed word in an input method', async () => {
+  await openAt(500);
+  const press = (init: KeyboardEventInit = {}) =>
+    act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', ...init }));
+    });
+  await press({ keyCode: 229 });
+  expect(document.querySelector('.running-popover')).not.toBeNull();
+  await press();
+  expect(document.querySelector('.running-popover')).toBeNull();
+});

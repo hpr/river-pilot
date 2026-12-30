@@ -9,6 +9,7 @@
 // answers, which is safe to repeat.
 
 import { registeredExtensions } from '@river-pilot-extensions';
+import { givenWindow } from './givenWindow';
 
 /** The deletion the window last cleared what it keeps for, by its id. */
 export const SETTLED_KEY = 'river-pilot-delete-history-settled';
@@ -16,6 +17,9 @@ export const SETTLED_KEY = 'river-pilot-delete-history-settled';
 export const OPENED_KEY = 'river-pilot-delete-history-opened';
 /** Session-only registry of mode-owned ephemeral browser tab IDs awaiting cleanup across reloads. */
 export const EPHEMERAL_BROWSER_SESSION_KEY = 'river-pilot-ephemeral-browser-tabs';
+
+/** What a window but the first keeps for itself (`windowStorage.ts`), in its session storage. */
+export const WINDOW_HELD_KEY = 'river-pilot-window';
 
 /** Reads and removes any mode-owned ephemeral browser tab IDs saved in `session`. */
 export function drainEphemeralBrowserTabs(session: Storage = sessionStorage): string[] {
@@ -43,6 +47,7 @@ export const KEPT_STORAGE = [
   'river-pilot-palette',
   'river-pilot-user-theme',
   'river-pilot-setup-examples-hidden',
+  'river-pilot-provider-promo-dismissed',
   'river-pilot-sortie-sound',
   'river-pilot-sortie-version',
   ...registeredExtensions.flatMap((extension) => extension.keptStorage ?? []),
@@ -101,6 +106,7 @@ export const HISTORY_STORAGE = [
   'river-pilot-brief-ack-ledger',
   'river-pilot-simulator-view:',
   EPHEMERAL_BROWSER_SESSION_KEY,
+  WINDOW_HELD_KEY,
 ];
 
 /**
@@ -117,7 +123,16 @@ export function clearStoredHistory(
   for (const key of Object.keys(storage)) {
     if (everything || !KEPT_STORAGE.includes(key)) storage.removeItem(key);
   }
+  forgetWindow(session);
+}
+
+/**
+ * Clears `session`. A window the host gave what it kept starts with none of
+ * it: that names the threads and the search of the history deleted.
+ */
+export function forgetWindow(session: Storage = sessionStorage) {
   session.clear();
+  if (givenWindow()) session.setItem(WINDOW_HELD_KEY, '{}');
 }
 
 /**

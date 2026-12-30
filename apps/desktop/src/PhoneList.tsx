@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { backend } from './api';
 import { useEscape } from './hooks';
+import { escapeKey } from './keys';
 import { NETWORKS, REPORTED, connectionKind, day, deviceType, lastActive } from './phoneText';
 import type { PairedPhone } from './types';
 
@@ -178,7 +179,7 @@ function PhoneRow({ phone, onRevoke }: { phone: PairedPhone; onRevoke(): void })
             defaultValue={phone.name}
             disabled={saving}
             onKeyDown={(event) => {
-              if (event.key === 'Escape') {
+              if (escapeKey(event.nativeEvent)) {
                 event.preventDefault();
                 event.stopPropagation();
                 stop();

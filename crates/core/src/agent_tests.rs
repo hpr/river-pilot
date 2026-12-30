@@ -1606,6 +1606,7 @@ async fn a_notification_that_fails_to_display_reaches_its_agent_without_holding_
         item: Box::new(item),
         input_id: String::new(),
         priority: crate::notify::Priority::Normal,
+        alert_text: None,
     };
     let (done, finished) = std::sync::mpsc::channel();
     let worker = core.clone();
@@ -1667,6 +1668,7 @@ async fn a_notification_on_an_unread_thread_publishes_its_raised_count() -> Resu
             item: Box::new(item),
             input_id: String::new(),
             priority: crate::notify::Priority::Normal,
+            alert_text: None,
         };
         try_emit(&core, &id, event)?;
     }
@@ -1971,7 +1973,14 @@ async fn published_threads_get_zero_host_tools_and_cannot_escape_read_only() -> 
         .collect();
     assert_eq!(
         available,
-        ["search", "read_file", "view_image", "compact", "skill_use"]
+        [
+            "search",
+            "read_file",
+            "view_image",
+            "compact",
+            "skill_use",
+            "cancel_tool",
+        ]
     );
 
     // Direct calls to RiverPilotHost::call are refused and leave thread state untouched.
@@ -2036,7 +2045,7 @@ async fn an_idle_status_settles_and_tells_watchers_in_one_commit() -> Result<()>
         [&worker, &caller],
     )?;
     store.conn.execute(
-        "INSERT INTO watches VALUES(?1,'thread',?2)",
+        "INSERT INTO watches(subscriber,scope,target) VALUES(?1,'thread',?2)",
         [&caller, &worker],
     )?;
     let state = Arc::new(State::new(
@@ -2499,5 +2508,148 @@ async fn mark_read_falls_back_before_upgrade_backfill_and_uses_fast_path_after()
         |row| row.get(0),
     )?;
     assert_eq!(remaining, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_oversized_saved_instructions_still_open_and_run_with_plain_note() -> Result<()> {
+    let limit = crate::instructions::MAX_BYTES;
+    let root = tempfile::tempdir()?;
+    let workspace = root.path().join("workspace");
+    fs_err::create_dir_all(&workspace)?;
+    let mut store = Store::open(root.path())?;
+    let id = uuid::Uuid::new_v4().to_string();
+    store.create(
+        &id,
+        "Legacy oversized instructions",
+        Workspace {
+            cwd: workspace.to_string_lossy().into_owned(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        },
+    )?;
+    // Simulate a pre-cap thread row already stored in SQLite with > 32 KiB
+    // saved instructions (with multi-byte UTF-8 straddling the 32 KiB boundary).
+    let oversized = format!("{}{}", "a".repeat(limit - 1), "é".repeat(512));
+    assert!(oversized.len() > limit);
+    let mut thread = store.thread(&id)?;
+    thread.instructions = oversized.clone();
+    store.save_thread(&thread)?;
+
+    // Existing thread still opens and accepts unrelated patches.
+    let reopened = store.thread(&id)?;
+    assert_eq!(reopened.instructions.len(), oversized.len());
+    let renamed = store.patch(json!({"id": id, "title": "Still opens"}))?;
+    assert_eq!(renamed.title, "Still opens");
+
+    // A new over-cap instructions patch is refused and names Thread instructions + the limit.
+    let err = store
+        .patch(json!({"id": id, "instructions": format!("{oversized}!")}))
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("Thread instructions"), "{msg}");
+    assert!(msg.contains(&limit.to_string()), "{msg}");
+
+    // Running the existing thread caps the prompt copy with a plain visible note (never silent).
+    let state = Arc::new(State::new(
+        Install {
+            root: root.path().into(),
+            resource_dir: root.path().into(),
+            system_config_dir: root.path().into(),
+            version: "test".into(),
+        },
+        store,
+        Config::default(),
+        None,
+    )?);
+    let core = Core::new(state, Arc::new(Recorder::default()), Arc::new(NoopPlatform));
+    let host = crate::agent::test_river_pilot_host(&core, &renamed);
+    let delivered = host
+        .thread_instructions()?
+        .expect("saved thread instructions");
+    assert!(
+        delivered.contains("truncated") && delivered.contains(&limit.to_string()),
+        "legacy saved instructions must carry a visible truncation note, got tail {:?}",
+        &delivered[delivered.len().saturating_sub(120)..]
+    );
+    assert!(
+        delivered.len() <= limit + 128,
+        "legacy saved instructions must be bounded near {limit} bytes, got {}",
+        delivered.len()
+    );
+    assert!(delivered.starts_with(&"a".repeat(limit - 1)));
+
+    // Pre-upgrade thread with an already-attached oversized instructions_file
+    // (including multi-byte UTF-8 straddling the 32 KiB boundary) also opens
+    // and runs with a visible truncation note instead of failing every model call.
+    fs_err::create_dir_all(workspace.join(".git"))?;
+    let legacy_file = workspace.join("roles/legacy.md");
+    fs_err::create_dir_all(legacy_file.parent().unwrap())?;
+    fs_err::write(&legacy_file, &oversized)?;
+    let file_id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = core.state.store.lock();
+        store.create(
+            &file_id,
+            "Legacy oversized file instructions",
+            Workspace {
+                cwd: workspace.to_string_lossy().into_owned(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        let mut thread = store.thread(&file_id)?;
+        thread.instructions_file = Some("roles/legacy.md".into());
+        thread.instructions = oversized.clone();
+        store.save_thread(&thread)?;
+    }
+    let file_thread = core.state.store.lock().thread(&file_id)?;
+    let file_host = crate::agent::test_river_pilot_host(&core, &file_thread);
+    let delivered_file = file_host
+        .thread_instructions()?
+        .expect("capped legacy file instructions");
+    assert!(
+        delivered_file.contains("roles/legacy.md")
+            && delivered_file.contains("truncated")
+            && delivered_file.contains(&limit.to_string()),
+        "legacy file instructions must carry a visible note naming the file and limit, got tail {:?}",
+        &delivered_file[delivered_file.len().saturating_sub(140)..]
+    );
+    assert!(
+        delivered_file.len() <= limit + 160,
+        "legacy file instructions must be bounded near {limit} bytes, got {}",
+        delivered_file.len()
+    );
+    assert!(delivered_file.starts_with(&"a".repeat(limit - 1)));
+    // Mirrored text now holds the capped copy too, while attaching a NEW oversized
+    // file is still refused.
+    assert_eq!(
+        core.state.store.lock().thread(&file_id)?.instructions,
+        delivered_file
+    );
+    let new_err = core
+        .state
+        .store
+        .lock()
+        .update_instructions(
+            &file_id,
+            &delivered_file,
+            Some("roles/legacy.md"),
+            None,
+            Some("roles/legacy.md"),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{new_err:#}").contains(&limit.to_string()),
+        "{new_err:#}"
+    );
     Ok(())
 }

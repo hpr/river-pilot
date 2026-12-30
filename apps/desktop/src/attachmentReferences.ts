@@ -40,6 +40,7 @@ export interface AttachmentLink {
 }
 
 export function attachmentLinks(text: string): AttachmentLink[] {
+  if (!text.includes('](')) return [];
   const links: AttachmentLink[] = [];
   for (const match of text.matchAll(LINK)) {
     const target = match[2] ?? match[3];

@@ -554,6 +554,52 @@ describe('Command and Control on macOS', () => {
   });
 });
 
+describe('Back and Forward keys', () => {
+  /** Alt with an arrow, pressed in a message box. */
+  const arrow = (name: string) =>
+    key({
+      key: name,
+      code: name,
+      metaKey: false,
+      target: document.createElement('textarea'),
+    });
+  const left = arrow('ArrowLeft');
+  /** The table a host sends, with `patch` over the defaults. */
+  const table = (patch: Partial<Record<KeyAction, string[]>>) => ({
+    ...defaultConfig,
+    keybindings: {
+      chords: { navigate_back: ['cmd+['], navigate_forward: ['cmd+]'], ...patch },
+      bindings: {},
+      errors: [],
+    },
+  });
+
+  it.each(['Linux x86_64', 'Win32'])('are Alt with an arrow too on %s', (platform) => {
+    vi.stubGlobal('navigator', { platform });
+    for (const config of [defaultConfig, table({})]) {
+      expect(resolve(config, left)?.action).toBe('navigate_back');
+      expect(resolve(config, arrow('ArrowRight'))?.action).toBe('navigate_forward');
+      expect(chords(config, 'navigate_back')).toEqual(['alt+arrowleft', 'cmd+[']);
+      expect(label(config, 'navigate_back')).toBe('Alt+←');
+    }
+  });
+
+  it('leave ⌥← to the text on a Mac, where it moves by a word', () => {
+    vi.stubGlobal('navigator', { platform: 'MacIntel' });
+    expect(resolve(table({}), left)).toBeNull();
+    expect(label(table({}), 'navigate_back')).toBe('⌘[');
+  });
+
+  it('are the user’s alone once changed, and give way to another action', () => {
+    vi.stubGlobal('navigator', { platform: 'Linux x86_64' });
+    expect(chords(table({ navigate_back: ['cmd+j'] }), 'navigate_back')).toEqual(['cmd+j']);
+    expect(chords(table({ navigate_back: [] }), 'navigate_back')).toEqual([]);
+    const taken = table({ previous_tab: ['alt+arrowleft'] });
+    expect(resolve(taken, left)?.action).toBe('previous_tab');
+    expect(chords(taken, 'navigate_back')).toEqual(['cmd+[']);
+  });
+});
+
 describe('Control elsewhere', () => {
   it('stands for Command, as there is no Command key', () => {
     vi.stubGlobal('navigator', { platform: 'Linux x86_64' });

@@ -108,6 +108,9 @@ describe("Sortie's version tabs", () => {
     watch.click();
     expect('sortieWatch' in root.dataset).toBe(true);
     expect(watch.getAttribute('aria-pressed')).toBe('true');
+    // An input method takes Escape to drop a word half typed in the message box.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 229 }));
+    expect('sortieWatch' in root.dataset).toBe(true);
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     expect('sortieWatch' in root.dataset).toBe(false);
     expect(watch.getAttribute('aria-pressed')).toBe('false');
@@ -240,11 +243,11 @@ describe('a text box drawn narrower than it is laid out', () => {
     vi.spyOn(area, 'clientWidth', 'get').mockReturnValue(500);
     vi.spyOn(area, 'getBoundingClientRect').mockReturnValue({ width: 420 } as DOMRect);
     const widths: string[] = [];
-    const append = document.body.append.bind(document.body);
-    vi.spyOn(document.body, 'append').mockImplementation((...nodes) => {
-      for (const node of nodes)
-        if (node instanceof HTMLTextAreaElement) widths.push(node.style.width);
-      append(...nodes);
+    vi.spyOn(HTMLTextAreaElement.prototype, 'scrollHeight', 'get').mockImplementation(function (
+      this: HTMLTextAreaElement,
+    ) {
+      if (this !== area && !widths.length) widths.push(this.style.width);
+      return 50;
     });
     fitTextHeight(area);
     // The copy its text is measured in wraps where the box's own text does.

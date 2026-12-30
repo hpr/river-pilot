@@ -1,3 +1,142 @@
+/// Peer link capability indicating a daemon persists and inherits
+/// `Warp::standing_orders` on its threads.
+pub const WARP_STANDING_ORDERS_CAPABILITY: &str = "warp-standing-orders";
+
+/// Verifies every remote host in `hosts` is connected and advertises
+/// [`WARP_STANDING_ORDERS_CAPABILITY`] before applying or joining non-empty
+/// warp standing orders across hosts.
+pub(crate) fn require_warp_orders_support<'a>(
+    core: &Core,
+    hosts: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let own = core.state.host.as_str();
+    let mut seen = std::collections::HashSet::new();
+    for host in hosts {
+        if host.is_empty() || host == own || !seen.insert(host) {
+            continue;
+        }
+        let Some(peer) = core.state.peers.get(host) else {
+            bail!(
+                "Cannot use warp standing orders while remote host {host} is offline or unlinked; connect and update River Pilot on {host} first"
+            );
+        };
+        if !peer.session.connected() {
+            bail!(
+                "Cannot use warp standing orders while {} ({host}) is offline",
+                peer.name
+            );
+        }
+        if !peer.runs(WARP_STANDING_ORDERS_CAPABILITY) {
+            bail!(
+                "{} ({host}) runs an older River Pilot that ignores warp standing orders; update River Pilot there before setting or joining ordered warps",
+                peer.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Verifies every known linked host (configured in `hosts.toml`, registered in
+/// `Peers` even if currently disconnected, or hosting any warp member) is
+/// connected and advertises [`WARP_STANDING_ORDERS_CAPABILITY`] before setting
+/// non-empty warp standing orders.
+pub(crate) fn require_local_peers_support_warp_orders<'a>(
+    core: &Core,
+    store: &Store,
+    extra_hosts: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    if let Some(name) = core
+        .state
+        .peers
+        .unready_personal_peer_names()
+        .into_iter()
+        .next()
+    {
+        bail!(
+            "Cannot set warp standing orders while linked host {name:?} is disconnected or outdated; connect and update River Pilot on {name:?} first"
+        );
+    }
+    let mut shared_hosts = store.remembered_shared_hosts().unwrap_or_default();
+    for peer in core.state.peers.all() {
+        if peer.is_shared() {
+            shared_hosts.insert(peer.host.clone());
+        } else {
+            shared_hosts.remove(&peer.host);
+        }
+    }
+    let mut host_ids: Vec<String> = extra_hosts.into_iter().map(str::to_owned).collect();
+    host_ids.extend(core.state.peers.personal_peer_host_ids());
+    host_ids.extend(
+        store
+            .threads()?
+            .into_iter()
+            .filter(|t| t.host != core.state.host)
+            .map(|t| t.host),
+    );
+    host_ids.extend(store.remembered_peer_hosts()?);
+    host_ids.retain(|host| !shared_hosts.contains(host));
+    let refs: Vec<&str> = host_ids.iter().map(String::as_str).collect();
+    require_warp_orders_support(core, refs)
+}
+
+/// Transitive compatibility gate across multi-hop linked meshes (`A–B–C`):
+/// checks every direct peer of this host, then queries every connected peer
+/// not yet in `visited` so downstream legacy/offline hosts block setting warp
+/// standing orders before any warp update can be relayed.
+pub(crate) fn require_mesh_supports_warp_orders<'a>(
+    core: &'a Core,
+    visited: &'a mut HashSet<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+        {
+            let store = core.state.store.lock();
+            require_local_peers_support_warp_orders(core, &store, [])?;
+        }
+        visited.insert(core.state.host.clone());
+        let peer_ids: Vec<String> = core
+            .state
+            .peers
+            .personal_peer_host_ids()
+            .into_iter()
+            .filter(|id| !visited.contains(id))
+            .collect();
+        for peer_id in peer_ids {
+            if visited.contains(&peer_id) {
+                continue;
+            }
+            let Some(peer) = core.state.peers.get(&peer_id) else {
+                bail!(
+                    "Cannot set warp standing orders while linked host {peer_id} is offline; connect and update River Pilot there first"
+                );
+            };
+            if !peer.session.connected() {
+                bail!(
+                    "Cannot set warp standing orders while {} ({peer_id}) is offline; connect and update River Pilot there first",
+                    peer.name
+                );
+            }
+            if !peer.runs(WARP_STANDING_ORDERS_CAPABILITY) {
+                bail!(
+                    "{} ({peer_id}) runs an older River Pilot that ignores warp standing orders; update River Pilot there before setting warp standing orders",
+                    peer.name
+                );
+            }
+            visited.insert(peer_id.clone());
+            let visited_list: Vec<&str> = visited.iter().map(String::as_str).collect();
+            let req = crate::session::Request::PeerEvent {
+                id: format!("warp-orders-ready-{}", Uuid::new_v4()),
+                body: json!({"op": "warp_orders_ready", "visited": visited_list}),
+            };
+            crate::peers::forward(core, &peer_id, req)
+                .await
+                .with_context(|| {
+                    format!("checking downstream peers of {} ({peer_id})", peer.name)
+                })?;
+        }
+        Ok(())
+    })
+}
+
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
@@ -112,6 +251,20 @@ pub struct Warp {
         rename = "sharedHost"
     )]
     pub shared_host: Option<String>,
+    /// Lane-wide standing orders inherited live by every thread in this warp
+    /// on each turn via `Durable::ThreadInstructions`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "standingOrders"
+    )]
+    pub standing_orders: Option<String>,
+}
+
+impl Warp {
+    pub fn standing_orders_str(&self) -> &str {
+        self.standing_orders.as_deref().unwrap_or("")
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -121,14 +274,20 @@ pub enum WarpOp {
     Create {
         name: String,
     },
+    SetOrders {
+        /// Warp id or name. set_orders: the warp whose standing orders to set; omit for this thread's warp. dissolve: the warp to remove; threads, parent relationships, files, and worktrees are preserved. assign: omit to take the thread out of its warp. spawn: the warp to spawn into; omit for this thread's warp. Another warp than this thread's needs relationship=top_level and a thread that acts for the user.
+        warp: Option<String>,
+        /// Lane-wide standing orders inherited live by every thread in the warp; empty clears.
+        standing_orders: String,
+    },
     Dissolve {
-        /// Warp id or name. dissolve: the warp to remove; threads, parent relationships, files, and worktrees are preserved. assign: omit to take the thread out of its warp. spawn: the warp to spawn into; omit for this thread's warp. Another warp than this thread's needs relationship=top_level and a thread that acts for the user.
+        /// Warp id or name. set_orders: the warp whose standing orders to set; omit for this thread's warp. dissolve: the warp to remove; threads, parent relationships, files, and worktrees are preserved. assign: omit to take the thread out of its warp. spawn: the warp to spawn into; omit for this thread's warp. Another warp than this thread's needs relationship=top_level and a thread that acts for the user.
         warp: String,
     },
     Assign {
         /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; omit it to stop reporting to any thread.
         thread: Option<String>,
-        /// Warp id or name. dissolve: the warp to remove; threads, parent relationships, files, and worktrees are preserved. assign: omit to take the thread out of its warp. spawn: the warp to spawn into; omit for this thread's warp. Another warp than this thread's needs relationship=top_level and a thread that acts for the user.
+        /// Warp id or name. set_orders: the warp whose standing orders to set; omit for this thread's warp. dissolve: the warp to remove; threads, parent relationships, files, and worktrees are preserved. assign: omit to take the thread out of its warp. spawn: the warp to spawn into; omit for this thread's warp. Another warp than this thread's needs relationship=top_level and a thread that acts for the user.
         warp: Option<String>,
         /// assign: true also moves the warp above every other thread in the thread's placement.
         #[serde(default)]
@@ -142,7 +301,7 @@ pub enum WarpOp {
         title: String,
         /// The new thread's first message: everything it needs, since it starts with no context.
         prompt: String,
-        /// Warp id or name. dissolve: the warp to remove; threads, parent relationships, files, and worktrees are preserved. assign: omit to take the thread out of its warp. spawn: the warp to spawn into; omit for this thread's warp. Another warp than this thread's needs relationship=top_level and a thread that acts for the user.
+        /// Warp id or name. set_orders: the warp whose standing orders to set; omit for this thread's warp. dissolve: the warp to remove; threads, parent relationships, files, and worktrees are preserved. assign: omit to take the thread out of its warp. spawn: the warp to spawn into; omit for this thread's warp. Another warp than this thread's needs relationship=top_level and a thread that acts for the user.
         warp: Option<String>,
         /// spawn: create a warp with this name and spawn into it; relationship=top_level, and only for a thread that acts for the user.
         new_warp: Option<String>,
@@ -177,7 +336,7 @@ pub enum WarpOp {
     Act {
         /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; omit it to stop reporting to any thread.
         thread: String,
-        /// act: what the user could do on that thread, as {"action": name, ...fields}: resume (request), stop, kill_thread, kill_thread_and_tools, cancel_tool (call), send_queued/edit_queued/delete_queued (request), set_placement (placement), set_hold (hold), set_persistent (persistent), set_unread (unread), dismiss_alert, dismiss_error, retry_setup, dismiss_setup, recreate_worktree; and, only when you act for the user, build_plan (id, revision), approve, set_model, set_title, set_instructions, make_independent, set_parent (parent: a thread in the same warp and sidebar section, on the same computer, that this thread, which has no parent, becomes a child of; make_independent undoes it), set_reports_to (thread, or null to clear), dismiss_need, restore_need, move_thread (position among the placement's other threads; warp, omit to keep its warp) and move_warp (warp, the thread's warp; placement; before, a thread outside the warp, or null for last).
+        /// act: what the user could do on that thread, as {"action": name, ...fields}: resume (request), stop, roll (note: it clears that thread's history and scratchpad, keeps its instructions, standing orders, watches, board and PRs, and has it rebuild from live state; never this thread), kill_thread, kill_thread_and_tools, cancel_tool (call), send_queued/edit_queued/delete_queued (request), set_placement (placement), set_hold (hold), set_persistent (persistent), set_unread (unread), dismiss_alert, dismiss_error, retry_setup, dismiss_setup, recreate_worktree; and, only when you act for the user, build_plan (id, revision), approve, set_model, set_title, set_instructions, make_independent, set_parent (parent: a thread in the same warp and sidebar section, on the same computer, that this thread, which has no parent, becomes a child of; make_independent undoes it), set_reports_to (thread, or null to clear), dismiss_need, restore_need, move_thread (position among the placement's other threads; warp, omit to keep its warp) and move_warp (warp, the thread's warp; placement; before, a thread outside the warp, or null for last).
         action: Value,
         /// spawn: the linked host to create the thread on, by name or id; omit for this thread's host. assign with top, and act with move_thread or move_warp: the host whose sidebar to reorder, by name; omit for this thread's host. Sidebar order belongs to each host, not to a thread's owner.
         host: Option<String>,
@@ -324,6 +483,7 @@ impl Store {
                 .unwrap_or((used.len() % usize::from(COLORS)) as u8),
             style: crate::style::WarpStyle::default(),
             shared_host: None,
+            standing_orders: None,
         })
     }
 
@@ -360,6 +520,54 @@ impl Store {
             warp.color = color % COLORS;
         }
         self.save_warp(&warp)?;
+        Ok(warp)
+    }
+
+    pub fn set_warp_standing_orders(&mut self, id: &str, standing_orders: &str) -> Result<Warp> {
+        let trimmed = standing_orders.trim();
+        if trimmed.len() > crate::instructions::MAX_BYTES {
+            bail!(
+                "Warp standing orders are {} bytes; the limit is {} bytes. Trim them before saving",
+                trimmed.len(),
+                crate::instructions::MAX_BYTES
+            );
+        }
+        let warp = self.warp(id)?;
+        for member in self.members_of(&[warp.id.as_str()])? {
+            if member.placement == Placement::Retired {
+                continue;
+            }
+            let effective = crate::instructions::composed_with_warp(
+                &member.instructions,
+                trimmed,
+                &member.standing_orders,
+            )
+            .len();
+            if effective > crate::instructions::MAX_BYTES {
+                bail!(
+                    "Warp standing orders would push thread {} effective instructions to {effective} bytes (limit {} bytes). Trim them before saving",
+                    member.id,
+                    crate::instructions::MAX_BYTES
+                );
+            }
+        }
+        let mut warp = warp;
+        warp.standing_orders = Some(trimmed.to_owned());
+        let body = serde_json::to_string(&warp)?;
+        crate::store::atomically_conn(&self.conn, "set_warp_standing_orders", |conn| {
+            conn.execute(
+                "INSERT INTO warps VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                params![warp.id, &body],
+            )?;
+            if let Some(host) = &warp.shared_host {
+                conn.execute(
+                    "INSERT INTO shared_warps(warp_id, host_id) VALUES(?1,?2) ON CONFLICT(warp_id) DO UPDATE SET host_id=excluded.host_id",
+                    params![warp.id, host],
+                )?;
+            }
+            crate::store::sync_flag_schema_version_conn(conn)?;
+            Ok(())
+        })?;
         Ok(warp)
     }
 
@@ -1151,6 +1359,7 @@ fn foreign_target(
     Ok(match op {
         WarpOp::Spawn {
             host: Some(host),
+            warp,
             model,
             role,
             ..
@@ -1158,7 +1367,22 @@ fn foreign_target(
             if *host == own || host.trim().is_empty() {
                 return Ok(None);
             }
+            let has_orders = {
+                let store = core.state.store.lock();
+                let target_warp = match warp.as_deref() {
+                    Some(w) => store.resolve_warp(w).ok(),
+                    None => store
+                        .thread(caller)
+                        .ok()
+                        .and_then(|t| t.warp)
+                        .and_then(|wid| store.warp(&wid).ok()),
+                };
+                target_warp.is_some_and(|w| !w.standing_orders_str().is_empty())
+            };
             let peer = linked_host(core, host)?;
+            if has_orders {
+                require_warp_orders_support(core, [peer.host.as_str()])?;
+            }
             let (caller_flags, inherited_set, caller_model) = {
                 let store = core.state.store.lock();
                 match store.find_thread(caller)? {
@@ -1216,6 +1440,27 @@ fn foreign_target(
             ..
         } => match crate::peers::owner(core, thread) {
             crate::peers::Owner::Peer(host) => {
+                if let WarpOp::Assign {
+                    warp: Some(target_warp),
+                    ..
+                } = op
+                {
+                    let has_orders = core
+                        .state
+                        .store
+                        .lock()
+                        .resolve_warp(target_warp)
+                        .ok()
+                        .is_some_and(|w| !w.standing_orders_str().is_empty());
+                    if has_orders {
+                        require_warp_orders_support(core, [host.as_str()])?;
+                    }
+                }
+                if let WarpOp::Act { action, .. } = op
+                    && action["action"].as_str() == Some("set_instructions")
+                {
+                    require_warp_orders_support(core, [host.as_str()])?;
+                }
                 // A new parent's settings go with the call too.
                 let parent = match op {
                     WarpOp::Act { action, .. } if action["action"] == "set_parent" => {
@@ -1716,6 +1961,7 @@ pub async fn execute_for_peer(
                     | WarpOp::Assign { .. }
                     | WarpOp::Act { .. }
                     | WarpOp::Create { .. }
+                    | WarpOp::SetOrders { .. }
                     | WarpOp::Dissolve { .. }
             )
         {
@@ -1732,6 +1978,19 @@ pub async fn execute_for_peer(
         }
         match &op {
             WarpOp::List | WarpOp::Create { .. } | WarpOp::Spawn { .. } => {}
+            WarpOp::SetOrders { warp, .. } => {
+                let target = match warp.as_deref() {
+                    Some(w) => reader.resolve_warp(w)?.id,
+                    None => reader
+                        .thread(caller)?
+                        .warp
+                        .context("Caller is not in a warp; pass warp explicitly")?,
+                };
+                for member in reader.members_of(&[target.as_str()])? {
+                    policy.require_thread_flags(actor, &member.flags)?;
+                    tracked_ids.push(member.id);
+                }
+            }
             WarpOp::Dissolve { warp } => {
                 let resolved = reader.resolve_warp(warp)?;
                 for member in reader.members_of(&[resolved.id.as_str()])? {
@@ -1884,6 +2143,7 @@ async fn execute_inner(core: &Core, caller: &str, input: Value, from_peer: bool)
             | WarpOp::Assign { .. }
             | WarpOp::Act { .. }
             | WarpOp::Create { .. }
+            | WarpOp::SetOrders { .. }
             | WarpOp::Dissolve { .. }
     ) && core
         .state
@@ -1963,6 +2223,9 @@ async fn execute_inner(core: &Core, caller: &str, input: Value, from_peer: bool)
                         if !warp.style.is_empty() {
                             listed["style"] = json!(warp.style);
                         }
+                        if !warp.standing_orders_str().is_empty() {
+                            listed["standingOrders"] = json!(warp.standing_orders_str());
+                        }
                         listed
                     })
                     .collect();
@@ -1991,6 +2254,39 @@ async fn execute_inner(core: &Core, caller: &str, input: Value, from_peer: bool)
             };
             emit_warps(core)?;
             Ok(json!(warp))
+        }
+        WarpOp::SetOrders {
+            warp,
+            standing_orders,
+        } => {
+            // Authorize caller, resolve target warp, and expand/validate standing orders
+            // BEFORE broadcasting `warp_orders_ready` so rejected calls never fence peer DBs.
+            let pre_expanded = {
+                let store = state.store.lock();
+                let resolved = authorize_warp_orders_caller(&store, caller, warp.as_deref())?;
+                let expanded = expand_warp_standing_orders(&store, caller, &standing_orders)?;
+                if !expanded.trim().is_empty() {
+                    let members = store.members_of(&[resolved.id.as_str()])?;
+                    check_warp_orders_budget_preview(&members, &expanded)?;
+                }
+                expanded
+            };
+            if !pre_expanded.trim().is_empty() {
+                let mut visited = HashSet::new();
+                require_mesh_supports_warp_orders(core, &mut visited).await?;
+            }
+            let updated = {
+                let mut store = state.store.lock();
+                // Recheck authority after awaiting peer readiness in case membership changed.
+                let resolved = authorize_warp_orders_caller(&store, caller, warp.as_deref())?;
+                let expanded = expand_warp_standing_orders(&store, caller, &standing_orders)?;
+                if !expanded.trim().is_empty() {
+                    require_local_peers_support_warp_orders(core, &store, [])?;
+                }
+                store.set_warp_standing_orders(&resolved.id, &expanded)?
+            };
+            emit_warps(core)?;
+            Ok(json!(updated))
         }
         WarpOp::Dissolve { warp } => {
             let (warp, threads, stop_external) = {
@@ -2422,6 +2718,100 @@ fn spawn_cwd(cwd: Option<String>, host: Option<&str>, parent_cwd: String) -> Str
         (None, Some(_)) => String::new(),
         (None, None) => parent_cwd,
     }
+}
+
+fn authorize_warp_orders_caller(store: &Store, caller: &str, warp: Option<&str>) -> Result<Warp> {
+    let caller_thread = store.thread(caller)?;
+    let resolved = match warp {
+        Some(w) => store.resolve_warp(w)?,
+        None => {
+            let wid = caller_thread
+                .warp
+                .as_deref()
+                .context("Caller is not in a warp; pass warp explicitly")?;
+            store.warp(wid)?
+        }
+    };
+    if resolved.shared_host.is_some() {
+        bail!(
+            "Cannot update standing orders on a warp owned by a shared host from a personal thread"
+        );
+    }
+    let members = store.members_of(&[resolved.id.as_str()])?;
+    let has_delegate_member = members
+        .iter()
+        .any(|m| m.placement != Placement::Retired && m.delegate);
+    let active_others: Vec<&crate::model::Thread> = members
+        .iter()
+        .filter(|m| m.id != caller_thread.id && m.placement != Placement::Retired)
+        .collect();
+    let has_direct_report = active_others
+        .iter()
+        .any(|m| m.reports_to.as_deref() == Some(caller_thread.id.as_str()));
+    let governs_all = has_direct_report
+        && active_others.iter().all(|m| {
+            store
+                .authority_over(&caller_thread.id, m)
+                .ok()
+                .flatten()
+                .is_some()
+        });
+    let in_warp_captain = caller_thread.placement != Placement::Retired
+        && caller_thread.warp.as_deref() == Some(resolved.id.as_str())
+        && !has_delegate_member
+        && governs_all;
+    if !caller_thread.delegate && !in_warp_captain {
+        bail!(
+            "Only a thread that acts for the user or a captain with authority over every active member in the warp may update warp standing orders"
+        );
+    }
+    Ok(resolved)
+}
+
+fn expand_warp_standing_orders(store: &Store, caller: &str, raw: &str) -> Result<String> {
+    if raw.trim().is_empty() {
+        Ok(String::new())
+    } else {
+        crate::mentions::with_linked_items(
+            store,
+            caller,
+            None,
+            raw.trim(),
+            crate::mentions::REFERENCED_BYTES,
+        )
+    }
+}
+
+fn check_warp_orders_budget_preview(members: &[crate::model::Thread], orders: &str) -> Result<()> {
+    let trimmed = orders.trim();
+    if trimmed.len() > crate::instructions::MAX_BYTES {
+        bail!(
+            "Standing orders exceed {} bytes ({} bytes)",
+            crate::instructions::MAX_BYTES,
+            trimmed.len()
+        );
+    }
+    for member in members {
+        if member.placement == Placement::Retired {
+            continue;
+        }
+        let thread_orders = if member.instructions_file.is_some() {
+            member.standing_orders.as_str()
+        } else {
+            ""
+        };
+        let combined =
+            crate::instructions::composed_with_warp(&member.instructions, trimmed, thread_orders)
+                .len();
+        if combined > crate::instructions::MAX_BYTES {
+            bail!(
+                "Warp standing orders would push thread {} effective instructions to {combined} bytes (limit {} bytes)",
+                member.id,
+                crate::instructions::MAX_BYTES
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

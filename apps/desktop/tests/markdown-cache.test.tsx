@@ -59,9 +59,26 @@ afterEach(async () => {
 });
 
 describe('chat Markdown HAST LRU cache and processor reuse', () => {
-  it('uses bounded defaults of 512 entries and an 8 MiB byte budget', () => {
-    expect(MARKDOWN_CACHE_MAX_ENTRIES).toBe(512);
-    expect(MARKDOWN_CACHE_MAX_BYTES).toBe(8 * 1024 * 1024);
+  it('uses bounded defaults of 4096 entries and a 24 MiB byte budget', () => {
+    expect(MARKDOWN_CACHE_MAX_ENTRIES).toBe(4096);
+    expect(MARKDOWN_CACHE_MAX_BYTES).toBe(24 * 1024 * 1024);
+  });
+
+  it('keeps 750+ distinct messages warm in the default cache with 100% hit rate on switch-back', () => {
+    const messages = Array.from(
+      { length: 750 },
+      (_, index) => `Turn ${index}: completed \`step_${index}\` cleanly.`,
+    );
+    for (const text of messages) parseChatMarkdown(text);
+    const afterWarm = getMarkdownCacheStats();
+    expect(afterWarm.entries).toBe(750);
+    expect(afterWarm.misses).toBe(750);
+    expect(afterWarm.hits).toBe(0);
+
+    for (const text of messages) parseChatMarkdown(text);
+    const afterSwitchBack = getMarkdownCacheStats();
+    expect(afterSwitchBack.misses).toBe(750);
+    expect(afterSwitchBack.hits).toBe(750);
   });
 
   it('reuses compiled processors and returns cached HAST trees on repeat parses', () => {
@@ -318,5 +335,15 @@ describe('Markdown reference invalidation and thread-switch caching', () => {
     expect(
       container.querySelector('a[href="https://github.com/acme/widgets/pull/7"]'),
     ).not.toBeNull();
+  });
+
+  it('fast-paths plain inline code spans without workspace resolution while keeping explicit file links', async () => {
+    const text =
+      'Plain `true`, `cutIds`, `git status --porcelain=v2`, `4096`, and explicit `src/main.rs`.';
+    await act(async () => root.render(<Markdown text={text} cwd="/repo" />));
+    const codes = [...container.querySelectorAll('code')].map((el) => el.textContent);
+    expect(codes).toEqual(['true', 'cutIds', 'git status --porcelain=v2', '4096', 'src/main.rs']);
+    const links = [...container.querySelectorAll('a.file-reference')].map((a) => a.textContent);
+    expect(links).toEqual(['src/main.rs']);
   });
 });

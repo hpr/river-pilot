@@ -126,7 +126,7 @@ pub fn requires_widening_approval(prev: Option<&TeamShare>, up: &UpsertShareInpu
 fn audience_summary(aud: AudienceKind, acl: &[AclRecipient]) -> String {
     match aud {
         AudienceKind::Org => "everyone in your organization (Company)".to_owned(),
-        AudienceKind::Emails | AudienceKind::Peers => {
+        AudienceKind::Emails => {
             let list = acl
                 .iter()
                 .map(|e| e.id.as_str())
@@ -200,15 +200,9 @@ pub(crate) fn tool_available(c: &Core) -> bool {
     if !sharing_runtime_available(c) {
         return false;
     }
-    hosted_available(c)
-        || TeamPeersConfig::has_any_peers_for_host(&c.state.root, &c.state.host).unwrap_or(false)
-        || has_local_shares(c)
+    hosted_available(c) || has_local_shares(c)
 }
-pub(crate) fn check_audience_reachable(
-    c: &Core,
-    audience_kind: AudienceKind,
-    acl: &[AclRecipient],
-) -> Result<()> {
+pub(crate) fn check_audience_reachable(c: &Core, audience_kind: AudienceKind) -> Result<()> {
     match audience_kind {
         AudienceKind::Org | AudienceKind::Emails => {
             if !c.state.config.lock().team_sharing.hosted_directory_enabled {
@@ -222,22 +216,6 @@ pub(crate) fn check_audience_reachable(
                 );
             }
         }
-        AudienceKind::Peers => {
-            if acl.is_empty() {
-                bail!(
-                    "No paired teammates remain on this share; add a paired teammate before sharing or resuming messages"
-                );
-            }
-            let peers = TeamPeersConfig::load_for_host(&c.state.root, &c.state.host)?;
-            for r in acl {
-                if peers.find(&r.id).is_none() {
-                    bail!(
-                        "Teammate peer \"{}\" is not paired; pair with this teammate before sharing",
-                        r.id
-                    );
-                }
-            }
-        }
     }
     Ok(())
 }
@@ -247,7 +225,7 @@ pub(crate) fn validate_share_reachability(
     up: &UpsertShareInput,
 ) -> Result<()> {
     if requires_widening_approval(prev, up) {
-        check_audience_reachable(c, up.audience_kind, &up.acl)?;
+        check_audience_reachable(c, up.audience_kind)?;
     }
     Ok(())
 }
@@ -322,9 +300,7 @@ async fn upsert_tool(c: &Core, thread: &str, a: TeamShareArgs) -> Result<Value> 
         acl,
     };
     validate_share_reachability(c, p, &up)?;
-    if aud != AudienceKind::Peers || pa.is_some_and(|prev| prev != AudienceKind::Peers) {
-        check_hosted_mutation_preflight(c)?;
-    }
+    check_hosted_mutation_preflight(c)?;
     if requires_widening_approval(p, &up) {
         let op = if upd { "update" } else { "share" };
         let summary = share_prompt_summary(tk, &title, &up);
@@ -361,11 +337,9 @@ pub(crate) async fn execute_tool(c: &Core, thread: &str, input: Value) -> Result
                 check_access(&st, thread, &ex)?;
                 target_title(&st, ex.target_kind, &ex.target_id)
             };
-            if ex.audience_kind != AudienceKind::Peers {
-                check_hosted_mutation_preflight(c)?;
-            }
+            check_hosted_mutation_preflight(c)?;
             if !paused && ex.permission == SharePermission::Write && ex.writes_paused {
-                check_audience_reachable(c, ex.audience_kind, &ex.acl)?;
+                check_audience_reachable(c, ex.audience_kind)?;
                 let kind = if ex.target_kind == ShareTargetKind::Warp {
                     "warp"
                 } else {
@@ -412,8 +386,8 @@ pub(super) async fn execute_list_with_budget_for_test(
     list_tool_with_budget(c, caller, a, total_budget).await
 }
 
-/// Lists local, paired-peer (`ListGrants` only), and hosted-directory (`list_shares` only)
-/// shares in deterministic order without per-share `ListWarpThreads` fanout. Call
+/// Lists local and hosted-directory (`list_shares` only) shares in deterministic
+/// order without per-share `ListWarpThreads` fanout. Call
 /// `team_share(op="members", id=<share_id>)` to inspect one share's member threads on demand.
 async fn list_tool_with_budget(
     c: &Core,
@@ -433,7 +407,7 @@ async fn list_tool_with_budget(
             super::routing::caller_may_access_external(&st, caller)?,
         )
     };
-    let (mut unreach, mut unreach_peers, mut source_truncated) = (Vec::new(), Vec::new(), false);
+    let (mut unreach, mut source_truncated) = (Vec::new(), false);
     let mut all_items: Vec<Value> = Vec::new();
     let me = ow.is_empty() || ow == "me" || ow == c.state.host.to_ascii_lowercase();
     if matches!(sc, All | Mine) && me {
@@ -461,47 +435,7 @@ async fn list_tool_with_budget(
             .filter(|d| d.is_available(c))
             .collect();
         dirs.sort_by_key(|d| d.id());
-        let query_peers = matches!(sc, All | Direct)
-            && TeamPeersConfig::has_any_peers_for_host(&c.state.root, &c.state.host)
-                .unwrap_or(false);
-        if query_peers {
-            let peer_budget = if dirs.is_empty() {
-                total_budget
-            } else {
-                total_budget / 2
-            };
-            match shared_transport(c)
-                .list_grants_across_peers_with_budget(peer_budget)
-                .await
-            {
-                Ok(mut rep) => {
-                    source_truncated |= rep.truncated;
-                    unreach_peers.extend(
-                        rep.unreachable
-                            .into_iter()
-                            .map(|u| json!({"peerId": u.peer_id, "error": u.error})),
-                    );
-                    rep.grants.sort_by(|a, b| {
-                        (&a.owner_id, &a.share_id).cmp(&(&b.owner_id, &b.share_id))
-                    });
-                    for s in rep.grants {
-                        let o_ok = ow.is_empty() || s.owner_id.to_ascii_lowercase().contains(&ow);
-                        if o_ok && hit(&[&s.share_id, &s.target_id, &s.owner_id, &s.title]) {
-                            all_items.push(
-                                json!({"external": true, "framedListing": frame_share_listing(&s)?}),
-                            );
-                        }
-                    }
-                }
-                Err(e) => unreach_peers.push(json!({"error": e.to_string()})),
-            }
-        }
-        let dir_budget = if query_peers {
-            total_budget / 2
-        } else {
-            total_budget
-        };
-        let list_deadline = tokio::time::Instant::now() + dir_budget;
+        let list_deadline = tokio::time::Instant::now() + total_budget;
         let total_dirs = dirs.len();
         let mut hosted: Vec<(&'static str, DirectoryShare)> = Vec::new();
         for (dir_idx, dir) in dirs.into_iter().enumerate() {
@@ -545,7 +479,7 @@ async fn list_tool_with_budget(
             for s in list {
                 let sc_ok = sc == All
                     || (sc == Company && s.audience_kind == Some(Org))
-                    || (sc == Direct && matches!(s.audience_kind, Some(Emails | Peers)));
+                    || (sc == Direct && matches!(s.audience_kind, Some(Emails)));
                 let sum = s.summary.as_deref().unwrap_or("");
                 if sc_ok
                     && (ow.is_empty() || s.owner_id.to_ascii_lowercase().contains(&ow))
@@ -567,7 +501,7 @@ async fn list_tool_with_budget(
     Ok(json!({
         "shares": all_items,
         "unreachableDirectories": unreach,
-        "unreachablePeers": unreach_peers,
+        "unreachablePeers": Vec::<Value>::new(),
         "truncated": capped || source_truncated
     }))
 }
@@ -631,13 +565,8 @@ async fn members_tool(c: &Core, caller: &str, a: TeamShareArgs) -> Result<Value>
             // Hosted multi-host shares carry their full host_ids allowlist ONLY on share/warp
             // root rows; never fall back to single-host member thread rows after root expiry.
             matches!(r.object_kind.as_str(), "share" | "warp")
-        } else if r.namespace.starts_with("oss:") {
-            r.owner_id
-                .parse::<river_pilot_net::EndpointId>()
-                .ok()
-                .is_some_and(|ep| is_known_peer_in_memory(&c.state.root, &c.state.host, &ep))
         } else {
-            true
+            false
         }
     });
     if !ow.is_empty() {

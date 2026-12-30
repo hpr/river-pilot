@@ -831,3 +831,174 @@ async fn a_phone_that_asks_for_away_hosts_is_pushed_three_state_sync_transitions
     assert_eq!(last["hosts"][0]["id"], json!(hub.state.host));
     Ok(())
 }
+
+#[tokio::test]
+async fn river_pilot_changed_coalesces_bursts_delivers_final_state_and_suppresses_tool_noise()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let tid = thread(&core, "Agent")?;
+    let feed = Arc::new(Feed::with_changed_coalesce(Duration::from_millis(60)));
+    let own = river_pilot_relay_protocol::HostInfo {
+        id: core.state.host.clone(),
+        name: "Host".into(),
+        protocol: river_pilot_relay_protocol::PROTOCOL,
+        version: core.state.version.clone(),
+    };
+    let (tx, mut rx) = mpsc::channel(64);
+    let initial = crate::remote_control::advertised_hosts(&core, &own, false);
+    let sub = feed.subscribe_with_peers(&core.state.store.lock(), tx, own, initial)?;
+    sub.watch(true);
+    let runner = tokio::spawn({
+        let feed = feed.clone();
+        let core = core.clone();
+        async move { feed.run(core).await }
+    });
+    // Wait for initial sync head & baseline own-host generation seed.
+    let _ = next(&mut rx).await?;
+    while rx.try_recv().is_ok() {}
+
+    // 1. Non-dashboard tool events (edit/command/skillRead + tool items + brief artifacts) must NOT
+    // emit river-pilot-changed, while river-pilot-event / river-pilot-needs-human still arrive immediately.
+    for step in 0..25 {
+        {
+            let mut store = core.state.store.lock();
+            store.event(&json!({
+                "kind": if step % 3 == 0 {
+                    "command"
+                } else if step % 3 == 1 {
+                    "edit"
+                } else {
+                    "skillRead"
+                },
+                "threadId": &tid,
+                "text": format!("tool step {step}"),
+            }))?;
+        }
+        feed.forward("river-pilot-changed", &json!(&tid));
+    }
+    feed.forward(
+        "river-pilot-event",
+        &json!({"kind": "status", "threadId": &tid, "status": "running"}),
+    );
+    feed.forward("river-pilot-needs-human", &json!({}));
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    let drained = frames(&mut rx)?;
+    assert!(
+        drained
+            .iter()
+            .any(|f| f["event"] == "river-pilot-event" && f["payload"]["status"] == "running"),
+        "status events must pass through immediately: {drained:?}"
+    );
+    assert!(
+        drained
+            .iter()
+            .any(|f| f["event"] == "river-pilot-needs-changed"),
+        "needs-human events must pass through immediately: {drained:?}"
+    );
+    let noisy: Vec<&Value> = drained
+        .iter()
+        .filter(|f| f["event"] == "river-pilot-changed")
+        .collect();
+    assert!(
+        noisy.is_empty(),
+        "tool-only events must not trigger dashboard refreshes: {noisy:?}"
+    );
+
+    // 2. A burst of 10 real PR updates coalesces into ONE frame carrying the final payload.
+    for i in 0..10 {
+        {
+            let mut store = core.state.store.lock();
+            store.save_pr(
+                &tid,
+                json!({
+                    "id": "https://github.com/acme/repo/pull/99",
+                    "url": "https://github.com/acme/repo/pull/99",
+                    "number": 99,
+                    "title": format!("Burst title {i}"),
+                    "state": "OPEN",
+                    "checks": "passed",
+                    "lastCheckedAt": "2026-12-29T00:00:00Z"
+                }),
+            )?;
+        }
+        feed.forward("river-pilot-changed", &json!(format!("burst-{i}")));
+    }
+    let mut first_burst = Vec::new();
+    let wait_until = tokio::time::Instant::now() + Duration::from_millis(250);
+    while tokio::time::Instant::now() < wait_until {
+        if let Ok(Ok(frame)) = timeout(Duration::from_millis(40), next(&mut rx)).await
+            && frame["event"] == "river-pilot-changed"
+        {
+            first_burst.push(frame);
+        }
+    }
+    assert_eq!(
+        first_burst.len(),
+        1,
+        "burst of 10 updates should coalesce to 1 refresh: {first_burst:?}"
+    );
+    assert_eq!(first_burst[0]["payload"], json!("burst-9"));
+
+    // 3. A trailing change arriving AFTER the first burst flushes must never be dropped.
+    {
+        let mut store = core.state.store.lock();
+        store.save_pr(
+            &tid,
+            json!({
+                "id": "https://github.com/acme/repo/pull/99",
+                "url": "https://github.com/acme/repo/pull/99",
+                "number": 99,
+                "title": "Burst title X",
+                "state": "OPEN",
+                "checks": "passed",
+                "lastCheckedAt": "2026-12-29T00:00:00Z"
+            }),
+        )?;
+    }
+    feed.forward("river-pilot-changed", &json!("final-change"));
+    let mut trailing = None;
+    let wait_until = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < wait_until {
+        if let Ok(Ok(frame)) = timeout(Duration::from_millis(40), next(&mut rx)).await
+            && frame["event"] == "river-pilot-changed"
+        {
+            trailing = Some(frame);
+            break;
+        }
+    }
+    assert_eq!(
+        trailing.as_ref().map(|f| &f["payload"]),
+        Some(&json!("final-change")),
+        "last change after a flush must always be delivered"
+    );
+
+    // 4. Proxied personal peer bursts coalesce per peer host and deliver the final payload.
+    for i in 0..8 {
+        feed.forward_for_host(
+            "peer-vm",
+            "river-pilot-changed",
+            &json!(format!("peer-{i}")),
+            |_| true,
+        );
+    }
+    let mut peer_frames = Vec::new();
+    let wait_until = tokio::time::Instant::now() + Duration::from_millis(250);
+    while tokio::time::Instant::now() < wait_until {
+        if let Ok(Ok(frame)) = timeout(Duration::from_millis(40), next(&mut rx)).await
+            && frame["event"] == "river-pilot-changed"
+            && frame["host"] == "peer-vm"
+        {
+            peer_frames.push(frame);
+        }
+    }
+    assert_eq!(
+        peer_frames.len(),
+        1,
+        "peer burst should coalesce to 1 refresh: {peer_frames:?}"
+    );
+    assert_eq!(peer_frames[0]["payload"], json!("peer-7"));
+
+    runner.abort();
+    Ok(())
+}

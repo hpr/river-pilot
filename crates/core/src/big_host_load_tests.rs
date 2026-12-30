@@ -224,13 +224,13 @@ fn seed(store: &mut Store, scale: f64) -> Result<Seeded> {
     for (coordinator, group) in coordinators.iter().zip(&workers) {
         for target in group.iter().chain(&heavy) {
             store.conn.execute(
-                "INSERT INTO watches VALUES(?1,'thread',?2)",
+                "INSERT INTO watches(subscriber,scope,target) VALUES(?1,'thread',?2)",
                 [coordinator, target],
             )?;
         }
     }
     store.conn.execute(
-        "INSERT INTO watches VALUES(?1,'all','')",
+        "INSERT INTO watches(subscriber,scope,target) VALUES(?1,'all','')",
         [&coordinators[0]],
     )?;
     let (threads, items, prs, bytes): (i64, i64, i64, i64) = store.conn.query_row(

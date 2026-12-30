@@ -10,6 +10,7 @@ import {
 import { createPortal } from 'react-dom';
 import { act } from './api';
 import { ThreadTitles } from './hooks';
+import { escapeKey } from './keys';
 import { workingLabel } from './ThreadIndicator';
 import { useSpinner } from './threadSpinner';
 import { duration, toolLabel, useNow } from './Trace';
@@ -57,7 +58,7 @@ export function RunningWork({
       if (!root.current?.contains(target) && !popover.current?.contains(target)) setOpen(false);
     };
     const escape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
+      if (escapeKey(event)) setOpen(false);
     };
     document.addEventListener('pointerdown', outside);
     document.addEventListener('keydown', escape);

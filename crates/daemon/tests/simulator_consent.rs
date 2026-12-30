@@ -24,7 +24,7 @@ use river_pilot_core::simulator::permissions::{
 };
 use river_pilot_core::store::Store;
 use river_pilot_daemon::run;
-use river_pilot_harness::context::RUNNING_PLACEHOLDER;
+use river_pilot_harness::context::is_running_placeholder;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -195,7 +195,7 @@ impl LaunchModel {
                 (item["type"] == "function_call_output")
                     .then(|| item["output"].as_str())
                     .flatten()
-                    .filter(|output| *output != RUNNING_PLACEHOLDER)
+                    .filter(|output| !is_running_placeholder(output))
             }) {
                 return Some(output.to_owned());
             }
@@ -219,7 +219,7 @@ impl LaunchModel {
                 .is_some_and(|turn_items| {
                     turn_items.iter().any(|item| {
                         item["type"] == "function_call_output"
-                            && item["output"] == RUNNING_PLACEHOLDER
+                            && item["output"].as_str().is_some_and(is_running_placeholder)
                     })
                 })
         })

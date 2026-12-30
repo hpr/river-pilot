@@ -5,26 +5,28 @@ import { DIRECT_PAIR_NOTE_ALL, PhoneConfirm, PhoneList } from './PhoneList';
 import { PhoneSettingsV1 } from './PhoneSettingsV1';
 import {
   DEFAULT_PORT_MAPPING,
+  anyHosted,
   applied,
   describe,
   httpsUrl,
+  isHosted,
   lookupInEffect,
   parseRelays,
   portMapped,
-  relayChoice,
   relayHost,
   sameUrl,
+  withoutHosted,
 } from './phoneText';
 import { allowPhones, switchPhones } from './phonesSwitch';
 import { SettingsMore } from './settingsSearch';
 import type {
-  ConnectionsConfig,
+  HostedRelays,
   ListenSetting,
   LookupSetting,
   PhoneAddress,
   PhonesConfig,
   PhoneStatus,
-  RelaysSetting,
+  ShownConnections,
 } from './types';
 import { usePhoneStatus } from './usePhoneStatus';
 
@@ -32,9 +34,9 @@ import { usePhoneStatus } from './usePhoneStatus';
  * Saves one of `connections.toml`'s settings; `null` returns it to its
  * default. `failed` hears why one did not save, to say so beside it.
  */
-export type SetConnection = <K extends keyof ConnectionsConfig>(
+export type SetConnection = <K extends keyof ShownConnections>(
   key: K,
-  value: ConnectionsConfig[K] | null,
+  value: ShownConnections[K] | null,
   failed?: (error: unknown) => void,
 ) => void;
 
@@ -53,7 +55,7 @@ export function PhoneSettings({
   fail,
 }: {
   /** `connections.toml`, with unsaved edits; absent from a daemon from before Iroh. */
-  connections: ConnectionsConfig | undefined;
+  connections: ShownConnections | undefined;
   /**
    * While the daemon has still to move `phones.toml`'s phones to Iroh (no
    * `connections.toml` yet), the address the move waits to find, `''` for
@@ -208,7 +210,7 @@ export const MIGRATION_NOTICE =
   'Phones now connect with Iroh, and can reach this computer from anywhere through n0.computer’s public relays. The relays see addresses and timing, never content.';
 
 /** Phones are paired, but an earlier build or the command line turned them off. */
-export function leftOff(shown: ConnectionsConfig, status: PhoneStatus | undefined) {
+export function leftOff(shown: ShownConnections, status: PhoneStatus | undefined) {
   return !shown.phones && !!status?.phones.length;
 }
 
@@ -279,17 +281,22 @@ export function AllowPhones({ on }: { on: boolean }) {
 }
 
 function PhoneControls({
-  shown,
+  shown: connections,
   moved,
   set: save,
   fail,
 }: {
-  shown: ConnectionsConfig;
+  shown: ShownConnections;
   moved: boolean;
   set: SetConnection;
   fail(error: unknown): void;
 }) {
   const status = usePhoneStatus<PhoneStatus>(fail);
+  // A build without relays of its own uses the public ones where they are chosen.
+  const shown: ShownConnections =
+    connections.relays === 'hosted' && status && !status.hosted
+      ? { ...connections, relays: 'public' }
+      : connections;
   // Why the latest change did not save, in the daemon's words, said here.
   const [refused, setRefused] = useState('');
   const set: SetConnection = (key, value) => {
@@ -303,7 +310,7 @@ function PhoneControls({
   // The notice, once dismissed here, goes at once; the daemon's marker
   // follows.
   const [dismissed, setDismissed] = useState(false);
-  const saved = applied(shown, status?.connections);
+  const saved = applied(shown, status?.connections, status?.hosted);
   const endpoint = status?.endpoint;
   const ready = shown.phones && saved && endpoint?.state === 'ready';
   const notice =
@@ -342,6 +349,7 @@ function PhoneControls({
       </p>
       <Relays
         relays={shown.relays}
+        hosted={status?.hosted}
         set={(relays) => {
           if (notice) forget();
           set('relays', relays);
@@ -384,7 +392,7 @@ function PhoneControls({
       />
       <PhoneList phones={status?.phones} />
       <SettingsMore summary="Advanced" settings>
-        <Lookup shown={shown} set={set} />
+        <Lookup shown={shown} hosted={status?.hosted} set={set} />
         <Listen shown={shown} set={set} fail={fail} />
         <PortMapping shown={shown} moved={moved} set={set} />
         <Port shown={shown} status={status} set={set} />
@@ -436,20 +444,30 @@ function PhoneControls({
   );
 }
 
-/** The three relay choices: n0.computer's public relays, the user's own, or none. */
-function Relays({ relays, set }: { relays: RelaysSetting; set(relays: RelaysSetting): void }) {
+/** The relay choices: River Pilot's where the build offers them, n0.computer's public ones, the user's own, or none. */
+function Relays({
+  relays,
+  hosted,
+  set,
+}: {
+  relays: ShownConnections['relays'];
+  hosted: HostedRelays | null | undefined;
+  set(relays: ShownConnections['relays']): void;
+}) {
   // Your own relay, chosen but not yet given a URL that saves.
   const [own, setOwn] = useState(false);
   const [error, setError] = useState('');
-  const saved = relayChoice(relays);
+  const option = useRef<HTMLInputElement>(null);
+  const saved = Array.isArray(relays) ? 'custom' : relays;
   const picked = saved === 'custom' || own ? 'custom' : saved;
   const listed = Array.isArray(relays) ? relays.join(', ') : '';
-  const choose = (choice: 'public' | 'none') => {
+  const without = picked === saved && withoutHosted(relays, hosted);
+  const choose = (choice: 'hosted' | 'public' | 'none') => {
     setOwn(false);
     setError('');
     if (saved !== choice) set(choice);
   };
-  const save = (text: string) => {
+  const save = (text: string, entered = false) => {
     const parsed = parseRelays(text);
     if ('error' in parsed) {
       setError(parsed.error);
@@ -460,11 +478,30 @@ function Relays({ relays, set }: { relays: RelaysSetting; set(relays: RelaysSett
       Array.isArray(relays) &&
       relays.length === parsed.urls.length &&
       relays.every((url, index) => sameUrl(url, parsed.urls[index]));
-    if (!same) set(parsed.urls);
+    if (same) return;
+    if (parsed.urls.every((url) => isHosted(url, hosted))) {
+      // The field goes away then. Enter moves on to that option, and leaving the field saves.
+      if (entered) option.current?.focus();
+      else choose('hosted');
+      return;
+    }
+    set(parsed.urls);
   };
   return (
     <fieldset className="phone-relays" data-search="connections.relays">
       <legend>Relays</legend>
+      {(hosted || relays === 'hosted') && (
+        <label className="phone-choice">
+          <input
+            type="radio"
+            name="phone-relays"
+            ref={option}
+            checked={picked === 'hosted'}
+            onChange={() => choose('hosted')}
+          />
+          <span>River Pilot’s relays</span>
+        </label>
+      )}
       <label className="phone-choice">
         <input
           type="radio"
@@ -495,7 +532,7 @@ function Relays({ relays, set }: { relays: RelaysSetting; set(relays: RelaysSett
             aria-describedby={error ? 'phone-relay-error' : undefined}
             onBlur={(e) => save(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') save(e.currentTarget.value);
+              if (e.key === 'Enter') save(e.currentTarget.value, true);
             }}
           />
         </label>
@@ -519,8 +556,14 @@ function Relays({ relays, set }: { relays: RelaysSetting; set(relays: RelaysSett
           ? 'n0.computer runs these relays for free. A relay sees both devices’ addresses and the timing of their traffic, never its content.'
           : picked === 'custom'
             ? 'Your own iroh-relay, at an https URL; more than one, separated by commas. It sees addresses and timing, never content. Phones learn it from this computer.'
-            : 'Phones reach this computer only on the same Wi-Fi or over a VPN such as Tailscale, and nothing is relayed.'}
+            : picked === 'none'
+              ? 'Phones reach this computer only on the same Wi-Fi or over a VPN such as Tailscale, and nothing is relayed.'
+              : 'To use River Pilot’s relays, this computer registers its connection id and those of its phones and linked computers. A relay sees both devices’ addresses and the timing of their traffic, never its content.'}
+        {saved === 'custom' &&
+          anyHosted(relays, hosted) &&
+          ' To use River Pilot’s relays in this list, this computer registers its connection id and those of its phones and linked computers.'}
       </p>
+      {without && <p className="phone-warning">{without}</p>}
     </fieldset>
   );
 }
@@ -533,7 +576,15 @@ const LOOKUPS = {
 } as const;
 
 /** How phones find which relay this computer is on. */
-function Lookup({ shown, set }: { shown: ConnectionsConfig; set: SetConnection }) {
+function Lookup({
+  shown,
+  hosted,
+  set,
+}: {
+  shown: ShownConnections;
+  hosted: HostedRelays | null | undefined;
+  set: SetConnection;
+}) {
   const [own, setOwn] = useState(false);
   const [error, setError] = useState('');
   const { lookup } = shown;
@@ -550,7 +601,8 @@ function Lookup({ shown, set }: { shown: ConnectionsConfig; set: SetConnection }
     setError('');
     if (!(saved === 'custom' && sameUrl(ownUrl, checked.url))) set('lookup', checked.url);
   };
-  const several = Array.isArray(shown.relays) && shown.relays.length > 1;
+  const relays = shown.relays === 'hosted' ? hosted?.relays : shown.relays;
+  const several = Array.isArray(relays) && relays.length > 1;
   return (
     <>
       <label data-search="connections.lookup">
@@ -601,9 +653,9 @@ function Lookup({ shown, set }: { shown: ConnectionsConfig; set: SetConnection }
       <p className="muted">
         Lookup tells phones which relay this computer is on, so they find it after its relay
         changes. It never publishes this computer’s IP addresses. Automatic uses n0.computer’s DNS
-        with public relays, and none otherwise.
+        with public relays{hosted && ' or River Pilot’s relays'}, and none otherwise.
       </p>
-      {several && lookupInEffect(shown) === 'none' && (
+      {several && lookupInEffect(shown, hosted) === 'none' && (
         <p className="phone-warning">
           With more than one relay and no lookup, a phone tries every relay it was given. Turn
           lookup on if phones can’t find this computer.
@@ -738,7 +790,7 @@ function Listen({
   set,
   fail,
 }: {
-  shown: ConnectionsConfig;
+  shown: ShownConnections;
   set: SetConnection;
   fail(error: unknown): void;
 }) {
@@ -766,7 +818,7 @@ function PortMapping({
   moved,
   set,
 }: {
-  shown: ConnectionsConfig;
+  shown: ShownConnections;
   /** A move from `wss://` wrote `connections.toml`, whatever address it named. */
   moved: boolean;
   set: SetConnection;
@@ -804,7 +856,7 @@ function Port({
   status,
   set,
 }: {
-  shown: ConnectionsConfig;
+  shown: ShownConnections;
   status: PhoneStatus | undefined;
   set: SetConnection;
 }) {

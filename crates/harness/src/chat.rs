@@ -67,6 +67,14 @@ impl ChatClient {
         })
     }
 
+    pub fn with_extra_headers<'a>(
+        mut self,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self> {
+        self.authorizer = self.authorizer.with_extra_headers(headers)?;
+        Ok(self)
+    }
+
     pub fn with_header(mut self, header: Option<&str>) -> Result<Self> {
         if let Some(header) = header {
             let (name, value) = crate::responses::request_header(header)?;
@@ -119,7 +127,7 @@ impl ChatClient {
     /// The models `GET <base>/models` lists.
     pub async fn models(&self) -> Result<Vec<ModelEntry>> {
         let url = self.endpoint().url("models");
-        crate::auth::list_models(&self.authorizer, &url, |http| http.get(&url)).await
+        crate::auth::list_models(&self.authorizer, &url, None, |http| http.get(&url)).await
     }
 
     fn completion_request(&self, http: &reqwest::Client, body: &Value) -> reqwest::RequestBuilder {

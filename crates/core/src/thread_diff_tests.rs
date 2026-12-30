@@ -837,12 +837,12 @@ async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> 
             target_kind: crate::team_sharing::ShareTargetKind::Thread,
             target_id: tid.clone(),
             host_ids: vec![core.state.host.clone()],
-            audience_kind: crate::team_sharing::AudienceKind::Peers,
+            audience_kind: crate::team_sharing::AudienceKind::Emails,
             permission: crate::team_sharing::SharePermission::Write,
             writes_paused: false,
             acl: vec![crate::team_sharing::AclRecipient {
-                kind: crate::team_sharing::RecipientKind::Peer,
-                id: "peer-alice".into(),
+                kind: crate::team_sharing::RecipientKind::Email,
+                id: "alice@example.com".into(),
             }],
         })?;
     }
@@ -1119,12 +1119,12 @@ async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> 
             target_kind: crate::team_sharing::ShareTargetKind::Thread,
             target_id: home_tid,
             host_ids: vec![core.state.host.clone()],
-            audience_kind: crate::team_sharing::AudienceKind::Peers,
+            audience_kind: crate::team_sharing::AudienceKind::Emails,
             permission: crate::team_sharing::SharePermission::Write,
             writes_paused: false,
             acl: vec![crate::team_sharing::AclRecipient {
-                kind: crate::team_sharing::RecipientKind::Peer,
-                id: "peer-alice".into(),
+                kind: crate::team_sharing::RecipientKind::Email,
+                id: "alice@example.com".into(),
             }],
         })?;
         let home_check =
@@ -1256,12 +1256,12 @@ async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> 
             target_kind: crate::team_sharing::ShareTargetKind::Thread,
             target_id: partial_tid.clone(),
             host_ids: vec![core.state.host.clone()],
-            audience_kind: crate::team_sharing::AudienceKind::Peers,
+            audience_kind: crate::team_sharing::AudienceKind::Emails,
             permission: crate::team_sharing::SharePermission::Write,
             writes_paused: false,
             acl: vec![crate::team_sharing::AclRecipient {
-                kind: crate::team_sharing::RecipientKind::Peer,
-                id: "peer-alice".into(),
+                kind: crate::team_sharing::RecipientKind::Email,
+                id: "alice@example.com".into(),
             }],
         })?;
         // Sandboxed diff MUST NEVER execute `core.gitProxy`!
@@ -1374,12 +1374,12 @@ async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> 
             target_kind: crate::team_sharing::ShareTargetKind::Thread,
             target_id: ssh_tid,
             host_ids: vec![core.state.host.clone()],
-            audience_kind: crate::team_sharing::AudienceKind::Peers,
+            audience_kind: crate::team_sharing::AudienceKind::Emails,
             permission: crate::team_sharing::SharePermission::Write,
             writes_paused: false,
             acl: vec![crate::team_sharing::AclRecipient {
-                kind: crate::team_sharing::RecipientKind::Peer,
-                id: "peer-alice".into(),
+                kind: crate::team_sharing::RecipientKind::Email,
+                id: "alice@example.com".into(),
             }],
         })?;
         let ssh_check =
@@ -1471,12 +1471,12 @@ async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> 
             target_kind: crate::team_sharing::ShareTargetKind::Thread,
             target_id: tid,
             host_ids: vec![sub_core.state.host.clone()],
-            audience_kind: crate::team_sharing::AudienceKind::Peers,
+            audience_kind: crate::team_sharing::AudienceKind::Emails,
             permission: crate::team_sharing::SharePermission::Read,
             writes_paused: false,
             acl: vec![crate::team_sharing::AclRecipient {
-                kind: crate::team_sharing::RecipientKind::Peer,
-                id: "peer-alice".into(),
+                kind: crate::team_sharing::RecipientKind::Email,
+                id: "alice@example.com".into(),
             }],
         })?;
         let check =
@@ -1550,12 +1550,12 @@ async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> 
             target_kind: crate::team_sharing::ShareTargetKind::Warp,
             target_id: warp_id,
             host_ids: vec![aw_core.state.host.clone()],
-            audience_kind: crate::team_sharing::AudienceKind::Peers,
+            audience_kind: crate::team_sharing::AudienceKind::Emails,
             permission: crate::team_sharing::SharePermission::Read,
             writes_paused: false,
             acl: vec![crate::team_sharing::AclRecipient {
-                kind: crate::team_sharing::RecipientKind::Peer,
-                id: "peer-alice".into(),
+                kind: crate::team_sharing::RecipientKind::Email,
+                id: "alice@example.com".into(),
             }],
         })?;
         let aw_check =

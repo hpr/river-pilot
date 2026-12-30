@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -910,5 +911,144 @@ describe('Sidebar subthread & warp collapse UI', () => {
     expect(container.querySelector('[data-thread="root-a"] .thread-needs-human')?.textContent).toBe(
       '1',
     );
+  });
+
+  it('anchors the subthread collapse toggle rightmost in DOM and flex order so hover actions open to its left', async () => {
+    const style = document.createElement('style');
+    style.textContent = ['../src/style.css', '../src/states.css', '../src/sidebar-focus.css']
+      .map((file) => readFileSync(`${import.meta.dirname}/${file}`, 'utf8'))
+      .join('\n');
+    document.head.append(style);
+
+    try {
+      const recent = new Date(Date.now() - 5 * 60_000).toISOString();
+      await mountApp(
+        [
+          thread('root-a', {
+            title: 'Captain',
+            warp: 'alpha',
+            position: 0,
+            lastUsedAt: recent,
+            unread: true,
+          }),
+          thread('child-a', {
+            title: 'Worker',
+            parent: 'root-a',
+            warp: 'alpha',
+            position: 1,
+            lastUsedAt: recent,
+          }),
+          thread('grand-a', {
+            title: 'Helper',
+            parent: 'child-a',
+            warp: 'alpha',
+            position: 2,
+          }),
+          thread('other', { title: 'Other', warp: 'alpha', position: 3 }),
+        ],
+        [{ id: 'alpha', name: 'Alpha', color: 1 }],
+      );
+
+      // Select 'other' so both root-a and child-a are unselected (idle, showing .thread-meta).
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-thread="other"] .thread-select')!.click();
+      });
+
+      // Add a Needs-you item on grand-a so collapsing reveals .thread-needs-human beside the toggle.
+      const need: NeedsHuman = {
+        id: 'item:grand-a:q1',
+        dismissed: false,
+        version: '1',
+        kind: 'question',
+        itemId: 'q1',
+        title: 'Need decision',
+        url: 'thread:grand-a',
+        threadId: 'grand-a',
+        threadTitle: 'Helper',
+        since: '2026-12-07T00:00:00Z',
+      };
+      await act(async () => {
+        native.listeners.get('river-pilot-needs-human')!({ payload: [need] });
+      });
+
+      const assertAnchoredRightmost = (
+        id: string,
+        { expectActions }: { expectActions: boolean },
+      ) => {
+        const row = container.querySelector<HTMLElement>(`.thread-row[data-thread="${id}"]`)!;
+        const actions = row.querySelector<HTMLElement>('.thread-actions')!;
+        const toggle = row.querySelector<HTMLButtonElement>('.thread-subthreads-toggle')!;
+        expect(row).not.toBeNull();
+        expect(actions).not.toBeNull();
+        expect(toggle).not.toBeNull();
+
+        // Top-level rows expose hover actions (Backlog/pause, Retire) strictly before the toggle in DOM order.
+        if (expectActions) {
+          expect(actions.querySelectorAll('button').length).toBeGreaterThan(0);
+          expect(actions.querySelector('button[aria-label^="Backlog "]')).not.toBeNull();
+        }
+        expect(actions.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(
+          0,
+        );
+        // The toggle is the final child of .thread-row.
+        expect(row.lastElementChild).toBe(toggle);
+
+        // In CSS flex layout, the toggle holds the strictly largest flex order so nothing sits to its right.
+        expect(getComputedStyle(row).display).toBe('flex');
+        const toggleOrder = Number(getComputedStyle(toggle).order || 0);
+        const actionsOrder = Number(getComputedStyle(actions).order || 0);
+        expect(actionsOrder).toBeLessThan(toggleOrder);
+
+        const inFlowSiblings = [...row.children].filter(
+          (child): child is HTMLElement =>
+            child instanceof HTMLElement &&
+            child !== toggle &&
+            !child.classList.contains('thread-tooltip'),
+        );
+        for (const sibling of inFlowSiblings) {
+          const siblingOrder = Number(getComputedStyle(sibling).order || 0);
+          expect(siblingOrder).toBeLessThan(toggleOrder);
+        }
+
+        // Revealing .thread-actions (e.g. confirming / hover / focus-within) does not change toggle box geometry.
+        const idleStyle = getComputedStyle(toggle);
+        const before = {
+          order: idleStyle.order,
+          marginRight: idleStyle.marginRight,
+          padding: idleStyle.padding,
+          minWidth: idleStyle.minWidth,
+        };
+        row.dataset.confirming = 'true';
+        expect(getComputedStyle(actions).visibility).toBe('visible');
+        expect(getComputedStyle(actions).width).toBe('auto');
+        const revealedStyle = getComputedStyle(toggle);
+        expect({
+          order: revealedStyle.order,
+          marginRight: revealedStyle.marginRight,
+          padding: revealedStyle.padding,
+          minWidth: revealedStyle.minWidth,
+        }).toEqual(before);
+        delete row.dataset.confirming;
+      };
+
+      // Expanded: both top-level parent (root-a) and nested parent (child-a).
+      assertAnchoredRightmost('root-a', { expectActions: true });
+      assertAnchoredRightmost('child-a', { expectActions: false });
+
+      // Collapsed with Needs-you badge rolled up onto nested parent (child-a) and top-level parent (root-a).
+      await act(async () => {
+        subthreadToggle('child-a')!.click();
+      });
+      expect(container.querySelector('[data-thread="child-a"] .thread-needs-human')).not.toBeNull();
+      assertAnchoredRightmost('child-a', { expectActions: false });
+
+      await act(async () => {
+        subthreadToggle('root-a')!.click();
+      });
+      expect(container.querySelector('[data-thread="root-a"] .thread-needs-human')).not.toBeNull();
+      assertAnchoredRightmost('root-a', { expectActions: true });
+    } finally {
+      style.remove();
+    }
   });
 });

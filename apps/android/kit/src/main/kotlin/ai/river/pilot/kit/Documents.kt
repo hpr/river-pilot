@@ -668,6 +668,7 @@ class DocsStore(savedMarks: String? = null, private val saveMarks: (String) -> U
                 put("id", confirmed.id)
                 put("revision", confirmed.revision)
             }
+            store.awaitModelSaved(confirmed.owner)
             val reply =
                 store.callOwner(confirmed.owner, confirmed.generation, "build_plan", args)
                     as? JsonObject

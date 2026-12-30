@@ -96,6 +96,41 @@ final class SampleUITests: XCTestCase {
         XCTAssertTrue(row("Artwork for Friday", in: app).waitForExistence(timeout: 10), "under its new title")
     }
 
+    /// Task lists in messages expose each item's state ahead of its text to VoiceOver
+    /// without merging nested subtasks into their parent.
+    @MainActor
+    func testTaskListVoiceOverLabels() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-app-store-screenshots"]
+        app.launch()
+        open("Music", in: app)
+
+        let done = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Compose the title theme")).firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: 15), "done task exists; tree:\n\(app.debugDescription)")
+        XCTAssertTrue(done.label.hasPrefix("Done"), "expected Done prefix, got: \(done.label.debugDescription) (value: \(String(describing: done.value)))")
+
+        let nestedParent = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Add the rock splash")).firstMatch
+        XCTAssertTrue(nestedParent.waitForExistence(timeout: 5), "parent task exists")
+        XCTAssertTrue(nestedParent.label.hasPrefix("Done"), "expected Done prefix, got: \(nestedParent.label.debugDescription)")
+        XCTAssertFalse(nestedParent.label.contains("Tune low-pass filter"), "nested subtask stays separate, got: \(nestedParent.label.debugDescription)")
+
+        let nestedChild = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Tune low-pass filter")).firstMatch
+        XCTAssertTrue(nestedChild.waitForExistence(timeout: 5), "nested subtask exists")
+        XCTAssertTrue(nestedChild.label.hasPrefix("Done"), "expected Done prefix, got: \(nestedChild.label.debugDescription)")
+
+        let linkedTask = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Check audio spec")).firstMatch
+        XCTAssertTrue(linkedTask.waitForExistence(timeout: 5), "linked subtask exists")
+        XCTAssertTrue(linkedTask.label.hasPrefix("Done"), "expected Done prefix on linked task, got: \(linkedTask.label.debugDescription)")
+
+        let inProgress = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Mix the oar strokes")).firstMatch
+        XCTAssertTrue(inProgress.waitForExistence(timeout: 5), "in-progress task exists")
+        XCTAssertTrue(inProgress.label.hasPrefix("In progress"), "expected In progress prefix, got: \(inProgress.label.debugDescription)")
+
+        let todo = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Run a full ten-lap playtest")).firstMatch
+        XCTAssertTrue(todo.waitForExistence(timeout: 5), "to-do task exists")
+        XCTAssertTrue(todo.label.hasPrefix("To do"), "expected To do prefix, got: \(todo.label.debugDescription)")
+    }
+
     /// `scripts/ios-test.sh screenshots <folder>` runs this alone and keeps each `appstore-` picture.
     @MainActor
     func testTakesTheAppStoreScreenshots() throws {

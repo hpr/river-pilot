@@ -1,10 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { imeKey, isMac } from './keys';
 import { reportUnscoped } from './report';
 import { type Intent, wasDeleted } from './state';
 import type { Action, Thread } from './types';
+import { listenHere } from './windowEvents';
 
 export const PLACEMENT_UNDO = 'placement_undo';
 const WINDOW_MS = 5 * 60_000;
@@ -113,7 +113,7 @@ function useUndoKey(available: boolean, latest: () => boolean) {
     window.addEventListener('compositionend', end);
     const stop =
       isMac() &&
-      listen('river-pilot-undo-placement', () => {
+      listenHere('river-pilot-undo-placement', () => {
         // Focus can change again after AppKit has dispatched the menu item.
         // The main document keeps its active element even in the background.
         if (!document.hasFocus()) return;

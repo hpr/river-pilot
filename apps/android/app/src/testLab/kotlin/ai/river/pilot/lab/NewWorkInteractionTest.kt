@@ -87,7 +87,6 @@ class NewWorkInteractionTest {
 
         compose.runOnIdle { scene.value = "new-model" }
         tag("model-sample-fast").performClick()
-        tag("model-apply").performClick()
         compose.onNodeWithText("sample-fast", substring = true).assertIsDisplayed()
 
         compose.runOnIdle { scene.value = "offline-new" }

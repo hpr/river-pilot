@@ -30,6 +30,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
+import androidx.compose.material3.SheetState
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -40,7 +41,12 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.withCompositionLocal
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -87,7 +93,7 @@ internal fun PilotSheet(
     val states =
         if (medium) setOf(SheetValue.Hidden, SheetValue.PartiallyExpanded, SheetValue.Expanded)
         else setOf(SheetValue.Hidden, SheetValue.Expanded)
-    val state = rememberBottomSheetState(SheetValue.Hidden, states)
+    val state = rememberPilotSheetState(states)
     ModalBottomSheet(
         onDismissRequest = { if (!locked) onDismiss() },
         sheetState = state,
@@ -133,6 +139,30 @@ internal fun PilotSheet(
             } else content()
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+private class SheetHeight(private val restored: SheetValue = SheetValue.Hidden) {
+    var state: SheetState? = null
+    val value: SheetValue
+        get() = state?.currentValue ?: restored
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun rememberPilotSheetState(states: Set<SheetValue>): SheetState {
+    val height =
+        rememberSaveable(saver = Saver(save = { it.value }, restore = ::SheetHeight)) {
+            SheetHeight()
+        }
+    val initial = height.value.let { if (it in states) it else SheetValue.Expanded }
+    // Disable Material's own saving so a saved PartiallyExpanded cannot bypass clamping.
+    val state =
+        withCompositionLocal(LocalSaveableStateRegistry provides null) {
+            rememberBottomSheetState(initial, states)
+        }
+    SideEffect { height.state = state }
+    return state
 }
 
 @Composable

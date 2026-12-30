@@ -433,10 +433,13 @@ impl fmt::Display for Invalid {
 
 impl std::error::Error for Invalid {}
 
+/// No error here says what the address was: people see them, and logs keep them.
+/// A relay's in a pairing link holds a pass, which lets one new phone through it.
 fn https(text: &str, what: &str) -> Result<Url, Invalid> {
-    let url = Url::parse(text).map_err(|error| Invalid(format!("{what} {text:?}: {error}")))?;
+    let must = format!("a {what} must be an https URL, such as https://{what}.example.com");
+    let url = Url::parse(text).map_err(|error| Invalid(format!("{must}: {error}")))?;
     if url.scheme() != "https" || url.host().is_none() {
-        return Err(Invalid(format!("{what} {text:?} must be an https URL")));
+        return Err(Invalid(must));
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(Invalid(format!(
@@ -473,7 +476,7 @@ impl Relays {
         for text in urls {
             let url = RelayUrl::from(https(text.as_ref(), "relay")?);
             if relays.contains(&url) {
-                return Err(Invalid(format!("relay {url} is listed twice")));
+                return Err(Invalid("a relay is listed twice".into()));
             }
             relays.push(url);
         }

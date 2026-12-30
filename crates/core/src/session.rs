@@ -514,6 +514,7 @@ fn action_replay(action: &Action) -> Replay {
         | Action::SetHold { .. }
         | Action::SetWaiting { .. }
         | Action::SetInstructions { .. }
+        | Action::SetCodeMode { .. }
         | Action::KillRequest { .. }
         | Action::SetUsage {} => Safe,
         Action::Send { request: None, .. }
@@ -558,6 +559,7 @@ fn action_replay(action: &Action) -> Replay {
         | Action::RevokeGrant { .. }
         | Action::SetView { .. }
         | Action::SetConfig { .. }
+        | Action::Roll { .. }
         | Action::PreviewSound { .. } => Unsafe,
     }
 }
@@ -687,10 +689,15 @@ impl Request {
                         | "chatgpt_resets"
                         | "chatgpt_use_reset"
                         | "provider_billing"
+                        | "refresh_provider_billing"
                         | "provider_billing_checkout_subscription"
                         | "provider_billing_change_subscription"
                         | "provider_billing_checkout_topup"
                         | "provider_billing_portal"
+                        | "provider_billing_set_spend_limit"
+                        | "provider_billing_auto_reload_setup"
+                        | "provider_billing_set_auto_reload"
+                        | "provider_billing_request_refund"
                         | "provider_wallets"
                         | "refresh_provider_wallets"
                         | "top_up_provider_wallet_saved_card"
@@ -753,6 +760,9 @@ impl Request {
             Request::Act {
                 action: crate::action::Action::Send { page: Some(_), .. },
             } => Some(crate::link::PAGE_REPLY),
+            Request::Act {
+                action: crate::action::Action::SetCodeMode { .. },
+            } => Some(crate::link::CODE_MODE),
             Request::Act {
                 action:
                     crate::action::Action::Send {
@@ -1775,6 +1785,9 @@ pub struct CallPolicy {
     pub peer_supports_thread_flags: bool,
     /// Specific thread flags the peer on this connection advertised support for.
     pub peer_supported_flags: std::collections::BTreeSet<String>,
+    /// Whether the peer on this connection advertised
+    /// `warps::WARP_STANDING_ORDERS_CAPABILITY`.
+    pub peer_supports_warp_orders: bool,
 }
 
 impl CallPolicy {
@@ -3020,6 +3033,14 @@ async fn pull_for_session(
                 .collect();
             !flags.is_empty() && policy.require_thread_flags(actor, &flags).is_err()
         };
+        if matches!(actor, Actor::Peer(_)) && !policy.peer_supports_warp_orders {
+            entries.retain(|entry| {
+                !(entry["tbl"].as_str() == Some("warp")
+                    && entry["row"]["standingOrders"]
+                        .as_str()
+                        .is_some_and(|orders| !orders.trim().is_empty()))
+            });
+        }
         let should_withhold = |entry: &Value| -> bool {
             entry_row_unsupported(entry)
                 || (!withheld.is_empty()
@@ -3063,6 +3084,7 @@ const SHARED_CLIENT_CONFIG_KEYS: &[&str] = &[
     "titleBar",
     "sidebar",
     "sidebarTabs",
+    "backgroundReplies",
     "webLinks",
     "prLinks",
     "statusBar",
@@ -3184,10 +3206,15 @@ fn enforce_shared_client_policy(request: &Request, shared_client: bool) -> Resul
                     | "chatgpt_resets"
                     | "chatgpt_use_reset"
                     | "provider_billing"
+                    | "refresh_provider_billing"
                     | "provider_billing_checkout_subscription"
                     | "provider_billing_change_subscription"
                     | "provider_billing_checkout_topup"
                     | "provider_billing_portal"
+                    | "provider_billing_set_spend_limit"
+                    | "provider_billing_auto_reload_setup"
+                    | "provider_billing_set_auto_reload"
+                    | "provider_billing_request_refund"
                     | "provider_wallets"
                     | "refresh_provider_wallets"
                     | "top_up_provider_wallet_saved_card"
@@ -3422,6 +3449,29 @@ async fn run_in_session(
                 actor.describe(),
                 request.name()
             );
+        }
+        if let Request::Act {
+            action:
+                Action::AssignWarp {
+                    warp: Some(target_warp),
+                    ..
+                }
+                | Action::MoveThread {
+                    warp: Some(target_warp),
+                    ..
+                },
+        } = &request
+        {
+            let has_orders = core
+                .state
+                .store
+                .lock()
+                .resolve_warp(target_warp)
+                .ok()
+                .is_some_and(|w| !w.standing_orders_str().is_empty());
+            if has_orders {
+                crate::warps::require_warp_orders_support(core, [host.as_str()])?;
+            }
         }
         if let Request::Act { action } = &request
             && !crate::action::permitted(&actor, action)
@@ -5315,6 +5365,11 @@ fn routed_to(core: &Core, request: Request) -> Result<Option<(String, Request)>>
                 | crate::action::Action::MoveThread { .. },
         } => return Ok(None),
         Request::Act { action } => {
+            if let crate::action::Action::SetInstructions { id, .. } = action
+                && let crate::peers::Owner::Peer(host) = crate::peers::owner(core, id)
+            {
+                crate::warps::require_warp_orders_support(core, [host.as_str()])?;
+            }
             // A shared daemon's thread joins no warp but one of that host's.
             if let crate::action::Action::AssignWarp {
                 id,
@@ -5666,6 +5721,7 @@ async fn snapshot_since(
                 .map(|row| Ok(serde_json::from_str(&row?)?))
                 .collect::<Result<Vec<Value>>>()?
         };
+        reader.live_running.resolve(None, &mut open_items);
         if !withheld.is_empty() {
             open_items.retain(|item| {
                 item["threadId"]
@@ -5751,7 +5807,11 @@ async fn snapshot_since(
             "warps": reader
                 .warps()?
                 .into_iter()
-                .filter(|warp| warp.shared_host.is_none())
+                .filter(|warp| {
+                    warp.shared_host.is_none()
+                        && (policy.peer_supports_warp_orders
+                            || warp.standing_orders_str().is_empty())
+                })
                 .collect::<Vec<_>>(),
             "dissolvedWarps": reader.dissolved_warps()?,
             "changeGeneration": generation,
@@ -5809,7 +5869,11 @@ async fn snapshot(core: &Core, requester: &Actor, policy: &CallPolicy) -> Result
             Actor::Peer(_) => reader
                 .warps()?
                 .into_iter()
-                .filter(|warp| warp.shared_host.is_none())
+                .filter(|warp| {
+                    warp.shared_host.is_none()
+                        && (policy.peer_supports_warp_orders
+                            || warp.standing_orders_str().is_empty())
+                })
                 .collect(),
             _ => reader.warps()?,
         };
@@ -6110,10 +6174,15 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("sign_in_sign_out", Replay::Unsafe),
     ("provider_limits", Replay::Unsafe),
     ("provider_billing", Replay::Unsafe),
+    ("refresh_provider_billing", Replay::Unsafe),
     ("provider_billing_checkout_subscription", Replay::Unsafe),
     ("provider_billing_change_subscription", Replay::Unsafe),
     ("provider_billing_checkout_topup", Replay::Unsafe),
     ("provider_billing_portal", Replay::Unsafe),
+    ("provider_billing_set_spend_limit", Replay::Unsafe),
+    ("provider_billing_auto_reload_setup", Replay::Unsafe),
+    ("provider_billing_set_auto_reload", Replay::Unsafe),
+    ("provider_billing_request_refund", Replay::Unsafe),
     ("provider_wallets", Replay::Unsafe),
     ("refresh_provider_wallets", Replay::Unsafe),
     ("top_up_provider_wallet_saved_card", Replay::Unsafe),
@@ -6222,13 +6291,6 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("team.share.revoke", Replay::Unsafe),
     ("team.share.pause_writes", Replay::Unsafe),
     ("team.thread.set_local_only", Replay::Unsafe),
-    ("team.peers.list", Replay::Safe),
-    ("team.peers.remove", Replay::Unsafe),
-    ("team.pair.start", Replay::Unsafe),
-    ("team.pair.pending", Replay::Safe),
-    ("team.pair.confirm", Replay::Unsafe),
-    ("team.pair.cancel", Replay::Unsafe),
-    ("team.pair.join", Replay::Unsafe),
     ("team.metrics", Replay::Safe),
     ("team.directory.status", Replay::Safe),
     ("team.directory.sync", Replay::Unsafe),
@@ -6270,6 +6332,7 @@ pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
     ("sign_in_sign_out", &["account", "moveThreads"]),
     ("provider_limits", &["chatgpt"]),
     ("provider_billing", &[]),
+    ("refresh_provider_billing", &[]),
     (
         "provider_billing_checkout_subscription",
         &["account", "signIn", "planId"],
@@ -6290,6 +6353,29 @@ pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
         &["account", "signIn", "amountCents"],
     ),
     ("provider_billing_portal", &["account", "signIn"]),
+    (
+        "provider_billing_set_spend_limit",
+        &["account", "signIn", "monthlyLimitMicroUsd"],
+    ),
+    ("provider_billing_auto_reload_setup", &["account", "signIn"]),
+    (
+        "provider_billing_set_auto_reload",
+        &[
+            "account",
+            "signIn",
+            "enabled",
+            "thresholdMicroUsd",
+            "reloadAmountMicroUsd",
+            "monthlyLimitMicroUsd",
+            "consentAccepted",
+            "chargeImmediately",
+            "revision",
+        ],
+    ),
+    (
+        "provider_billing_request_refund",
+        &["account", "signIn", "requestedMicroUsd", "note"],
+    ),
     ("provider_wallets", &[]),
     ("refresh_provider_wallets", &[]),
     (
@@ -6496,11 +6582,13 @@ fn authorize_backend(actor: &Actor, method: &str) -> Result<()> {
             if matches!(
                 method,
                 "provider_billing"
+                    | "refresh_provider_billing"
                     | "provider_billing_checkout_subscription"
                     | "provider_billing_change_subscription"
                     | "provider_billing_checkout_topup"
                     | "provider_billing_portal"
-            ) {
+            ) || crate::provider_billing_controls::METHODS.contains(&method)
+            {
                 bail!(
                     "Only this computer's user may view or manage its providers' plans and billing"
                 );
@@ -6892,7 +6980,9 @@ async fn backend_method(
                 .context("model_availability names a model")?;
             Ok(crate::providers::availability(&state.catalog, &config, model).await)
         }
-        "provider_presets" => Ok(serde_json::to_value(crate::provider::presets())?),
+        "provider_presets" => {
+            crate::provider::presets_answer(crate::provider::presets(), crate::provider::env_set)
+        }
         "provider_offer" => {
             let preset = params["preset"]
                 .as_str()
@@ -7003,6 +7093,7 @@ async fn backend_method(
             Ok(json!(crate::provider_limits::read_all(core).await))
         }
         "provider_billing" => Ok(json!(crate::provider_billing::read_all(core).await)),
+        "refresh_provider_billing" => Ok(json!(crate::provider_billing::refresh_all(core).await)),
         "provider_billing_checkout_subscription" => Ok(json!(
             crate::provider_billing::checkout_subscription(
                 core,
@@ -7049,6 +7140,9 @@ async fn backend_method(
             )
             .await?
         )),
+        _ if crate::provider_billing_controls::METHODS.contains(&method) => {
+            crate::provider_billing_controls::call(core, method, account(&params)?, &params).await
+        }
         "provider_wallets" => Ok(json!(crate::provider_wallet::read_all(core).await)),
         "refresh_provider_wallets" => Ok(json!(crate::provider_wallet::refresh_all(core).await)),
         "top_up_provider_wallet_saved_card" => {
@@ -7662,21 +7756,306 @@ pub(crate) fn set_test_search_hook(
     TEST_SEARCH_HOOKS.set((host.to_owned(), query.to_owned()), hook)
 }
 
+const DISCOVERY_CACHE_CAPACITY: usize = 64;
+const DISCOVERY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PathStamp {
+    link: Option<FileStamp>,
+    target: Option<FileStamp>,
+}
+
+/// Cheap metadata fingerprint for a filesystem path: one `lstat`, plus one
+/// `stat` when the entry is a symlink so both link retargeting and target
+/// edits invalidate cached entries immediately.
+pub(crate) fn stat_path(path: &Path) -> PathStamp {
+    let Ok(sym) = std::fs::symlink_metadata(path) else {
+        return PathStamp {
+            link: None,
+            target: None,
+        };
+    };
+    let link = Some(FileStamp::from_metadata(&sym));
+    let target = if sym.file_type().is_symlink() {
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| FileStamp::from_metadata(&meta))
+    } else {
+        None
+    };
+    PathStamp { link, target }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DiscoveryKey {
+    cwd: PathBuf,
+    skill_roots: Vec<PathBuf>,
+    home: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct DiscoveryStamp(Vec<(PathBuf, PathStamp)>);
+
+impl DiscoveryStamp {
+    fn capture_before(cwd: &Path, skill_roots: &[PathBuf], home: Option<&Path>) -> Self {
+        let mut paths = BTreeSet::new();
+        paths.insert(cwd.to_path_buf());
+        let start = fs_err::canonicalize(cwd)
+            .map(river_pilot_installer::ipc::strip_windows_verbatim)
+            .unwrap_or_else(|_| cwd.to_path_buf());
+        let home_canon = home.map(|dir| {
+            fs_err::canonicalize(dir)
+                .map(river_pilot_installer::ipc::strip_windows_verbatim)
+                .unwrap_or_else(|_| dir.to_path_buf())
+        });
+        let temp_dirs = discovery_forbidden_temp_dirs();
+        let mut candidate_roots: Vec<PathBuf> = skill_roots.to_vec();
+        for root in skill_roots {
+            paths.insert(root.clone());
+        }
+
+        let mut dir = Some(start.as_path());
+        while let Some(current) = dir {
+            if current.parent().is_none() || temp_dirs.iter().any(|tmp| tmp == current) {
+                break;
+            }
+            let dot_git = current.join(".git");
+            let has_git = std::fs::symlink_metadata(&dot_git).is_ok();
+            paths.insert(dot_git);
+            paths.insert(current.join("AGENTS.md"));
+            for dot in [".agents", ".claude"] {
+                let container = current.join(dot);
+                let skills_dir = container.join("skills");
+                paths.insert(container);
+                paths.insert(skills_dir.clone());
+                candidate_roots.push(skills_dir);
+            }
+            if has_git || home_canon.as_deref() == Some(current) {
+                break;
+            }
+            dir = current.parent();
+        }
+
+        let mut seen_roots = HashSet::new();
+        for root in candidate_roots {
+            if !seen_roots.insert(root.clone()) {
+                continue;
+            }
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let entry_path = entry.path();
+                    paths.insert(entry_path.join("SKILL.md"));
+                    paths.insert(entry_path);
+                }
+            }
+        }
+
+        Self(
+            paths
+                .into_iter()
+                .map(|path| {
+                    let stamp = stat_path(&path);
+                    (path, stamp)
+                })
+                .collect(),
+        )
+    }
+
+    fn extend_from_discovery(&mut self, discovery: &river_pilot_harness::ops::Discovery) {
+        let mut existing: HashSet<PathBuf> = self.0.iter().map(|(p, _)| p.clone()).collect();
+        let mut add = |path: PathBuf| {
+            if existing.insert(path.clone()) {
+                let stamp = stat_path(&path);
+                self.0.push((path, stamp));
+            }
+        };
+        for (doc_path, _) in &discovery.docs {
+            add(doc_path.clone());
+        }
+        for skill in &discovery.skills {
+            if !skill.path.starts_with("river-pilot://") {
+                add(PathBuf::from(&skill.path));
+            }
+        }
+        for invalid in &discovery.invalid_skills {
+            add(PathBuf::from(&invalid.path));
+        }
+    }
+
+    fn is_unchanged(&self) -> bool {
+        self.0
+            .iter()
+            .all(|(path, expected)| stat_path(path) == *expected)
+    }
+}
+
+fn discovery_forbidden_temp_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |path: PathBuf| {
+        if let Ok(real) =
+            std::fs::canonicalize(&path).map(river_pilot_installer::ipc::strip_windows_verbatim)
+            && !dirs.contains(&real)
+        {
+            dirs.push(real);
+        }
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    };
+    for fixed in ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"] {
+        push(PathBuf::from(fixed));
+    }
+    push(std::env::temp_dir());
+    dirs
+}
+
+fn discovery_home() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()));
+    home.map(PathBuf::from)
+}
+
+struct CachedDiscovery {
+    discovery: river_pilot_harness::ops::Discovery,
+    stamp: DiscoveryStamp,
+    cached_at: std::time::Instant,
+}
+
+/// Per-`cwd` cache of workspace skill and `AGENTS.md` discovery, validated by
+/// path metadata stamps and bounded by a short TTL and entry cap.
+#[derive(Default)]
+pub(crate) struct DiscoveryCache {
+    entries: parking_lot::Mutex<HashMap<DiscoveryKey, CachedDiscovery>>,
+}
+
+impl DiscoveryCache {
+    async fn discover(
+        &self,
+        captures_dir: PathBuf,
+        skill_roots: Vec<PathBuf>,
+        cwd: PathBuf,
+    ) -> Result<river_pilot_harness::ops::Discovery> {
+        let roots_for_exec = skill_roots.clone();
+        let cwd_for_exec = cwd.clone();
+        self.discover_with(cwd, skill_roots, DISCOVERY_CACHE_TTL, move || {
+            let executor = river_pilot_harness::ops::LocalExecutor::new(
+                captures_dir,
+                roots_for_exec,
+                Vec::new(),
+            );
+            executor.discover_sync(&cwd_for_exec)
+        })
+        .await
+    }
+
+    pub(crate) async fn discover_with<F>(
+        &self,
+        cwd: PathBuf,
+        skill_roots: Vec<PathBuf>,
+        ttl: std::time::Duration,
+        load: F,
+    ) -> Result<river_pilot_harness::ops::Discovery>
+    where
+        F: FnOnce() -> Result<river_pilot_harness::ops::Discovery> + Send + 'static,
+    {
+        let home = discovery_home();
+        let key = DiscoveryKey {
+            cwd: cwd.clone(),
+            skill_roots: skill_roots.clone(),
+            home: home.clone(),
+        };
+        let candidate = {
+            let entries = self.entries.lock();
+            entries.get(&key).and_then(|entry| {
+                (entry.cached_at.elapsed() < ttl)
+                    .then(|| (entry.stamp.clone(), entry.discovery.clone()))
+            })
+        };
+        let (discovery, new_stamp) = tokio::task::spawn_blocking(move || -> Result<_> {
+            if let Some((stamp, cached)) = candidate
+                && stamp.is_unchanged()
+            {
+                return Ok((cached, None));
+            }
+            let mut stamp = DiscoveryStamp::capture_before(&cwd, &skill_roots, home.as_deref());
+            let discovery = load()?;
+            stamp.extend_from_discovery(&discovery);
+            Ok((discovery, Some(stamp)))
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("workspace discovery task failed: {err}"))??;
+
+        if let Some(stamp) = new_stamp {
+            let mut entries = self.entries.lock();
+            if !entries.contains_key(&key)
+                && entries.len() >= DISCOVERY_CACHE_CAPACITY
+                && let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.cached_at)
+                    .map(|(k, _)| k.clone())
+            {
+                entries.remove(&oldest);
+            }
+            entries.insert(
+                key,
+                CachedDiscovery {
+                    discovery: discovery.clone(),
+                    stamp,
+                    cached_at: std::time::Instant::now(),
+                },
+            );
+        }
+        Ok(discovery)
+    }
+}
+
 /// The project documents and skills a thread's next session sees.
 async fn thread_context(core: &Core, params: &Value) -> Result<Value> {
     let thread_id = params["threadId"]
         .as_str()
         .context("A thread is required")?;
-    let thread = core.state.store.lock().thread(thread_id)?;
+    let thread = core.state.reader.lock().thread(thread_id)?;
     crate::legacy::require_local(&thread, "Reading the thread's instructions and skills")?;
     let optional = crate::tools::optional_skills(&core.state.config.lock());
-    let executor = river_pilot_harness::ops::LocalExecutor::new(
-        core.state.root.join("captures").join(thread_id),
-        crate::user_context::skill_roots(),
-        Vec::new(),
-    );
-    let discovery =
-        river_pilot_harness::ops::Executor::discover(&executor, Path::new(&thread.cwd)).await?;
+    let discovery = core
+        .state
+        .discovery_cache
+        .discover(
+            core.state.root.join("captures").join(thread_id),
+            crate::user_context::skill_roots(),
+            PathBuf::from(&thread.cwd),
+        )
+        .await?;
     let skills = river_pilot_harness::skills::with_optional(discovery.skills, &optional)?;
     let docs: Vec<Value> = river_pilot_harness::context::with_global(
         Some(&crate::user_context::agents_md()),

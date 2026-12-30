@@ -1638,17 +1638,33 @@ impl Store {
     /// of it, also one an older peer sends back without `sharedHost`.
     pub fn replica_put_warps(&mut self, warps: &[Warp]) -> Result<()> {
         let dissolved: HashSet<String> = self.dissolved_warps()?.into_iter().collect();
+        let mut to_save: Vec<Warp> = Vec::new();
         for warp in warps.iter().filter(|warp| !dissolved.contains(&warp.id)) {
             if self.is_shared_warp(&warp.id)? || self.is_shared_dissolved_warp(&warp.id)? {
                 continue;
             }
-            if let Ok(existing) = self.warp(&warp.id)
-                && existing.shared_host.is_some()
-            {
-                continue;
+            let mut incoming = warp.clone();
+            if let Ok(existing) = self.warp(&warp.id) {
+                if existing.shared_host.is_some() {
+                    continue;
+                }
+                if incoming.standing_orders.is_none() && existing.standing_orders.is_some() {
+                    incoming.standing_orders = existing.standing_orders;
+                }
             }
-            self.save_warp(warp)?;
+            to_save.push(incoming);
         }
+        crate::store::atomically_conn(&self.conn, "replica_put_warps", |conn| {
+            for incoming in &to_save {
+                let body = serde_json::to_string(incoming)?;
+                conn.execute(
+                    "INSERT INTO warps VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                    params![incoming.id, &body],
+                )?;
+            }
+            crate::store::sync_flag_schema_version_conn(conn)?;
+            Ok(())
+        })?;
         Ok(())
     }
 

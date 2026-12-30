@@ -13,6 +13,8 @@ import { formatGap } from './HostChip';
 import { refreshLinkedPr, useLinkedPr } from './mentionedPrs';
 import { openWebUrl, safeWebUrl } from './openLink';
 import { PR_GROUPS, prGroup, prSegments, type PrGroup } from './prGroups';
+import { useKeptScroll } from './keptScroll';
+import { useKeptChoice, useKeptCount } from './keptState';
 import { followPrIndex, type PrIndex } from './prIndex';
 import { prMergeTokens } from './prMergeTokens';
 import { PrInspector } from './PrInspector';
@@ -59,9 +61,9 @@ export function PullRequestsPage({
   const [now, setNow] = useState(() => Date.now());
   const [index, setIndex] = useState<PrIndex>();
   const [unavailable, setUnavailable] = useState(false);
-  const [segment, setSegment] = useState('OPEN');
-  const [chosen, setChosen] = useState<string>();
-  const [limit, setLimit] = useState(PR_PAGE);
+  const [segment, setSegment] = useKeptChoice('river-pilot-prs-segment');
+  const [chosen, setChosen] = useKeptChoice('river-pilot-prs-chosen');
+  const [limit, setLimit] = useKeptCount('river-pilot-prs-limit', PR_PAGE);
   const [busy, setBusy] = useState<string>();
   const list = useRef<HTMLDivElement>(null);
   const columns = useRef<HTMLDivElement>(null);
@@ -95,6 +97,13 @@ export function PullRequestsPage({
 
   const segments = useMemo(() => prSegments(index?.prs ?? []), [index]);
   const shownSegment = segments.some(({ state }) => state === segment) ? segment : 'OPEN';
+  const listRef = useKeptScroll(list, `river-pilot-prs-scroll-${shownSegment}`, 'sessionStorage');
+  // In a narrow window the list and the details scroll as one.
+  const columnsRef = useKeptScroll(
+    columns,
+    `river-pilot-prs-columns-scroll-${shownSegment}`,
+    'sessionStorage',
+  );
   /** The segment's pull requests in the order they are listed, with the group each open one is in. */
   const rows = useMemo(() => {
     const prs = (index?.prs ?? []).filter((pr) => pr.state === shownSegment);
@@ -257,12 +266,12 @@ export function PullRequestsPage({
         </button>
       </div>
       <div
-        ref={columns}
+        ref={columnsRef}
         className="prs-columns"
         style={{ '--prs-detail': `${detailWidth}px` } as CSSProperties}
       >
         <div
-          ref={list}
+          ref={listRef}
           className="prs-list"
           role="listbox"
           aria-label="Pull requests"

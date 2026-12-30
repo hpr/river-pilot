@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::{
-    context::{Durable, RUNNING_PLACEHOLDER},
+    context::{Durable, is_running_placeholder},
     coordinator::prompt_hashes,
     item::{Content, FunctionCall, Item, Message, ReasoningSource, Role},
     responses::{
@@ -222,7 +222,7 @@ pub const NOT_YET_AVAILABLE: &str = "[result not yet available when this history
 /// Moves each tool result that arrived after a compaction into the
 /// `NOT_YET_AVAILABLE` placeholder it answers, so every call keeps one output.
 pub fn fill_placeholders(history: &mut Vec<Item>) {
-    replace_placeholders(history, &[NOT_YET_AVAILABLE]);
+    replace_placeholders(history, false);
 }
 
 /// `fill_placeholders`, and a result that arrived after the model saw its
@@ -233,21 +233,27 @@ pub fn fill_placeholders(history: &mut Vec<Item>) {
 /// Only for a history compaction is rewriting anyway: elsewhere the
 /// placeholder stays, because the provider already cached it.
 pub fn settle_placeholders(history: &mut Vec<Item>) {
-    replace_placeholders(history, &[NOT_YET_AVAILABLE, RUNNING_PLACEHOLDER]);
+    replace_placeholders(history, true);
     history.retain(|item| {
-        !matches!(item, Item::FunctionCallOutput(output) if output.output == RUNNING_PLACEHOLDER)
+        !matches!(item, Item::FunctionCallOutput(output) if is_running_placeholder(&output.output))
     });
 }
 
-fn replace_placeholders(history: &mut Vec<Item>, placeholders: &[&str]) {
+fn is_placeholder(text: &str, include_running: bool) -> bool {
+    text == NOT_YET_AVAILABLE || (include_running && is_running_placeholder(text))
+}
+
+fn replace_placeholders(history: &mut Vec<Item>, include_running: bool) {
     let mut index = 0;
     while index < history.len() {
         let placeholder = match &history[index] {
-            Item::FunctionCallOutput(output) if !placeholders.contains(&output.output.as_str()) => {
+            Item::FunctionCallOutput(output)
+                if !is_placeholder(&output.output, include_running) =>
+            {
                 history[..index].iter().position(|earlier| {
                     matches!(earlier, Item::FunctionCallOutput(earlier)
                         if earlier.call_id == output.call_id
-                            && placeholders.contains(&earlier.output.as_str()))
+                            && is_placeholder(&earlier.output, include_running))
                 })
             }
             _ => None,
@@ -298,7 +304,7 @@ pub fn orphaned_placeholders(items: &[Item], pending: &HashSet<String>) -> Vec<S
     let mut answered = HashSet::new();
     for item in items {
         if let Item::FunctionCallOutput(output) = item {
-            if output.output == RUNNING_PLACEHOLDER {
+            if is_running_placeholder(&output.output) {
                 placeholders.push(output.call_id.as_str());
             } else {
                 answered.insert(output.call_id.as_str());
@@ -667,7 +673,13 @@ pub fn plan(
     budget: &Budget,
     stuck_head_tokens: Option<u64>,
 ) -> Option<Plan> {
-    plan_with_request(originals, sent, budget, stuck_head_tokens, false)
+    plan_with_request(originals, sent, budget, stuck_head_tokens, false, true)
+}
+
+/// Like [`plan`], but also clears the most recent tool outputs when a provider
+/// rejected the request and protecting them left compaction unable to shrink it.
+pub fn plan_unprotected(originals: &[Item], sent: usize, budget: &Budget) -> Option<Plan> {
+    plan_with_request(originals, sent, budget, None, false, false)
 }
 
 /// Plans an explicit request without the automatic usage threshold. Small text
@@ -686,7 +698,7 @@ pub fn requested_plan(originals: &[Item], sent: usize, budget: &Budget) -> Optio
         },
         ..*budget
     };
-    plan_with_request(originals, sent, &budget, None, true)
+    plan_with_request(originals, sent, &budget, None, true, true)
 }
 
 fn plan_with_request(
@@ -695,6 +707,7 @@ fn plan_with_request(
     budget: &Budget,
     stuck_head_tokens: Option<u64>,
     requested: bool,
+    protect_recent: bool,
 ) -> Option<Plan> {
     let mut split = tail_start(originals, budget).min(sent);
     let mid_turn = estimate_total(&originals[split..]) > budget.target();
@@ -716,7 +729,7 @@ fn plan_with_request(
     }
     let mut head = head.to_vec();
     answer_open_calls(&mut head, tail);
-    let protect = if tail.is_empty() || mid_turn {
+    let protect = if protect_recent && (tail.is_empty() || mid_turn) {
         PROTECTED_RECENT_OUTPUTS
     } else {
         0
