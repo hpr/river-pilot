@@ -145,12 +145,6 @@ impl AllowedHosts {
         removed
     }
 
-    /// Every allowed computer's endpoint ID.
-    pub(crate) fn ids(&self) -> Vec<String> {
-        let state = self.inner.lock();
-        state.endpoints.iter().map(ToString::to_string).collect()
-    }
-
     /// Adds one allowed computer endpoint ID.
     pub fn insert(&self, id: EndpointId) {
         self.inner.lock().endpoints.insert(id);

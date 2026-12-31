@@ -183,11 +183,17 @@ impl fmt::Debug for PairingClaim {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum Lookup {
     Public,
     None,
     Custom { url: String },
+}
+
+impl fmt::Debug for Lookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&client::Lookup::from(self.clone()), f)
+    }
 }
 
 impl From<Lookup> for client::Lookup {
@@ -220,7 +226,7 @@ pub struct DaemonAddress {
 
 impl fmt::Debug for DaemonAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        client::DaemonAddress::from(self.clone()).fmt(f)
+        fmt::Debug::fmt(&client::DaemonAddress::from(self.clone()), f)
     }
 }
 

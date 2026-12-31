@@ -437,6 +437,13 @@ pub(crate) fn filter_trusted_hosted_relays(c: &Core, relays: Vec<String>) -> Vec
             allowed.insert(u);
         }
     }
+    // A teammate may be on another one than this computer is. Whoever chose only
+    // relays of their own reaches no other.
+    if configured == river_pilot_net::settings::Relays::Public
+        || crate::hosted_relays::any_hosted(&configured)
+    {
+        allowed.extend(crate::hosted_relays::relays().into_iter().flatten());
+    }
     relays
         .into_iter()
         .filter(|raw| {

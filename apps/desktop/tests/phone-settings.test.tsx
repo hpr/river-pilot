@@ -479,8 +479,10 @@ const relayOptions = () =>
 const relayUrl = () => container.querySelector<HTMLInputElement>('input[aria-label="Relay URL"]');
 const relayText = () =>
   [...container.querySelectorAll('.phone-relays p')].map((line) => line.textContent);
-const REGISTERS =
-  'To use River Pilot’s relays, this computer registers its connection id and those of its phones and linked computers. A relay sees both devices’ addresses and the timing of their traffic, never its content.';
+const OURS =
+  'The makers of River Pilot run these relays. A relay sees both devices’ addresses and the timing of their traffic, never its content.';
+const OWN =
+  'Your own iroh-relay, at an https URL; more than one, separated by commas. It sees addresses and timing, never content. Phones learn it from this computer.';
 
 it('offers River Pilot’s relays only in a build that has them, and saves nothing but the choice', async () => {
   const others = [
@@ -504,25 +506,7 @@ it('offers River Pilot’s relays only in a build that has them, and saves nothi
   await render({ ...on, relays: 'hosted' });
   expect(radio('River Pilot’s relays').checked).toBe(true);
   expect(relayUrl()).toBeNull();
-  expect(relayText()).toEqual([REGISTERS]);
-});
-
-const OWN =
-  'Your own iroh-relay, at an https URL; more than one, separated by commas. It sees addresses and timing, never content. Phones learn it from this computer.';
-const REGISTERS_TOO =
-  ' To use River Pilot’s relays in this list, this computer registers its connection id and those of its phones and linked computers.';
-
-it('says that a list with River Pilot’s relays too registers this computer, once it is saved', async () => {
-  status = { ...status, hosted };
-  await render({ ...on, relays: mixed });
-  expect(relayText()).toEqual([OWN + REGISTERS_TOO]);
-  await render({ ...on, relays: ['https://relay.example.com/'] });
-  expect(relayText()).toEqual([OWN]);
-  // Only just picked: River Pilot's are still the saved ones, and the field empty.
-  await render({ ...on, relays: 'hosted' });
-  await act(async () => radio('Your own relay…').click());
-  expect(relayUrl()!.value).toBe('');
-  expect(relayText()).toEqual([OWN]);
+  expect(relayText()).toEqual([OURS]);
 });
 
 it('shows a list with other relays too as the user’s own, whole', async () => {
@@ -531,6 +515,7 @@ it('shows a list with other relays too as the user’s own, whole', async () => 
   expect(radio('River Pilot’s relays').checked).toBe(false);
   expect(radio('Your own relay…').checked).toBe(true);
   expect(relayUrl()!.value).toBe(mixed.join(', '));
+  expect(relayText()).toEqual([OWN]);
   // An empty list is none of theirs.
   await render({ ...on, relays: [] });
   expect(radio('River Pilot’s relays').checked).toBe(false);
@@ -632,22 +617,13 @@ it('takes Automatic lookup as on with River Pilot’s relays, and says so where 
   expect(container.textContent).toContain(several);
 });
 
-it.each([
-  ['devices', 'it has more phones and linked computers than River Pilot’s relays allow (20).'],
-  ['team', 'team sharing is on, and teammates can’t connect through River Pilot’s relays yet.'],
-  [
-    'down',
-    'River Pilot’s relays stopped answering. It tries them again after the next River Pilot update or a restart of this computer.',
-  ],
-  [
-    'unregistered',
-    'it hasn’t been able to register with River Pilot’s relays yet. It keeps trying.',
-  ],
-] as const)('says why this computer is without River Pilot’s relays: %s', async (without, why) => {
-  status = { ...status, hosted: { ...hosted, without } };
+it('says that River Pilot’s relays are down, and what this computer uses instead', async () => {
+  const why =
+    'River Pilot’s relays stopped answering. It tries them again after the next River Pilot update or a restart of this computer.';
+  status = { ...status, hosted: { ...hosted, without: 'down' } };
   await render({ ...on, relays: 'hosted' });
   expect(relayText()).toEqual([
-    REGISTERS,
+    OURS,
     `This computer uses the public relays for now, because ${why}`,
   ]);
   // The user's own relays in the list are what it uses instead.
@@ -663,7 +639,7 @@ it.each([
 });
 
 it('says no reason while another option is picked and not yet saved', async () => {
-  status = { ...status, hosted: { ...hosted, without: 'devices' } };
+  status = { ...status, hosted: { ...hosted, without: 'down' } };
   await render({ ...on, relays: 'hosted' });
   expect(relayText()).toHaveLength(2);
   await act(async () => radio('Your own relay…').click());
@@ -673,12 +649,13 @@ it('says no reason while another option is picked and not yet saved', async () =
 it('says nothing of a reason a newer daemon has and this window does not know', async () => {
   status = { ...status, hosted: { ...hosted, without: 'later' as never } };
   await render({ ...on, relays: 'hosted' });
-  expect(relayText()).toEqual([REGISTERS]);
+  expect(relayText()).toEqual([OURS]);
 });
 
-const DIRECT_ONLY =
-  'This code works only if your phone is on the same network or VPN as this computer. To pair from elsewhere, try a new code.';
-const LEFT = 'This code may no longer work from other networks. Make a new code.';
+const CHANGED =
+  'This computer’s relays changed, so this code may work only on the same network or VPN. Make a new code.';
+const NO_RELAY =
+  'This computer no longer uses a relay, so phones can pair only on the same network or VPN.';
 const actions = () =>
   [...sheet()!.querySelectorAll('.phone-pairing-actions button')].map((each) => each.textContent);
 /** Codes made from now on say `more` too. */
@@ -690,48 +667,77 @@ function codesSay(more: Partial<PhonePairing>) {
   }));
 }
 
-it('says that a code works only nearby, while it is open', async () => {
+it('says that this computer’s relays changed while a code is open, and makes a new one', async () => {
   fakeTimers();
-  codesSay({ relay: null, directOnly: true });
-  offer = { ...open(600), relay: 'https://one.example/' } as PhoneOfferState;
-  await render();
-  await act(async () => button('Pair a phone')!.click());
-  await poll();
-  expect(sheetText()).toBe(DIRECT_ONLY);
-  expect(actions()).toEqual(['New code', 'Cancel']);
-  offer = attempt('a1', '418207');
-  await poll();
-  expect(sheet()!.textContent).not.toContain(DIRECT_ONLY);
-});
-
-it('says that a code may no longer work once this computer leaves its relay, and makes a new one', async () => {
-  fakeTimers();
-  codesSay({ relay: 'https://one.example/', directOnly: false });
-  const on = (relay?: string | null) => ({ ...open(600), relay }) as PhoneOfferState;
+  codesSay({ relay: 'https://one.example/' });
+  const on = (relay: string) => ({ ...open(600), relay }) as PhoneOfferState;
   offer = on('https://one.example');
   await render();
   await act(async () => button('Pair a phone')!.click());
   await poll();
   expect(sheetText()).toBe('');
   expect(actions()).toEqual(['Cancel']);
-  // Another relay, none now, or no longer registered with them.
-  for (const relay of ['https://two.example/', null, undefined]) {
-    offer = on(relay);
-    await poll();
-    expect(sheetText(), String(relay)).toBe(LEFT);
-    expect(actions(), String(relay)).toEqual(['New code', 'Cancel']);
-    offer = on('https://one.example/');
-    await poll();
-    expect(sheetText(), String(relay)).toBe('');
-  }
-  offer = open(600);
+  offer = on('https://two.example/');
   await poll();
-  expect(sheet()!.textContent).not.toContain(DIRECT_ONLY);
+  expect(sheetText()).toBe(CHANGED);
+  expect(actions()).toEqual(['New code', 'Cancel']);
+  offer = on('https://one.example/');
+  await poll();
+  expect(sheetText()).toBe('');
+  offer = on('https://two.example/');
+  await poll();
   offer = on('https://one.example/');
   await act(async () => button('New code', sheet()!)!.click());
   expect(calls('phone_pair_cancel')).toEqual([['phone_pair_cancel', { offer: 'offer-1' }]]);
   expect(calls('phone_pair')).toHaveLength(2);
   expect(sheetText()).toBe('');
+});
+
+it('offers no new code once this computer uses no relay, as it would not help', async () => {
+  fakeTimers();
+  codesSay({ relay: 'https://one.example/' });
+  offer = { ...open(600), relay: null } as PhoneOfferState;
+  await render();
+  await act(async () => button('Pair a phone')!.click());
+  await poll();
+  expect(sheetText()).toBe(NO_RELAY);
+  expect(actions()).toEqual(['Cancel']);
+  offer = { ...open(600), relay: 'https://one.example/' } as PhoneOfferState;
+  await poll();
+  expect(sheetText()).toBe('');
+});
+
+it('goes from one note to the other in the same line, and keeps focus as New code goes', async () => {
+  fakeTimers();
+  codesSay({ relay: 'https://one.example/' });
+  const on = (relay: string | null) => ({ ...open(600), relay }) as PhoneOfferState;
+  offer = on('https://two.example/');
+  await render();
+  await act(async () => button('Pair a phone')!.click());
+  await poll();
+  const line = sheet()!.querySelector('[role="status"]')!;
+  expect(line.textContent).toBe(CHANGED);
+  button('New code', sheet()!)!.focus();
+  offer = on(null);
+  await poll();
+  expect(sheet()!.querySelector('[role="status"]')).toBe(line);
+  expect(line.textContent).toBe(NO_RELAY);
+  expect(actions()).toEqual(['Cancel']);
+  expect(document.activeElement).toBe(sheet()!.querySelector('h2'));
+  offer = on('https://two.example/');
+  await poll();
+  expect(line.textContent).toBe(CHANGED);
+  expect(actions()).toEqual(['New code', 'Cancel']);
+});
+
+it('says nothing while the daemon does not say which relay this computer uses now', async () => {
+  fakeTimers();
+  codesSay({ relay: 'https://one.example/' });
+  await render();
+  await act(async () => button('Pair a phone')!.click());
+  await poll();
+  expect(sheetText()).toBe('');
+  expect(actions()).toEqual(['Cancel']);
 });
 
 it('moves focus to the heading when New code goes away with it, and leaves it elsewhere', async () => {
@@ -754,7 +760,7 @@ it('moves focus to the heading when New code goes away with it, and leaves it el
 
 it('fills a status line that was there before, so a screen reader reads it out once', async () => {
   fakeTimers();
-  codesSay({ directOnly: true });
+  codesSay({ relay: 'https://one.example/' });
   const first = deferred<PhoneOfferState>();
   answering('phone_pair_state', () => first.promise);
   await render();
@@ -762,15 +768,17 @@ it('fills a status line that was there before, so a screen reader reads it out o
   const line = sheet()!.querySelector('[role="status"]')!;
   expect(button('New code', sheet()!), 'nothing explains it yet').toBeFalsy();
   expect(line.textContent).toBe('');
-  await act(async () => first.resolve(open(600)));
-  expect(line.textContent).toBe(DIRECT_ONLY);
+  await act(async () =>
+    first.resolve({ ...open(600), relay: 'https://two.example/' } as PhoneOfferState),
+  );
+  expect(line.textContent).toBe(CHANGED);
   // The next answers leave it as it is.
   const text = line.firstChild;
   await poll();
   expect(sheet()!.querySelector('[role="status"]')!.firstChild).toBe(text);
 });
 
-it('says neither of a code from a daemon that does not say which relay it names', async () => {
+it('says nothing of a code from a daemon that does not say which relay it names', async () => {
   fakeTimers();
   await render();
   await act(async () => button('Pair a phone')!.click());

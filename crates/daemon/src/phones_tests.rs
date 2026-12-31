@@ -204,20 +204,43 @@ fn endpoint_settled_requires_matching_revisions_and_allows_legacy_daemons_withou
 }
 
 #[test]
-fn says_which_relays_are_used_if_the_hosted_ones_are_chosen() {
-    let says = |chosen: bool, without: Value| {
-        describe(&json!({
-            "connections": {"phones": true, "relays": "public"},
+fn says_which_relays_are_used_and_that_the_hosted_ones_are_down() {
+    let [ours, theirs] = ["https://relay.example.com/", "https://relay.example.org/"];
+    let says = |relays: Value, chosen: bool, without: Value| {
+        let text = describe(&json!({
+            "connections": {"phones": true, "relays": relays},
             "endpoint": {"state": "ready", "id": "ab", "port": 4000},
-            "hosted": {"relays": ["https://relay.example.com/"], "chosen": chosen, "without": without},
+            "hosted": {"relays": [ours], "chosen": chosen, "without": without},
             "phones": [],
-        }))
+        }));
+        let line = text.lines().find_map(|line| line.strip_prefix("Relays: "));
+        let end = " Relays see addresses and timing, never content.";
+        let line = line.and_then(|line| line.strip_suffix(end));
+        line.unwrap_or_else(|| panic!("{text}")).to_owned()
     };
-    assert!(says(false, Value::Null).contains("Relays: n0.computer's public relays. "));
-    assert!(says(true, Value::Null).contains("Relays: River Pilot's relays. "));
-    let for_now = says(true, json!("devices"));
-    assert!(
-        for_now.contains("Relays: n0.computer's public relays, for now. "),
-        "{for_now}"
-    );
+    let n0 = "n0.computer's public relays";
+    for (relays, chosen, uses, instead) in [
+        (json!("public"), true, "River Pilot's relays", n0),
+        (json!([ours]), false, ours, n0),
+        (
+            json!([theirs, ours]),
+            false,
+            &*format!("{theirs}, {ours}"),
+            theirs,
+        ),
+    ] {
+        assert_eq!(
+            says(relays.clone(), chosen, Value::Null),
+            format!("{uses}.")
+        );
+        assert_eq!(
+            says(relays, chosen, json!("down")),
+            format!(
+                "{instead} for now, because River Pilot's relays stopped answering. This computer tries them again after the next River Pilot update or a restart of this computer."
+            )
+        );
+    }
+    assert_eq!(says(json!("public"), false, Value::Null), format!("{n0}."));
+    let direct = "none: phones reach it directly only (same network or VPN).";
+    assert_eq!(says(json!("none"), false, Value::Null), direct);
 }

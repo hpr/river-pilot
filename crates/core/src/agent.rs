@@ -294,6 +294,9 @@ struct ApprovalState {
     /// `(thread_id, item_id)`. Updated only when a pending item commits to
     /// SQLite so an unrecorded same-ID waiter can never orphan a persisted item.
     persisted_gen: HashMap<(String, String), u64>,
+    /// Single-use `(thread_id, args_hash) -> (epochs, confirmation_digest)`
+    /// bindings for human-approved `share_artifact(op="publish")` tool calls.
+    share_digests: HashMap<(String, String), (Epochs, String)>,
 }
 
 impl ApprovalState {
@@ -303,7 +306,7 @@ impl ApprovalState {
         item_id: &str,
         epochs: Epochs,
         answer: oneshot::Sender<bool>,
-        reason: Option<ApprovalRule>,
+        (reason, human_only): (Option<ApprovalRule>, bool),
         turn_session: Option<Option<u64>>,
     ) -> u64 {
         let generation = APPROVAL_GENS.fetch_add(1, Ordering::Relaxed);
@@ -318,6 +321,7 @@ impl ApprovalState {
                 generation,
                 external: turn_session.is_none(),
                 session,
+                human_only,
             },
         );
         if let Some(session) = turn_session {
@@ -378,6 +382,7 @@ struct PendingApproval {
     generation: u64,
     external: bool,
     session: Option<u64>,
+    human_only: bool,
 }
 
 /// Numbers each claim `Agent::approve_for_thread` makes, so it settles only
@@ -2685,6 +2690,16 @@ impl Agent {
         );
     }
 
+    /// Whether pending approval `id` requires direct human confirmation (never
+    /// delegable to an `ActsForUser` thread via `warp act approve`).
+    pub(crate) fn is_human_only_approval(&self, id: &str) -> bool {
+        self.approvals
+            .lock()
+            .pending
+            .get(id)
+            .is_some_and(|pending| pending.human_only)
+    }
+
     /// Asks the user to allow a tool call the policy holds, unless they
     /// allowed its rule for the rest of `thread_id`. A thread row that
     /// cannot be read allows nothing.
@@ -2698,21 +2713,59 @@ impl Agent {
         if granted(core, thread_id, reason) {
             return true;
         }
-        let arguments = if request.class == river_pilot_harness::Class::Share
-            && request.tool == crate::tools::SHARE_ARTIFACT
-        {
-            crate::artifact_shares::enrich_approval_arguments(core, thread_id, request.arguments)
-                .await
+        let initial_epochs = self.epochs(thread_id);
+        let share_args_key = (request.class == river_pilot_harness::Class::Share
+            && request.tool == crate::tools::SHARE_ARTIFACT)
+            .then(|| crate::artifact_shares::share_approval_args_key(&request.arguments));
+        if let Some(ref key) = share_args_key {
+            self.approvals
+                .lock()
+                .share_digests
+                .remove(&(thread_id.to_owned(), key.clone()));
+        }
+        let (arguments, human_only, share_digest) = if share_args_key.is_some() {
+            crate::artifact_shares::prepare_share_approval(core, thread_id, request.arguments).await
         } else {
-            request.arguments
+            (request.arguments, false, None)
         };
         let text = format!(
             "{}\n{}",
             request.tool,
             serde_json::to_string_pretty(&arguments).unwrap_or_default()
         );
-        self.approval(core, thread_id, &request.id, text, reason)
-            .await
+        let allowed = self
+            .approval_inner(core, thread_id, &request.id, text, reason, human_only)
+            .await;
+        if let Some(key) = share_args_key {
+            let mut approvals = self.approvals.lock();
+            if allowed && self.epochs(thread_id) == initial_epochs {
+                if let Some(digest) = share_digest {
+                    approvals
+                        .share_digests
+                        .insert((thread_id.to_owned(), key), (initial_epochs, digest));
+                }
+            } else {
+                approvals.share_digests.remove(&(thread_id.to_owned(), key));
+            }
+        }
+        allowed
+    }
+
+    pub(crate) fn take_approved_share_digest(
+        &self,
+        thread_id: &str,
+        args_key: &str,
+    ) -> Option<String> {
+        let current = self.epochs(thread_id);
+        let mut approvals = self.approvals.lock();
+        approvals
+            .share_digests
+            .retain(|(tid, _), (ep, _)| tid != thread_id || *ep == current);
+        approvals
+            .share_digests
+            .remove(&(thread_id.to_owned(), args_key.to_owned()))
+            .filter(|(ep, _)| *ep == current)
+            .map(|(_, digest)| digest)
     }
 
     /// Declines every live approval sender on `thread_id` (both in-turn and
@@ -2723,6 +2776,9 @@ impl Agent {
             false,
             |pending| pending.thread == thread_id,
             |approvals| {
+                approvals
+                    .share_digests
+                    .retain(|(tid, _), _| tid != thread_id);
                 for ((tid, _, _), lifetime) in &mut approvals.lifetimes {
                     if tid == thread_id {
                         lifetime.persisted = false;
@@ -2794,7 +2850,7 @@ impl Agent {
         item_id: &str,
         initial_epochs: Epochs,
         answer: oneshot::Sender<bool>,
-        reason: Option<ApprovalRule>,
+        policy: (Option<ApprovalRule>, bool),
         turn: Option<(u64, Option<u64>)>,
     ) -> Option<u64> {
         let turn_epoch = turn.map(|(epoch, _)| epoch);
@@ -2811,7 +2867,7 @@ impl Agent {
             item_id,
             initial_epochs,
             answer,
-            reason,
+            policy,
             turn_epoch.map(|_| turn_session),
         ))
     }
@@ -2832,6 +2888,19 @@ impl Agent {
         id: &str,
         text: String,
         reason: Option<ApprovalRule>,
+    ) -> bool {
+        self.approval_inner(core, thread_id, id, text, reason, false)
+            .await
+    }
+
+    async fn approval_inner(
+        &self,
+        core: &Core,
+        thread_id: &str,
+        id: &str,
+        text: String,
+        reason: Option<ApprovalRule>,
+        human_only: bool,
     ) -> bool {
         if thread_id.is_empty() {
             return false;
@@ -2860,9 +2929,14 @@ impl Agent {
             }
         }
         let (answer, receive) = oneshot::channel();
-        let Some(generation) =
-            self.try_register_approval(thread_id, &item_id, initial_epochs, answer, reason, turn)
-        else {
+        let Some(generation) = self.try_register_approval(
+            thread_id,
+            &item_id,
+            initial_epochs,
+            answer,
+            (reason, human_only),
+            turn,
+        ) else {
             return false;
         };
         let mut guard = ApprovalGuard {

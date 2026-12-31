@@ -243,6 +243,12 @@ async fn the_phones_commands_pair_a_phone_over_iroh_on_a_headless_host() -> Resu
             enabled.contains("Phones may connect over Iroh"),
             "enable printed {enabled}"
         );
+        // The daemon takes the word, and this build has no such relays.
+        let error = refused(&["phones", "enable", "--relays", "hosted"])?;
+        ensure!(
+            error.contains("This build has no relays of its own"),
+            "hosted relays answered {error}"
+        );
         Ok(())
     }))
     .await??;

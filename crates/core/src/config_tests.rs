@@ -7048,6 +7048,38 @@ fn a_config_error_never_quotes_the_file() {
     }
 }
 
+/// Nor for the files beside it: a relay's address can hold a password.
+#[test]
+fn a_connections_error_never_quotes_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let path = crate::config::connections_path(&config);
+    let secret = "https://user:hunter2@relay.example/x?token=y";
+    for (relays, says) in [
+        (
+            format!("[\"https://good.example.com\", \"{secret}\"]"),
+            "relay 2 of 2: relay URL must not include embedded credentials",
+        ),
+        (
+            format!("\"{secret}\""),
+            "relays must be \"public\", \"none\" or a list of https URLs",
+        ),
+        (format!("[\"{secret}\""), "connections.toml:2:"),
+        (
+            format!("\"none\"\nphones = \"{secret}\""),
+            "phones: invalid type: string (hidden), expected a boolean",
+        ),
+    ] {
+        fs_err::write(&path, format!("port = 4000\nrelays = {relays}\n")).unwrap();
+        let error = format!("{:#}", load(&config).unwrap_err());
+        assert!(error.contains("connections.toml"), "{error}");
+        assert!(error.contains(says), "{error}");
+        for part in ["user", "hunter2", "token"] {
+            assert!(!error.contains(part), "{part}: {error}");
+        }
+    }
+}
+
 #[derive(Default)]
 struct ConfigPayloads(parking_lot::Mutex<Vec<serde_json::Value>>);
 

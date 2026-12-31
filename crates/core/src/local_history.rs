@@ -283,7 +283,6 @@ const RESET_FILES: &[&str] = &[
     "phone-tls-key.der",
     crate::phones::NOTICE_FILE,
     crate::phones::DUPLICATE_KEY_FILE,
-    crate::relay_access::FILE,
     "chatgpt-session.json",
     "sign-ins",
     "assistant-google-token.json",

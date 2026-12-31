@@ -76,6 +76,7 @@ pub(crate) fn is_peer_share_workflow_op(operation: &str) -> bool {
             | "share_create"
             | "share_update"
             | "share_revoke"
+            | "share_refresh"
     )
 }
 
@@ -228,10 +229,9 @@ impl<T> SharesMutex<T> {
 }
 
 /// The `PRAGMA user_version` a store holding unrevoked or in-flight artifact
-/// shares needs: `5`, which pre-sharing builds refuse to open ("older than the
-/// store"), so rolling back never opens a store with active shares or durable
-/// `pending_revoke` tombstones. Returns `2` when none remain so clean stores
-/// roll back seamlessly (`store::ensure_flag_schema_version_conn`).
+/// shares needs: `13` when any `submitted_pending` row exists (so pre-public
+/// builds refuse to open and misparse it), `5` when active/pending/in-flight
+/// rows exist, and `2` when none remain so clean stores roll back seamlessly.
 pub(crate) fn fence(conn: &rusqlite::Connection) -> Result<i64> {
     let has_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_shares')",
@@ -240,6 +240,14 @@ pub(crate) fn fence(conn: &rusqlite::Connection) -> Result<i64> {
     )?;
     if !has_table {
         return Ok(2);
+    }
+    let has_submitted: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM artifact_shares WHERE state = 'submitted_pending')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_submitted {
+        return Ok(13);
     }
     let fenced: bool = conn.query_row(
         "SELECT EXISTS(
@@ -364,7 +372,7 @@ fn audience_widens(
 }
 
 /// Artifact kind supported by the sharing engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ShareTargetKind {
     File,
@@ -396,6 +404,7 @@ impl ShareTargetKind {
 #[serde(rename_all = "snake_case")]
 pub enum ShareState {
     PendingPublish,
+    SubmittedPending,
     Active,
     PendingRevoke,
     Revoked,
@@ -406,6 +415,7 @@ impl ShareState {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PendingPublish => "pending_publish",
+            Self::SubmittedPending => "submitted_pending",
             Self::Active => "active",
             Self::PendingRevoke => "pending_revoke",
             Self::Revoked => "revoked",
@@ -416,6 +426,7 @@ impl ShareState {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw {
             "pending_publish" => Ok(Self::PendingPublish),
+            "submitted_pending" => Ok(Self::SubmittedPending),
             "active" => Ok(Self::Active),
             "pending_revoke" => Ok(Self::PendingRevoke),
             "revoked" => Ok(Self::Revoked),
@@ -423,6 +434,100 @@ impl ShareState {
             other => bail!("Unknown share state: {other:?}"),
         }
     }
+}
+
+/// Server-driven moderation lifecycle persisted alongside public shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareModerationState {
+    Scanning,
+    UnderReview,
+    Published,
+    Unavailable,
+}
+
+impl ShareModerationState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scanning => "scanning",
+            Self::UnderReview => "under_review",
+            Self::Published => "published",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub fn parse_opt(raw: &str) -> Option<Self> {
+        match raw {
+            "scanning" => Some(Self::Scanning),
+            "under_review" => Some(Self::UnderReview),
+            "published" => Some(Self::Published),
+            "unavailable" => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+
+/// Quotas advertised by a server's public-sharing capabilities endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicShareQuotas {
+    pub max_active_shares: u64,
+    pub max_publishes_per_day: u64,
+}
+
+/// Runtime availability and media bounds returned by a dynamic [`ShareProvider`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamicPublishPolicy {
+    pub publish_enabled: bool,
+    pub max_bytes: usize,
+    pub sync_max_bytes: u64,
+    pub allowed_mime_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quotas: Option<PublicShareQuotas>,
+}
+
+impl DynamicPublishPolicy {
+    pub fn disabled() -> Self {
+        Self {
+            publish_enabled: false,
+            max_bytes: 0,
+            sync_max_bytes: 0,
+            allowed_mime_types: Vec::new(),
+            quotas: None,
+        }
+    }
+
+    pub fn allows_mime(&self, mime: &str) -> bool {
+        self.allowed_mime_types
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(mime))
+    }
+}
+
+/// Outcome returned by [`ShareProvider::publish_checked`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SharePublishOutcome {
+    Published {
+        result: ShareRemoteResult,
+        moderation_state: Option<ShareModerationState>,
+    },
+    PendingModeration {
+        remote_id: String,
+        revision: Option<u64>,
+        audience_label: Option<String>,
+        moderation_state: ShareModerationState,
+    },
+}
+
+/// Server-authoritative status returned by [`ShareProvider::refresh_status`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShareRemoteStatus {
+    Scanning,
+    UnderReview,
+    Published { url: String },
+    Revoked,
+    Unavailable,
 }
 
 /// Preflight-verified payload handed to a [`ShareProvider`] for publish or update.
@@ -450,6 +555,9 @@ pub struct ShareUpload {
     pub image_slots: Vec<Range<usize>>,
     /// The link has held pictures, or may hold some whose upload got no answer.
     pub had_images: bool,
+    /// Approved sign-in account binding (`ShareProvider::confirmation_account_binding`)
+    /// verified with `confirmationDigest`, so providers enforce the exact confirmed account.
+    pub expected_account_binding: Option<String>,
 }
 
 impl ShareUpload {
@@ -608,7 +716,7 @@ pub struct ShareRevoke {
     pub workspace_path: Option<PathBuf>,
 }
 
-/// Typed errors a [`ShareProvider`] may return from [`ShareProvider::update`]
+/// Typed errors a [`ShareProvider`] may return from publish/update
 /// to signal terminal remote state transitions to core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShareError {
@@ -617,6 +725,8 @@ pub enum ShareError {
     /// its URL, and emits `river-pilot-shares-changed` so a subsequent explicit
     /// publish creates a fresh share without silently re-publishing on update.
     RemoteGone,
+    /// Server rejected or removed a public share (uniform zero-tip-off state).
+    Unavailable,
 }
 
 impl std::fmt::Display for ShareError {
@@ -625,6 +735,7 @@ impl std::fmt::Display for ShareError {
             Self::RemoteGone => {
                 f.write_str("This link was removed; publish again to create a new one.")
             }
+            Self::Unavailable => f.write_str("This link is unavailable."),
         }
     }
 }
@@ -634,6 +745,11 @@ impl std::error::Error for ShareError {}
 fn is_remote_gone_error(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|cause| cause.downcast_ref::<ShareError>() == Some(&ShareError::RemoteGone))
+}
+
+fn is_unavailable_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<ShareError>() == Some(&ShareError::Unavailable))
 }
 
 /// Pluggable artifact sharing backend registered through [`crate::modules::ExtensionModule`].
@@ -660,16 +776,51 @@ pub trait ShareProvider: Send + Sync + 'static {
         None
     }
     fn status<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, ShareProviderStatus>;
+    /// Dynamic runtime policy fetched from a server (`None` for static providers).
+    fn dynamic_publish_policy<'a>(
+        &'a self,
+        _core: &'a Core,
+    ) -> BoxFuture<'a, Option<Result<DynamicPublishPolicy>>> {
+        Box::pin(async { None })
+    }
+    /// Opaque account-binding token folded into confirmation digests so account
+    /// switches invalidate prior preview/approval consent.
+    fn confirmation_account_binding(&self, _core: &Core) -> Option<String> {
+        None
+    }
     fn publish<'a>(
         &'a self,
         core: &'a Core,
         req: ShareUpload,
     ) -> BoxFuture<'a, Result<ShareRemoteResult>>;
+    /// Publishes an artifact with optional asynchronous moderation (`202 Accepted`).
+    fn publish_checked<'a>(
+        &'a self,
+        core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<SharePublishOutcome>> {
+        Box::pin(async move {
+            let result = self.publish(core, req).await?;
+            Ok(SharePublishOutcome::Published {
+                result,
+                moderation_state: None,
+            })
+        })
+    }
     fn update<'a>(
         &'a self,
         core: &'a Core,
         req: ShareUpload,
     ) -> BoxFuture<'a, Result<ShareRemoteResult>>;
+    /// Queries server-authoritative moderation status for a submitted share.
+    fn refresh_status<'a>(
+        &'a self,
+        _core: &'a Core,
+        _share_id: &'a str,
+        _remote_id: &'a str,
+    ) -> BoxFuture<'a, Option<Result<ShareRemoteStatus>>> {
+        Box::pin(async { None })
+    }
     fn revoke<'a>(&'a self, core: &'a Core, req: ShareRevoke) -> BoxFuture<'a, Result<()>>;
 }
 
@@ -790,6 +941,8 @@ pub struct ShareRecord {
     pub sent_sha256: String,
     /// The link has held pictures, or may have got some without an answer.
     pub had_images: bool,
+    /// Server-authoritative moderation state for public links (`None` for private).
+    pub moderation_state: Option<ShareModerationState>,
 }
 
 /// One audience choice advertised by a [`ShareProvider`] in `share_providers`.
@@ -816,6 +969,8 @@ pub struct ShareProviderInfo {
     pub history_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoke_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_policy: Option<DynamicPublishPolicy>,
 }
 
 /// Wire view of one share returned by share workflow operations.
@@ -845,6 +1000,10 @@ pub struct ShareView {
     pub sha256: String,
     pub local_changed: bool,
     pub state: ShareState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation_state: Option<ShareModerationState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
     pub updated_at: String,
 }
 
@@ -1123,6 +1282,7 @@ pub struct Shares {
     /// while a worker is already running, `dirty` is set to `true` and `wake`
     /// interrupts any backoff sleep so the retry runs immediately.
     in_flight_revokes: SharesMutex<HashMap<String, RevokeWorkerState>>,
+    in_flight_moderation_polls: SharesMutex<HashSet<String>>,
     parked_revokes: SharesMutex<HashSet<String>>,
     grace_monotonic_deadlines: SharesMutex<HashMap<String, (i64, tokio::time::Instant)>>,
     clearing_fence: AtomicUsize,
@@ -1161,6 +1321,7 @@ impl Default for Shares {
             live_sync_paused: SharesMutex::default(),
             source_locks: SharesMutex::default(),
             in_flight_revokes: SharesMutex::default(),
+            in_flight_moderation_polls: SharesMutex::default(),
             parked_revokes: SharesMutex::default(),
             grace_monotonic_deadlines: SharesMutex::default(),
             clearing_fence: AtomicUsize::new(0),
@@ -1500,11 +1661,7 @@ impl Shares {
     /// Durably writes a pre-allocated `remote_id` onto a `pending_publish` row
     /// before remote upload so crash recovery knows what to revoke. Returns
     /// `Ok(false)` if the row left `pending_publish`.
-    pub(crate) fn record_pending_remote_id(
-        core: &Core,
-        share_id: &str,
-        remote_id: &str,
-    ) -> Result<bool> {
+    pub fn record_pending_remote_id(core: &Core, share_id: &str, remote_id: &str) -> Result<bool> {
         let mut store = core.state.store.lock();
         let updated = store.with_durable_commit(|store| {
             Ok(store.conn.execute(
@@ -1746,25 +1903,34 @@ fn sanitize_slug(title: &str, fallback: &str) -> String {
     }
 }
 
-fn detect_content_type(path: &Path, bytes: &[u8]) -> &'static str {
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        match ext.to_ascii_lowercase().as_str() {
-            "md" | "markdown" => return "text/markdown; charset=utf-8",
-            "html" | "htm" => return "text/html; charset=utf-8",
-            "svg" => return "image/svg+xml",
-            "png" => return "image/png",
-            "jpg" | "jpeg" => return "image/jpeg",
-            "gif" => return "image/gif",
-            "webp" => return "image/webp",
-            "json" => return "application/json; charset=utf-8",
-            "csv" => return "text/csv; charset=utf-8",
-            "pdf" => return "application/pdf",
-            "txt" | "log" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "toml" | "yaml" | "yml"
-            | "css" | "sql" | "sh" => return "text/plain; charset=utf-8",
-            _ => {}
-        }
+fn extension_content_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    match ext.to_ascii_lowercase().as_str() {
+        "md" | "markdown" => Some("text/markdown; charset=utf-8"),
+        "html" | "htm" => Some("text/html; charset=utf-8"),
+        "svg" => Some("image/svg+xml"),
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "json" => Some("application/json; charset=utf-8"),
+        "csv" => Some("text/csv; charset=utf-8"),
+        "pdf" => Some("application/pdf"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mp3" => Some("audio/mpeg"),
+        "ogg" | "oga" => Some("audio/ogg"),
+        "txt" | "log" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "toml" | "yaml" | "yml"
+        | "css" | "sql" | "sh" => Some("text/plain; charset=utf-8"),
+        _ => None,
     }
-    if let Some(mime) = crate::files::image_type(bytes) {
+}
+
+fn detect_content_type(path: &Path, bytes: &[u8]) -> &'static str {
+    if let Some(mime) = extension_content_type(path) {
+        return mime;
+    }
+    if let Some(mime) = sniff_public_binary_mime(bytes).or_else(|| crate::files::image_type(bytes))
+    {
         return mime;
     }
     if std::str::from_utf8(bytes).is_ok() {
@@ -1772,6 +1938,176 @@ fn detect_content_type(path: &Path, bytes: &[u8]) -> &'static str {
     } else {
         "application/octet-stream"
     }
+}
+
+/// Sniffs magic bytes for server-supported day-1 public binary media formats
+/// (raster images, PDF, MP4, MP3, Ogg) with strict headers so printable UTF-8
+/// text (e.g. `"ID3 tags..."`, `"OggS..."`) is never misclassified.
+fn sniff_public_binary_mime(bytes: &[u8]) -> Option<&'static str> {
+    if let Some(mime) = crate::files::image_type(bytes)
+        && mime != "image/svg+xml"
+    {
+        return Some(mime);
+    }
+    if bytes[..bytes.len().min(1024)]
+        .windows(5)
+        .any(|w| w == b"%PDF-")
+    {
+        return Some("application/pdf");
+    }
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(
+            &bytes[8..12],
+            b"isom" | b"iso2" | b"mp41" | b"mp42" | b"M4V " | b"avc1" | b"qt  " | b"MSNV" | b"dash"
+        )
+    {
+        return Some("video/mp4");
+    }
+    if bytes.len() >= 27 && bytes.starts_with(b"OggS\x00") {
+        return Some("audio/ogg");
+    }
+    let valid_id3v2 = bytes.len() >= 10
+        && bytes.starts_with(b"ID3")
+        && matches!(bytes[3], 2..=4)
+        && bytes[4] != 0xFF
+        && bytes[6..10].iter().all(|&b| b < 0x80);
+    let valid_mp3_sync = bytes.len() >= 4
+        && bytes[0] == 0xFF
+        && (bytes[1] & 0xE0) == 0xE0
+        && (bytes[1] & 0x18) != 0x08
+        && (bytes[1] & 0x06) == 0x02
+        && (bytes[2] & 0xF0) != 0xF0
+        && (bytes[2] & 0x0C) != 0x0C;
+    if valid_id3v2 || valid_mp3_sync {
+        return Some("audio/mpeg");
+    }
+    None
+}
+
+const BLOCKED_ARCHIVE_EXEC_EXTS: &[&str] = &[
+    "zip", "docx", "xlsx", "pptx", "doc", "xls", "ppt", "odt", "ods", "odp", "epub", "jar", "gz",
+    "gzip", "tgz", "zst", "zstd", "bz2", "xz", "7z", "rar", "lz4", "lzma", "tar", "wasm", "exe",
+    "dll", "so", "dylib", "bin", "dmg", "iso", "sqlite", "db", "parquet", "arrow", "woff", "woff2",
+    "ttf", "otf",
+];
+const BLOCKED_MAGIC: &[&[u8]] = &[
+    b"PK\x03\x04",
+    b"PK\x05\x06",
+    b"PK\x07\x08",
+    &[0x1f, 0x8b],
+    b"BZh",
+    &[0xfd, b'7', b'z', b'X', b'Z', 0x00],
+    &[0x28, 0xb5, 0x2f, 0xfd],
+    &[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c],
+    b"Rar!\x1a\x07",
+    &[0x04, 0x22, 0x4d, 0x18],
+    b"\x7fELF",
+    b"\0asm",
+    b"SQLite format 3\0",
+    &[0xFE, 0xED, 0xFA, 0xCE],
+    &[0xFE, 0xED, 0xFA, 0xCF],
+    &[0xCE, 0xFA, 0xED, 0xFE],
+    &[0xCF, 0xFA, 0xED, 0xFE],
+    &[0xCA, 0xFE, 0xBA, 0xBE],
+];
+const V1_BINARY_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "tiff", "tif", "heic", "heif",
+    "psd", "pdf", "mp3", "mp4", "mov", "wav", "avi", "mkv",
+];
+
+fn has_ext_in(path: Option<&Path>, list: &[&str]) -> bool {
+    path.and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| list.iter().any(|k| ext.eq_ignore_ascii_case(k)))
+}
+
+fn is_dos_pe_executable(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 || !bytes.starts_with(b"MZ") {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+    (pe_off >= 0x40
+        && pe_off.checked_add(4).and_then(|end| bytes.get(pe_off..end)) == Some(b"PE\0\0"))
+        || bytes[..64].contains(&0)
+}
+
+/// Always-refused archive, executable, database, and font formats.
+fn is_blocked_archive_or_executable(bytes: &[u8], path: Option<&Path>) -> bool {
+    has_ext_in(path, BLOCKED_ARCHIVE_EXEC_EXTS)
+        || BLOCKED_MAGIC.iter().any(|m| bytes.starts_with(m))
+        || is_dos_pe_executable(bytes)
+        || (bytes.len() >= 262 && &bytes[257..262] == b"ustar")
+}
+
+/// Returns the trimmed base media type (`type/subtype`) without parameters.
+pub(crate) fn normalize_base_mime(raw: &str) -> Option<&str> {
+    let base = raw.split(';').next()?.trim();
+    (!base.is_empty()
+        && base.contains('/')
+        && !base
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()))
+    .then_some(base)
+}
+
+/// Validates a workspace file strictly within server-advertised [`DynamicPublishPolicy`].
+fn validate_public_media_payload(
+    bytes: Vec<u8>,
+    detected: &'static str,
+    path: Option<&Path>,
+    policy: &DynamicPublishPolicy,
+) -> std::result::Result<(Vec<u8>, &'static str, bool), PreflightError> {
+    const BAD_FMT: &str = "This format can't be published as a public link.";
+    let reject = |msg: &str| PreflightError::SecurityOrPrivacy(anyhow!("{msg}"));
+    let cap = policy.max_bytes.min(MAX_SHARE_BYTES);
+    if bytes.is_empty() {
+        return Err(reject("Cannot share an empty artifact."));
+    }
+    if bytes.len() > cap {
+        return Err(reject("This file exceeds the public link size limit."));
+    }
+    if is_blocked_archive_or_executable(&bytes, path) {
+        return Err(reject(BAD_FMT));
+    }
+    let sniffed = sniff_public_binary_mime(&bytes);
+    // Refuse unrecognized extensions (e.g. `.bmp`, `.xml`) carrying binary media magic.
+    if path.and_then(Path::extension).is_some()
+        && path.and_then(extension_content_type).is_none()
+        && sniffed.is_some()
+    {
+        return Err(reject(BAD_FMT));
+    }
+    let base = normalize_base_mime(detected).ok_or_else(|| reject(BAD_FMT))?;
+    let binary = matches!(
+        base,
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "application/pdf"
+            | "video/mp4"
+            | "audio/mpeg"
+            | "audio/ogg"
+    );
+    if binary {
+        return if sniffed == Some(base) && policy.allows_mime(base) {
+            Ok((bytes, detected, false))
+        } else {
+            Err(reject(BAD_FMT))
+        };
+    }
+    if sniffed.is_some() || !policy.allows_mime(base) {
+        return Err(reject(BAD_FMT));
+    }
+    let utf8 = normalize_plain_text_to_utf8(bytes).ok_or_else(|| reject(BAD_FMT))?;
+    if utf8.len() > cap {
+        return Err(reject("This file exceeds the public link size limit."));
+    }
+    if base == "image/svg+xml" && crate::files::image_type(&utf8) != Some("image/svg+xml") {
+        return Err(reject(BAD_FMT));
+    }
+    Ok((utf8, detected, true))
 }
 
 fn render_plan_markdown(plan: &Value) -> String {
@@ -2205,109 +2541,11 @@ fn decode_valid_utf16_plain_text(rest: &[u8], little_endian: bool) -> Option<Str
 /// v1 (text-only sharing: plain text, Markdown, HTML, SVG, JSON, CSV, source
 /// code, briefs, and plans).
 pub(crate) fn is_unsupported_binary_or_image(bytes: &[u8], path: Option<&Path>) -> bool {
-    if let Some(ext) = path.and_then(|p| p.extension()).and_then(|e| e.to_str())
-        && matches!(
-            ext.to_ascii_lowercase().as_str(),
-            // Raster images (SVG stays allowed as verified UTF-8/UTF-16 text)
-            "png"
-                | "jpg"
-                | "jpeg"
-                | "gif"
-                | "webp"
-                | "bmp"
-                | "ico"
-                | "avif"
-                | "tiff"
-                | "tif"
-                | "heic"
-                | "heif"
-                | "psd"
-                // Archives, compressed containers, PDF & Office binaries
-                | "pdf"
-                | "zip"
-                | "docx"
-                | "xlsx"
-                | "pptx"
-                | "doc"
-                | "xls"
-                | "ppt"
-                | "odt"
-                | "ods"
-                | "odp"
-                | "epub"
-                | "gz"
-                | "gzip"
-                | "tgz"
-                | "zst"
-                | "zstd"
-                | "bz2"
-                | "xz"
-                | "7z"
-                | "rar"
-                | "lz4"
-                | "lzma"
-                | "tar"
-                // Other binary formats
-                | "wasm"
-                | "exe"
-                | "dll"
-                | "so"
-                | "dylib"
-                | "bin"
-                | "dmg"
-                | "iso"
-                | "sqlite"
-                | "db"
-                | "parquet"
-                | "arrow"
-                | "mp3"
-                | "mp4"
-                | "mov"
-                | "wav"
-                | "avi"
-                | "mkv"
-                | "woff"
-                | "woff2"
-                | "ttf"
-                | "otf"
-        )
-    {
-        return true;
-    }
-
-    // PDF 1.7 permits `%PDF-` anywhere within the first 1024 bytes (including printable-ASCII PDFs).
-    let head = &bytes[..bytes.len().min(1024)];
-    if head.windows(5).any(|w| w == b"%PDF-") {
-        return true;
-    }
-
-    // Raster image magic bytes (PNG, JPEG, GIF, WebP, ICO, AVIF). SVG stays allowed as text.
-    if crate::files::image_type(bytes).is_some_and(|mime| mime != "image/svg+xml") {
-        return true;
-    }
-    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00])
+    is_blocked_archive_or_executable(bytes, path)
+        || has_ext_in(path, V1_BINARY_EXTS)
+        || sniff_public_binary_mime(bytes).is_some()
+        || bytes.starts_with(&[0x00, 0x00, 0x01, 0x00])
         || (bytes.len() >= 12 && (&bytes[4..12] == b"ftypavif" || &bytes[4..12] == b"ftypavis"))
-    {
-        return true;
-    }
-
-    // Archive & compression magic bytes (ZIP, gzip, bzip2, xz, zstd, 7z, RAR, lz4, tar).
-    if bytes.starts_with(b"PK\x03\x04")
-        || bytes.starts_with(b"PK\x05\x06")
-        || bytes.starts_with(b"PK\x07\x08")
-        || bytes.starts_with(&[0x1f, 0x8b])
-        || bytes.starts_with(b"BZh")
-        || bytes.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00])
-        || bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
-        || bytes.starts_with(&[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c])
-        || bytes.starts_with(b"Rar!\x1a\x07")
-        || bytes.starts_with(&[0x04, 0x22, 0x4d, 0x18])
-        || (bytes.len() >= 262 && &bytes[257..262] == b"ustar")
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Rewrites ONLY an `encoding="..."` / `encoding='...'` attribute inside a
@@ -2414,7 +2652,6 @@ fn normalize_plain_text_to_utf8(bytes: Vec<u8>) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Scans arbitrary artifact bytes for `#30936` withheld thread IDs, titles, and PR URLs.
 fn bytes_reference_withheld(bytes: &[u8], withheld: &WithheldSnapshot) -> bool {
     if bytes.is_empty() || withheld.is_empty() {
         return false;
@@ -2888,6 +3125,7 @@ pub async fn preflight_share(
         title_override,
         expected_canonical_path,
         image_rules(None, None),
+        None,
     )
     .await
     .map_err(PreflightError::into_anyhow)
@@ -2904,6 +3142,7 @@ pub(crate) async fn preflight_share_classified(
     title_override: Option<&str>,
     expected_canonical_path: Option<&Path>,
     image_rules: ImageRules,
+    media_policy: Option<DynamicPublishPolicy>,
 ) -> std::result::Result<PreflightArtifact, PreflightError> {
     let target_ref = target_ref.trim().to_owned();
     if target_ref.is_empty() {
@@ -2978,6 +3217,7 @@ pub(crate) async fn preflight_share_classified(
             agent_caller_tid.as_deref(),
             peer_ctx.as_ref().map(|(a, p)| (a, p)),
             &image_rules,
+            media_policy.as_ref(),
         )
     })
     .await
@@ -2997,6 +3237,7 @@ fn preflight_share_blocking(
     agent_caller_tid: Option<&str>,
     peer_policy: Option<(&Actor, &CallPolicy)>,
     image_rules: &ImageRules,
+    media_policy: Option<&DynamicPublishPolicy>,
 ) -> std::result::Result<PreflightArtifact, PreflightError> {
     // Phase 1 (short reader lock): read privacy watermark, thread metadata, artifact JSON (for
     // brief/plan), and withheld snapshot, then DROP the lock before any disk I/O or heavy scanning.
@@ -3196,13 +3437,24 @@ fn preflight_share_blocking(
         }
     };
 
-    // Phase 3 (off-lock): enforce text-only v1 payloads unconditionally (UTF-8 /
-    // BOM UTF-16 text only; refuse binary, compressed, archive, PDF, and raster
-    // image files regardless of whether private threads exist), transcode
-    // accepted BOM UTF-16 text to UTF-8 so payload bytes strictly match
-    // `charset=utf-8`, scan metadata and bytes for `#30936` withheld references,
-    // and compute SHA-256 on the canonical uploaded bytes.
-    let bytes = if target_kind == ShareTargetKind::File {
+    // Phase 3 (off-lock): enforce text-only v1 payloads for private/standard
+    // providers, or server-bounded day-1 media validation when `media_policy`
+    // is present; scan metadata and ALL bytes (text and binary) for `#30936`
+    // withheld references; compute SHA-256 on the canonical uploaded bytes.
+    let (bytes, content_type, is_text_payload) = if let Some(policy) = media_policy {
+        if target_kind == ShareTargetKind::File {
+            validate_public_media_payload(bytes, content_type, canonical_path.as_deref(), policy)?
+        } else {
+            let cap = policy.max_bytes.min(MAX_SHARE_BYTES);
+            let base = normalize_base_mime(content_type).unwrap_or("");
+            if bytes.is_empty() || bytes.len() > cap || !policy.allows_mime(base) {
+                return Err(PreflightError::SecurityOrPrivacy(anyhow!(
+                    "This format or size can't be published as a public link."
+                )));
+            }
+            (bytes, content_type, true)
+        }
+    } else if target_kind == ShareTargetKind::File {
         if is_unsupported_binary_or_image(&bytes, canonical_path.as_deref()) {
             return Err(PreflightError::SecurityOrPrivacy(anyhow!(
                 "{UNSUPPORTED_BINARY_SHARE_ERROR}"
@@ -3216,9 +3468,9 @@ fn preflight_share_blocking(
                 "Artifact exceeds the {MAX_SHARE_BYTES} byte sharing limit"
             )));
         }
-        transcoded
+        (transcoded, content_type, true)
     } else {
-        bytes
+        (bytes, content_type, true)
     };
 
     if !withheld.is_empty() {
@@ -3248,7 +3500,7 @@ fn preflight_share_blocking(
         image_slots,
         pictures,
     } = match std::str::from_utf8(&bytes) {
-        Ok(text) if content_type.starts_with("text/markdown") => {
+        Ok(text) if is_text_payload && content_type.starts_with("text/markdown") => {
             let place = DocumentPlace {
                 thread_id: resolved_thread_id.as_deref(),
                 workspace: workspace_path.as_deref(),
@@ -3263,9 +3515,20 @@ fn preflight_share_blocking(
             ..PublishedDocument::default()
         },
     };
+    if let Some(policy) = media_policy
+        && bytes.len() > policy.max_bytes.min(MAX_SHARE_BYTES)
+    {
+        return Err(PreflightError::SecurityOrPrivacy(anyhow!(
+            "This file exceeds the public link size limit."
+        )));
+    }
     let upload_sha256 = hex::encode(Sha256::digest(&bytes));
     // The exact text about to be sent, so nothing is added after this.
-    let mut local_paths = names.paths_in(&String::from_utf8_lossy(&bytes));
+    let mut local_paths = if is_text_payload {
+        names.paths_in(&String::from_utf8_lossy(&bytes))
+    } else {
+        BTreeSet::new()
+    };
     local_paths.extend(names.paths_in(&title));
 
     // Phase 4 (short reader lock): re-verify owning thread(s) and full privacy watermark right
@@ -3392,6 +3655,7 @@ fn row_from_sqlite(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareRecord> {
         images,
         sent_sha256: sent_sha256.unwrap_or_default(),
         had_images,
+        moderation_state: ShareModerationState::parse_opt(&row.get::<_, String>(28)?),
     })
 }
 
@@ -3399,7 +3663,7 @@ const SELECT_COLUMNS: &str = "id, host, thread_id, provider, source_key, target_
     canonical_path, resolution_cwd, title, remote_id, url, audience_kind, audience_label, \
     audience_json, live_sync, revision, sha256, state, revoked_at_ms, revoke_generation, \
     upload_in_flight, audience_change_in_flight, updated_at, upload_uncertain, confirmed_paths, \
-    edit_waits, images_json";
+    edit_waits, images_json, moderation_state";
 
 /// `images_json`, which is `''` while the user was never asked. An earlier version
 /// leaves it as it is when it updates a link or lets more people open it, so it
@@ -3452,7 +3716,7 @@ fn find_active_by_source(
 ) -> Result<Option<ShareRecord>> {
     let sql = format!(
         "SELECT {SELECT_COLUMNS} FROM artifact_shares \
-         WHERE provider=?1 AND source_key=?2 AND state='active' \
+         WHERE provider=?1 AND source_key=?2 AND state IN ('active', 'submitted_pending') \
          ORDER BY updated_at DESC LIMIT 1"
     );
     store
@@ -3464,14 +3728,17 @@ fn find_active_by_source(
 
 fn upsert_share_conn(conn: &rusqlite::Connection, record: &ShareRecord) -> Result<()> {
     let audience_json = serde_json::to_string(&record.audience_emails)?;
+    let moderation_str = record
+        .moderation_state
+        .map_or("", ShareModerationState::as_str);
     conn.execute(
         "INSERT INTO artifact_shares(
             id, host, thread_id, provider, source_key, target_kind, target_ref,
             canonical_path, resolution_cwd, title, remote_id, url, audience_kind,
             audience_label, audience_json, live_sync, revision, sha256, state,
             revoked_at_ms, revoke_generation, upload_in_flight, audience_change_in_flight, updated_at, upload_uncertain,
-            confirmed_paths, images_json
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
+            confirmed_paths, images_json, moderation_state
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)
          ON CONFLICT(id) DO UPDATE SET
             host=excluded.host,
             thread_id=excluded.thread_id,
@@ -3483,7 +3750,7 @@ fn upsert_share_conn(conn: &rusqlite::Connection, record: &ShareRecord) -> Resul
             resolution_cwd=coalesce(excluded.resolution_cwd, artifact_shares.resolution_cwd),
             title=excluded.title,
             remote_id=coalesce(excluded.remote_id, artifact_shares.remote_id),
-            url=CASE WHEN excluded.url != '' THEN excluded.url ELSE artifact_shares.url END,
+            url=CASE WHEN excluded.state = 'submitted_pending' THEN '' WHEN excluded.url != '' THEN excluded.url ELSE artifact_shares.url END,
             audience_kind=excluded.audience_kind,
             audience_label=excluded.audience_label,
             audience_json=excluded.audience_json,
@@ -3499,7 +3766,8 @@ fn upsert_share_conn(conn: &rusqlite::Connection, record: &ShareRecord) -> Resul
             upload_uncertain=max(artifact_shares.upload_uncertain, excluded.upload_uncertain),
             confirmed_paths=excluded.confirmed_paths,
             edit_waits=0,
-            images_json=excluded.images_json",
+            images_json=excluded.images_json,
+            moderation_state=excluded.moderation_state",
         params![
             record.id,
             record.host,
@@ -3528,6 +3796,7 @@ fn upsert_share_conn(conn: &rusqlite::Connection, record: &ShareRecord) -> Resul
             i64::from(record.upload_uncertain),
             serde_json::to_string(&record.confirmed_paths)?,
             record.images_json()?,
+            moderation_str,
         ],
     )?;
     Ok(())
@@ -3599,7 +3868,7 @@ fn list_shares_from_store(
         }
     }
     if !include_revoked {
-        clauses.push("state IN ('active', 'pending_revoke')");
+        clauses.push("state IN ('active', 'submitted_pending', 'pending_revoke')");
     }
     let where_clause = if clauses.is_empty() {
         String::new()
@@ -3681,6 +3950,15 @@ fn to_share_view(
         None
     };
     let revoke_note = found.and_then(|p| p.revoke_note()).map(str::to_owned);
+    let url = if record.state == ShareState::SubmittedPending
+        || record.moderation_state == Some(ShareModerationState::Unavailable)
+    {
+        String::new()
+    } else {
+        record.url
+    };
+    let status_message = (record.moderation_state == Some(ShareModerationState::Unavailable))
+        .then(|| "This link is unavailable.".to_owned());
     ShareView {
         id: record.id,
         host: record.host,
@@ -3692,7 +3970,7 @@ fn to_share_view(
         target_kind: record.target_kind,
         target_ref: record.target_ref,
         title: record.title,
-        url: record.url,
+        url,
         audience_kind: record.audience_kind,
         audience_label: record.audience_label,
         audience_emails: record.audience_emails,
@@ -3702,6 +3980,8 @@ fn to_share_view(
         sha256: record.sha256,
         local_changed,
         state: record.state,
+        moderation_state: record.moderation_state,
+        status_message,
         updated_at: record.updated_at,
     }
 }
@@ -3721,7 +4001,7 @@ pub(crate) fn thread_has_active_or_in_flight_shares_conn(
         "SELECT EXISTS(
             SELECT 1 FROM artifact_shares
             WHERE thread_id = ?1
-              AND (state IN ('active', 'pending_publish') OR upload_in_flight = 1)
+              AND (state IN ('active', 'submitted_pending', 'pending_publish') OR upload_in_flight = 1)
         )",
         [thread_id],
         |row| row.get(0),
@@ -3729,7 +4009,7 @@ pub(crate) fn thread_has_active_or_in_flight_shares_conn(
 }
 
 /// Cheap check for whether a specific artifact target `(kind, target_ref)` holds
-/// any active, pending-publish, or in-flight upload share rows.
+/// any active, submitted-pending, pending-publish, or in-flight upload share rows.
 pub(crate) fn target_has_active_or_in_flight_shares_conn(
     conn: &rusqlite::Connection,
     kind: &str,
@@ -3740,7 +4020,7 @@ pub(crate) fn target_has_active_or_in_flight_shares_conn(
             SELECT 1 FROM artifact_shares
             WHERE target_kind = ?1
               AND target_ref = ?2
-              AND (state IN ('active', 'pending_publish') OR upload_in_flight = 1)
+              AND (state IN ('active', 'submitted_pending', 'pending_publish') OR upload_in_flight = 1)
         )",
         params![kind, target_ref],
         |row| row.get(0),
@@ -3748,7 +4028,7 @@ pub(crate) fn target_has_active_or_in_flight_shares_conn(
 }
 
 /// Cheap check for whether any replica thread belonging to `peer_host` holds an
-/// active, pending-publish, or in-flight upload share row.
+/// active, submitted-pending, pending-publish, or in-flight upload share row.
 pub(crate) fn host_replica_has_active_or_in_flight_shares_conn(
     conn: &rusqlite::Connection,
     peer_host: &str,
@@ -3758,14 +4038,14 @@ pub(crate) fn host_replica_has_active_or_in_flight_shares_conn(
             SELECT 1 FROM artifact_shares a
             JOIN threads t ON t.id = a.thread_id
             WHERE json_extract(t.body, '$.host') = ?1
-              AND (a.state IN ('active', 'pending_publish') OR a.upload_in_flight = 1)
+              AND (a.state IN ('active', 'submitted_pending', 'pending_publish') OR a.upload_in_flight = 1)
         )",
         [peer_host],
         |row| row.get(0),
     )?)
 }
 
-/// Atomically transitions all `active` and `pending_publish` shares for `thread_id`
+/// Atomically transitions all `active`, `submitted_pending`, and `pending_publish` shares for `thread_id`
 /// to `pending_revoke` with a durable `revoked_at_ms` tombstone and incremented
 /// `revoke_generation` inside the caller's existing SQLite transaction
 /// (`Store::save_thread`, `Store::replica_write`).
@@ -3782,13 +4062,13 @@ pub(crate) fn mark_thread_shares_pending_revoke_conn(
              revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
              revoke_generation = revoke_generation + 1,
              updated_at = ?3
-         WHERE thread_id = ?1 AND state IN ('active', 'pending_publish')",
+         WHERE thread_id = ?1 AND state IN ('active', 'submitted_pending', 'pending_publish')",
         params![thread_id, now_ts, updated_at],
     )?;
     Ok(changed)
 }
 
-/// Atomically transitions all `active` and `pending_publish` shares targeting `(kind, target_ref)`
+/// Atomically transitions all `active`, `submitted_pending`, and `pending_publish` shares targeting `(kind, target_ref)`
 /// to `pending_revoke` inside the caller's SQLite transaction (`Store::update_artifact` on trash).
 pub(crate) fn mark_target_shares_pending_revoke_conn(
     conn: &rusqlite::Connection,
@@ -3807,7 +4087,7 @@ pub(crate) fn mark_target_shares_pending_revoke_conn(
              revoked_at_ms = coalesce(revoked_at_ms, max(?3, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
              revoke_generation = revoke_generation + 1,
              updated_at = ?4
-         WHERE target_kind = ?1 AND target_ref = ?2 AND state IN ('active', 'pending_publish')",
+         WHERE target_kind = ?1 AND target_ref = ?2 AND state IN ('active', 'submitted_pending', 'pending_publish')",
         params![kind, target_ref, now_ts, updated_at],
     )?;
     Ok(changed)
@@ -3919,7 +4199,7 @@ pub(crate) fn on_plan_delegated_conn(
                  updated_at = ?4
              WHERE target_kind = 'plan'
                AND target_ref = ?1
-               AND state IN ('active', 'pending_publish', 'pending_revoke')",
+               AND state IN ('active', 'submitted_pending', 'pending_publish', 'pending_revoke')",
             params![plan_id, new_owner.id, now_ts, updated_at],
         )?;
         if marked > 0 {
@@ -3933,7 +4213,7 @@ pub(crate) fn on_plan_delegated_conn(
                  updated_at = max(updated_at, ?3)
              WHERE target_kind = 'plan'
                AND target_ref = ?1
-               AND state IN ('active', 'pending_publish', 'pending_revoke')",
+               AND state IN ('active', 'submitted_pending', 'pending_publish', 'pending_revoke')",
             params![plan_id, new_owner.id, updated_at],
         )?;
         Ok(0)
@@ -3970,8 +4250,10 @@ fn mark_share_pending_revoke_inner(
         let mut store = core.state.store.lock();
         let existing = get_share(&store, share_id)?;
         let should_update = existing.as_ref().is_some_and(|row| {
-            matches!(row.state, ShareState::Active | ShareState::PendingPublish)
-                || (bump_if_pending && row.state == ShareState::PendingRevoke)
+            matches!(
+                row.state,
+                ShareState::Active | ShareState::SubmittedPending | ShareState::PendingPublish
+            ) || (bump_if_pending && row.state == ShareState::PendingRevoke)
         });
         if should_update {
             store.with_durable_commit(|store| {
@@ -3984,7 +4266,7 @@ fn mark_share_pending_revoke_inner(
                              revoke_generation = revoke_generation + 1,
                              updated_at = ?3
                          WHERE id = ?1
-                           AND (state IN ('active', 'pending_publish') OR (?4 != 0 AND state = 'pending_revoke'))",
+                           AND (state IN ('active', 'submitted_pending', 'pending_publish') OR (?4 != 0 AND state = 'pending_revoke'))",
                         params![share_id, now_ts, updated_at, i64::from(bump_if_pending)],
                     )?;
                     if changed > 0 {
@@ -4017,7 +4299,7 @@ pub fn revoke_thread_shares(core: &Core, thread_id: &str) -> Result<Vec<String>>
             store.atomically("revoke_thread_shares", |store| {
                 let mut stmt = store.conn.prepare(
                     "SELECT id FROM artifact_shares
-                     WHERE thread_id = ?1 AND state IN ('active', 'pending_publish')",
+                     WHERE thread_id = ?1 AND state IN ('active', 'submitted_pending', 'pending_publish')",
                 )?;
                 let active_ids: Vec<String> = stmt
                     .query_map([thread_id], |r| r.get(0))?
@@ -4030,7 +4312,7 @@ pub fn revoke_thread_shares(core: &Core, thread_id: &str) -> Result<Vec<String>>
                              revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                              revoke_generation = revoke_generation + 1,
                              updated_at = ?3
-                         WHERE thread_id = ?1 AND state IN ('active', 'pending_publish')",
+                         WHERE thread_id = ?1 AND state IN ('active', 'submitted_pending', 'pending_publish')",
                         params![thread_id, now_ts, updated_at],
                     )?;
                     crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -4081,7 +4363,7 @@ pub(crate) fn revoke_target_shares(
                          revoked_at_ms = coalesce(revoked_at_ms, max(?3, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                          revoke_generation = revoke_generation + 1,
                          updated_at = ?4
-                     WHERE target_kind = ?1 AND target_ref = ?2 AND state IN ('active', 'pending_publish')",
+                     WHERE target_kind = ?1 AND target_ref = ?2 AND state IN ('active', 'submitted_pending', 'pending_publish')",
                     params![kind.as_str(), target_ref, now_ts, updated_at],
                 )?;
                 if changed > 0 {
@@ -4233,7 +4515,9 @@ pub(crate) async fn execute_remote_revoke_once(
                 store.atomically("confirm_share_revoked", |store| {
                     let count = store.conn.execute(
                         "UPDATE artifact_shares
-                         SET state = 'revoked', live_sync = 0, upload_uncertain = 0, updated_at = ?2
+                         SET state = 'revoked', live_sync = 0, upload_uncertain = 0,
+                             moderation_state = CASE WHEN moderation_state = 'unavailable' THEN 'unavailable' ELSE '' END,
+                             updated_at = ?2
                          WHERE id = ?1 AND state = 'pending_revoke' AND revoke_generation = ?3 AND (upload_uncertain = 0 OR ?4 != 0)",
                         params![share_id, updated_at, expected_generation, i64::from(grace_satisfied)],
                     )?;
@@ -4544,7 +4828,7 @@ pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
                 let active_with_thread: Vec<(String, String)> = {
                     let mut stmt = store.conn.prepare(
                         "SELECT id, thread_id FROM artifact_shares
-                         WHERE state = 'active' AND thread_id IS NOT NULL AND thread_id != ''",
+                         WHERE state IN ('active', 'submitted_pending') AND thread_id IS NOT NULL AND thread_id != ''",
                     )?;
                     stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                         .collect::<rusqlite::Result<_>>()?
@@ -4564,17 +4848,17 @@ pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
                                  revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                                  revoke_generation = revoke_generation + 1,
                                  updated_at = max(updated_at, ?3)
-                             WHERE id = ?1 AND state = 'active'",
+                             WHERE id = ?1 AND state IN ('active', 'submitted_pending')",
                             params![share_id, now_ts, updated_at],
                         )?;
                     }
                 }
 
-                // Validate each active brief/plan's current `artifacts.thread_id` owner as well.
+                // Validate each active / submitted_pending brief/plan's current `artifacts.thread_id` owner as well.
                 let active_artifacts: Vec<(String, String, Option<String>)> = {
                     let mut stmt = store.conn.prepare(
                         "SELECT id, target_ref, thread_id FROM artifact_shares
-                         WHERE state = 'active' AND target_kind IN ('brief', 'plan')",
+                         WHERE state IN ('active', 'submitted_pending') AND target_kind IN ('brief', 'plan')",
                     )?;
                     stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                         .collect::<rusqlite::Result<_>>()?
@@ -4603,7 +4887,7 @@ pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
                                  revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                                  revoke_generation = revoke_generation + 1,
                                  updated_at = max(updated_at, ?3)
-                             WHERE id = ?1 AND state = 'active'",
+                             WHERE id = ?1 AND state IN ('active', 'submitted_pending')",
                             params![share_id, now_ts, updated_at, current_owner],
                         )?;
                     } else if let Some(owner_tid) = current_owner
@@ -4616,13 +4900,13 @@ pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
                     }
                 }
 
-                // Clear `upload_in_flight` on still-clean non-audience-changing active rows.
+                // Clear `upload_in_flight` on still-clean non-audience-changing active / submitted_pending rows.
                 store.conn.execute(
                     "UPDATE artifact_shares
                      SET upload_in_flight = 0, audience_change_in_flight = 0,
                          upload_uncertain = CASE WHEN upload_in_flight = 1 THEN 1 ELSE upload_uncertain END,
                          updated_at = max(updated_at, ?1)
-                     WHERE state = 'active' AND (upload_in_flight = 1 OR audience_change_in_flight = 1)",
+                     WHERE state IN ('active', 'submitted_pending') AND (upload_in_flight = 1 OR audience_change_in_flight = 1)",
                     params![updated_at],
                 )?;
 
@@ -4782,7 +5066,7 @@ pub(crate) fn has_unrevoked_shares(core: &Core) -> Result<bool> {
     let store = core.state.store.lock();
     let count: i64 = store.conn.query_row(
         "SELECT count(*) FROM artifact_shares
-         WHERE state IN ('active', 'pending_publish', 'pending_revoke')
+         WHERE state IN ('active', 'submitted_pending', 'pending_publish', 'pending_revoke')
             OR upload_in_flight = 1",
         [],
         |r| r.get(0),
@@ -4824,7 +5108,7 @@ pub(crate) async fn revoke_all_shares(core: &Core) -> Result<()> {
                          revoked_at_ms = coalesce(revoked_at_ms, max(?1, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                          revoke_generation = revoke_generation + 1,
                          updated_at = ?2
-                     WHERE state IN ('active', 'pending_publish')
+                     WHERE state IN ('active', 'submitted_pending', 'pending_publish')
                         OR (state IN ('pending_revoke', 'revoked') AND upload_in_flight = 1)
                         OR (state = 'revoked' AND upload_uncertain = 1)",
                     params![now_ts, updated_at],
@@ -4942,6 +5226,7 @@ pub fn start(core: &Core) {
                 }
             }
         }
+        kick_pending_moderation_polls(&worker);
     });
 }
 
@@ -5247,6 +5532,7 @@ fn persist_late_upload_revoke_conn(
         images: base.images.clone(),
         sent_sha256: base.sent_sha256.clone(),
         had_images: base.had_images,
+        moderation_state: base.moderation_state,
     };
     upsert_share_conn(&store.conn, &tombstone)?;
     crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -5266,6 +5552,7 @@ enum UploadErrorSettlement {
     KeptActive,
     PendingRevoke,
     RemoteGone,
+    Unavailable,
 }
 
 struct UploadErrorContext {
@@ -5274,6 +5561,7 @@ struct UploadErrorContext {
     new_uncertain_upload: bool,
     had_prior_uncertain: bool,
     remote_gone: bool,
+    unavailable: bool,
     /// `images_json` from before the upload, which still holds if nothing was sent.
     images_json: String,
 }
@@ -5282,6 +5570,24 @@ struct UploadErrorContext {
 /// Returns `Ok(true)` if the share was transitioned to `pending_revoke` or
 /// `revoked` (so callers do not schedule transient live-sync retries), or
 /// `Ok(false)` when the share remains active after a transient upload failure.
+/// Returns `true` when `row`'s thread or target artifact is blocked, trashed, or deleted.
+fn is_share_row_blocked(store: &Store, row: &ShareRecord) -> Result<bool> {
+    let thread_blocked = match row.thread_id.as_deref() {
+        Some(tid) => match store.find_thread(tid)? {
+            Some(t) => t.deleted || is_thread_blocked_for_sharing(&t),
+            None => true,
+        },
+        None => false,
+    };
+    Ok(thread_blocked
+        || is_target_artifact_unavailable(
+            store,
+            row.target_kind,
+            &row.target_ref,
+            row.thread_id.as_deref(),
+        )?)
+}
+
 fn settle_uncertain_upload_error(
     core: &Core,
     base: &ShareRecord,
@@ -5300,24 +5606,29 @@ fn settle_uncertain_upload_error(
         store.with_durable_commit(|store| {
             store.atomically("settle_uncertain_upload_error", |store| {
                 let current = get_share(store, &base.id)?;
-                let thread_blocked = match base.thread_id.as_deref() {
-                    Some(tid) => match store.find_thread(tid)? {
-                        Some(t) => t.deleted || is_thread_blocked_for_sharing(&t),
-                        None => true,
-                    },
-                    None => false,
-                };
-                let artifact_gone = is_target_artifact_unavailable(
-                    store,
-                    base.target_kind,
-                    &base.target_ref,
-                    base.thread_id.as_deref(),
-                )?;
-                let watermark_moved = privacy_watermark_moved_since(core, store, start_watermark)?;
-                let privacy_or_gone = thread_blocked
-                    || artifact_gone
-                    || watermark_moved
+                let privacy_or_gone = is_share_row_blocked(store, base)?
+                    || privacy_watermark_moved_since(core, store, start_watermark)?
                     || is_history_deletion_fenced(core);
+                if ctx.unavailable
+                    && ctx.is_new_publish
+                    && !privacy_or_gone
+                    && current
+                        .as_ref()
+                        .is_some_and(|r| r.state == ShareState::PendingPublish)
+                {
+                    let revoked_at = monotonic_now_ms();
+                    store.conn.execute(
+                        "UPDATE artifact_shares
+                         SET state = 'revoked', moderation_state = 'unavailable', live_sync = 0, url = '',
+                             upload_in_flight = 0, audience_change_in_flight = 0,
+                             upload_uncertain = 0, revoked_at_ms = coalesce(revoked_at_ms, ?2),
+                             updated_at = max(updated_at, ?3)
+                         WHERE id = ?1 AND state = 'pending_publish'",
+                        params![base.id, revoked_at, updated_at],
+                    )?;
+                    crate::store::sync_flag_schema_version_conn(&store.conn)?;
+                    return Ok((UploadErrorSettlement::Unavailable, base.revoke_generation));
+                }
                 if remote_gone
                     && !ctx.had_prior_uncertain
                     && !privacy_or_gone
@@ -5392,6 +5703,13 @@ fn settle_uncertain_upload_error(
                 reason = "link removed at the provider",
                 "marked share revoked after provider reported remote gone"
             );
+            Ok(true)
+        }
+        UploadErrorSettlement::Unavailable => {
+            s.stop_watcher(&base.id);
+            s.grace_monotonic_deadlines.lock().remove(&base.id);
+            s.parked_revokes.lock().remove(&base.id);
+            emit_changed(core, base.thread_id.as_deref(), &base.id);
             Ok(true)
         }
         UploadErrorSettlement::PendingRevoke => {
@@ -5605,8 +5923,11 @@ pub fn notify_providers_changed(core: &Core) {
         && provider_paused_ids.is_empty()
         && watcher_paused_ids.is_empty()
     {
+        kick_pending_moderation_polls(core);
         return;
     }
+
+    kick_pending_moderation_polls(core);
 
     if had_parked {
         kick_pending_revokes(core, None);
@@ -5766,6 +6087,7 @@ async fn sync_live_share_attempt(
             Some(&row.title),
             row.canonical_path.as_deref().map(Path::new),
             image_rules(row_provider.as_deref(), row.images.as_ref()),
+            None,
         )
         .await
         {
@@ -5945,22 +6267,9 @@ async fn sync_live_share_attempt(
                 if latest.state != ShareState::Active || !latest.live_sync {
                     return Ok(None);
                 }
-                let thread_blocked = match latest.thread_id.as_deref() {
-                    Some(tid) => match store.find_thread(tid)? {
-                        Some(t) => t.deleted || is_thread_blocked_for_sharing(&t),
-                        None => true,
-                    },
-                    None => false,
-                };
-                let artifact_gone = is_target_artifact_unavailable(
-                    store,
-                    latest.target_kind,
-                    &latest.target_ref,
-                    latest.thread_id.as_deref(),
-                )?;
-                let watermark_moved =
-                    privacy_watermark_moved_since(core, store, preflight.start_watermark)?;
-                if thread_blocked || artifact_gone || watermark_moved {
+                if is_share_row_blocked(store, &latest)?
+                    || privacy_watermark_moved_since(core, store, preflight.start_watermark)?
+                {
                     return Ok(None);
                 }
                 let had_prior_uncertain = latest.upload_uncertain;
@@ -6010,6 +6319,7 @@ async fn sync_live_share_attempt(
         revision: next_revision,
         upload_started_at_ms,
         workspace_path: preflight.workspace_path,
+        expected_account_binding: None,
     };
 
     // Run provider upload + full post-upload commit/reconciliation inside a detached
@@ -6044,6 +6354,7 @@ async fn sync_live_share_attempt(
                             new_uncertain_upload: new_uncertain,
                             had_prior_uncertain,
                             remote_gone: is_remote_gone_error(&err),
+                            unavailable: false,
                             images_json: kept_images,
                         },
                     )
@@ -6068,28 +6379,12 @@ async fn sync_live_share_attempt(
                 store.with_durable_commit(|store| {
                     store.atomically("commit_live_sync_update", |store| {
                         let latest = get_share(store, &task_share_id)?;
-                        let thread_blocked = match row.thread_id.as_deref() {
-                            Some(tid) => match store.find_thread(tid)? {
-                                Some(t) => t.deleted || is_thread_blocked_for_sharing(&t),
-                                None => true,
-                            },
-                            None => false,
-                        };
-                        let artifact_gone = is_target_artifact_unavailable(
-                            store,
-                            row.target_kind,
-                            &row.target_ref,
-                            row.thread_id.as_deref(),
-                        )?;
-                        let watermark_moved =
-                            privacy_watermark_moved_since(&task_core, store, start_watermark)?;
                         let row_unusable = latest
                             .as_ref()
                             .is_none_or(|r| r.state != ShareState::Active);
                         if row_unusable
-                            || thread_blocked
-                            || artifact_gone
-                            || watermark_moved
+                            || is_share_row_blocked(store, &row)?
+                            || privacy_watermark_moved_since(&task_core, store, start_watermark)?
                             || is_history_deletion_fenced(&task_core)
                         {
                             persist_late_upload_revoke_conn(
@@ -6380,11 +6675,98 @@ fn supported_audiences(
     }
 }
 
+/// Resolves an optional dynamic server publish policy for `provider`.
+/// Returns `Ok(None)` for static providers, `Ok(Some(policy))` when the server
+/// explicitly enables publishing, and `Err` (fail-closed) when a dynamic
+/// provider is disabled, ineligible, or unreachable.
+async fn require_dynamic_policy(
+    core: &Core,
+    provider: &dyn ShareProvider,
+) -> Result<Option<DynamicPublishPolicy>> {
+    match provider.dynamic_publish_policy(core).await {
+        None => Ok(None),
+        Some(Ok(policy)) if policy.publish_enabled => Ok(Some(policy)),
+        Some(Ok(_)) | Some(Err(_)) => bail!("Public sharing is currently unavailable."),
+    }
+}
+
+/// Deterministic SHA-256 byte-bound confirmation digest binding preview/approval
+/// consent to the exact thread, target identity, uploaded bytes, embedded images,
+/// title, content type, provider, account binding, audience, and sync mode.
+fn confirmation_digest_for(
+    core: &Core,
+    provider: &dyn ShareProvider,
+    audience_kind: ShareAudienceKind,
+    audience_emails: &[String],
+    live_sync: bool,
+    preflight: &PreflightArtifact,
+) -> (String, Option<String>) {
+    let mut emails = audience_emails.to_vec();
+    emails.sort();
+    let mut image_hashes: Vec<&str> = preflight.images.iter().map(|i| i.sha256.as_str()).collect();
+    image_hashes.sort();
+    let account_binding = provider.confirmation_account_binding(core);
+    let canonical = json!({
+        "threadId": preflight.thread_id,
+        "targetKind": preflight.target_kind.as_str(),
+        "identity": preflight.identity(),
+        "provider": provider.id(),
+        "accountBinding": account_binding.as_deref().unwrap_or_default(),
+        "audienceKind": audience_kind.as_str(),
+        "audienceEmails": emails,
+        "liveSync": live_sync,
+        "title": preflight.title,
+        "contentType": preflight.content_type,
+        "payloadSha256": preflight.upload_sha256,
+        "imageSha256s": image_hashes,
+        "sizeBytes": preflight.bytes.len(),
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(b"river-pilot-share-confirm-v1\0");
+    hasher.update(canonical.to_string().as_bytes());
+    (hex::encode(hasher.finalize()), account_binding)
+}
+
+/// Canonical SHA-256 key over `share_artifact` arguments so approval bindings
+/// stay strictly scoped to one exact `(thread_id, args)` invocation.
+pub(crate) fn share_approval_args_key(arguments: &Value) -> String {
+    let canonical = match serde_json::from_value::<ShareArtifactArgs>(arguments.clone()) {
+        Ok(args) => {
+            let mut emails = normalize_emails(args.audience_emails).unwrap_or_default();
+            emails.sort();
+            json!({
+                "provider": args.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                "targetKind": args.target_kind.map(|k| k.as_str()),
+                "targetRef": args.target_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                "title": args.title.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                "liveSync": args.live_sync.unwrap_or(false),
+                "audienceKind": args.audience_kind.map(ShareAudienceKind::as_str),
+                "audienceEmails": emails,
+            })
+            .to_string()
+        }
+        Err(_) => arguments.to_string(),
+    };
+    hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
 pub(crate) async fn share_providers_workflow(core: &Core) -> Result<Value> {
     let registered = providers(core);
     let statuses = join_all(registered.iter().map(|provider| provider.status(core))).await;
+    let policies = join_all(
+        registered
+            .iter()
+            .map(|provider| provider.dynamic_publish_policy(core)),
+    )
+    .await;
     let mut out = Vec::with_capacity(registered.len());
-    for (provider, status) in registered.into_iter().zip(statuses) {
+    for ((provider, status), policy) in registered.into_iter().zip(statuses).zip(policies) {
+        let public_policy = match policy {
+            None => None,
+            Some(Ok(p)) if p.publish_enabled => Some(p),
+            // Fail closed: hide dynamic public providers until server enables them.
+            Some(Ok(_)) | Some(Err(_)) => continue,
+        };
         let audience_kind = provider.default_audience_kind();
         let audience_label = provider.audience_label(audience_kind, &[]);
         let capabilities = provider.capabilities();
@@ -6400,6 +6782,7 @@ pub(crate) async fn share_providers_workflow(core: &Core) -> Result<Value> {
             status,
             history_note: provider.history_note().map(str::to_owned),
             revoke_note: provider.revoke_note().map(str::to_owned),
+            public_policy,
         });
     }
     Ok(json!({ "providers": out }))
@@ -6929,6 +7312,22 @@ fn images_to_pick(pictures: &[Picture], choices: Option<&ImageChoices>) -> Vec<V
 /// Reads what a share would hold and leave out, without uploading anything. Runs
 /// the same preflight as [`share_create_workflow`], so it answers only about
 /// an artifact `caller` may share.
+fn parse_audience_input(
+    input: &Value,
+    provider: &dyn ShareProvider,
+) -> Result<(ShareAudienceKind, Vec<String>)> {
+    let kind = match input.get("audienceKind").and_then(Value::as_str) {
+        Some(raw) if !raw.is_empty() => ShareAudienceKind::parse(raw)?,
+        _ => provider.default_audience_kind(),
+    };
+    let emails: Option<Vec<String>> = input
+        .get("audienceEmails")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::from_value(v.clone()).context("Invalid audienceEmails"))
+        .transpose()?;
+    Ok((kind, normalize_emails(emails)?))
+}
+
 async fn share_preview_workflow(
     core: &Core,
     workflow_thread_id: &str,
@@ -6941,11 +7340,22 @@ async fn share_preview_workflow(
     );
     let target = share_target(workflow_thread_id, input, caller)?;
     let provider = find_provider(core, input.get("provider").and_then(Value::as_str))?;
+    let dynamic_policy = require_dynamic_policy(core, provider.as_ref()).await?;
+    let (audience_kind, audience_emails) = parse_audience_input(input, provider.as_ref())?;
+    let live_sync = input
+        .get("liveSync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     // An earlier window has no way to offer them.
     let can_pick = input
         .get("images")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let picked = if input.get("images").is_some_and(|v| !v.is_boolean()) {
+        image_choices(input)?
+    } else {
+        None
+    };
     // A new link asks about everything, also when this document has a link the
     // window does not know of, since the new one can reach more people.
     let link = match input.get("shareId").and_then(Value::as_str) {
@@ -6953,8 +7363,8 @@ async fn share_preview_workflow(
         None => None,
     };
     let chosen = link.as_ref().and_then(|row| row.images.as_ref());
-    let mut rules = image_rules(Some(provider.as_ref()), chosen);
-    rules.thumbnails = can_pick;
+    let mut rules = image_rules(Some(provider.as_ref()), picked.as_ref().or(chosen));
+    rules.thumbnails = can_pick || picked.is_some();
     let preflight = preflight_share_classified(
         core,
         caller,
@@ -6965,6 +7375,7 @@ async fn share_preview_workflow(
         input.get("title").and_then(Value::as_str),
         None,
         rules,
+        dynamic_policy,
     )
     .await
     .map_err(PreflightError::into_anyhow)?;
@@ -6977,16 +7388,30 @@ async fn share_preview_workflow(
     let (known, chosen) = link
         .map(|row| (row.confirmed_paths, row.images))
         .unwrap_or_default();
+    let (confirmation_digest, _) = confirmation_digest_for(
+        core,
+        provider.as_ref(),
+        audience_kind,
+        &audience_emails,
+        live_sync,
+        &preflight,
+    );
+    let effective_chosen = picked.as_ref().or(chosen.as_ref());
     Ok(json!({
         "isBehind": is_behind,
-        "images": images_to_pick(&preflight.pictures, chosen.as_ref()),
+        "images": images_to_pick(&preflight.pictures, effective_chosen),
         "leftOut": images_left_out(
             &preflight.pictures,
             // An update from a window that cannot pick keeps what was picked.
-            |sha256| can_pick || ImageChoices::includes(chosen.as_ref(), sha256),
+            |sha256| can_pick || ImageChoices::includes(effective_chosen, sha256),
             "Update River Pilot to include it.",
         ),
         "paths": preflight.local_paths.difference(&known).collect::<Vec<_>>(),
+        "title": preflight.title,
+        "contentType": preflight.content_type,
+        "sizeBytes": preflight.bytes.len(),
+        "payloadSha256": preflight.upload_sha256,
+        "confirmationDigest": confirmation_digest,
     }))
 }
 
@@ -7017,6 +7442,7 @@ pub(crate) async fn share_create_workflow(
         .unwrap_or(false);
     let byo_gens = core.state.shares.byo.snapshot_generations();
     let provider = find_provider(core, provider_id)?;
+    let dynamic_policy = require_dynamic_policy(core, provider.as_ref()).await?;
     let byo_gen = byo_gens.get(provider.id()).copied().unwrap_or(0);
     let caps = provider.capabilities();
     if live_sync && !caps.live_updates {
@@ -7026,17 +7452,8 @@ pub(crate) async fn share_create_workflow(
         );
     }
 
-    let audience_kind = match input.get("audienceKind").and_then(Value::as_str) {
-        Some(raw) if !raw.is_empty() => ShareAudienceKind::parse(raw)?,
-        _ => provider.default_audience_kind(),
-    };
+    let (audience_kind, audience_emails) = parse_audience_input(input, provider.as_ref())?;
     ensure_provider_audience(provider.as_ref(), caps, audience_kind)?;
-    let audience_emails: Option<Vec<String>> = input
-        .get("audienceEmails")
-        .filter(|v| !v.is_null())
-        .map(|v| serde_json::from_value(v.clone()).context("Invalid audienceEmails"))
-        .transpose()?;
-    let audience_emails = normalize_emails(audience_emails)?;
     if audience_kind == ShareAudienceKind::Emails {
         ensure!(
             !audience_emails.is_empty(),
@@ -7076,9 +7493,32 @@ pub(crate) async fn share_create_workflow(
         title,
         None,
         image_rules(Some(provider.as_ref()), images.as_ref()),
+        dynamic_policy.clone(),
     )
     .await
     .map_err(PreflightError::into_anyhow)?;
+    let provided_digest = input
+        .get("confirmationDigest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (actual_digest, confirmed_account_binding) = confirmation_digest_for(
+        core,
+        provider.as_ref(),
+        audience_kind,
+        &audience_emails,
+        live_sync,
+        &preflight,
+    );
+    if dynamic_policy.is_some() && provided_digest.is_none() {
+        bail!("Review and confirm the public snapshot before publishing.");
+    }
+    if let Some(given) = provided_digest {
+        ensure!(
+            given.eq_ignore_ascii_case(&actual_digest),
+            "The item or sharing settings changed. Review again."
+        );
+    }
     let keep = |choices: Option<&ImageChoices>| {
         let choices = picked.as_ref().or(choices).cloned();
         choices.map(|choices| choices.still_shown(&preflight.pictures))
@@ -7113,6 +7553,11 @@ pub(crate) async fn share_create_workflow(
             );
         }
     }
+    ensure!(
+        confirmed_account_binding.is_none()
+            || provider.confirmation_account_binding(core) == confirmed_account_binding,
+        "The item or sharing settings changed. Review again."
+    );
 
     let initial_audience_label = provider.audience_label(audience_kind, &audience_emails);
     let canonical_path_str = preflight
@@ -7176,6 +7621,13 @@ pub(crate) async fn share_create_workflow(
                     Some(row) => {
                         if matches!(caller, ShareCaller::Peer { .. }) {
                             bail!("Not available on this host");
+                        }
+                        if (dynamic_policy.is_some() && !caps.live_updates)
+                            || row.state == ShareState::SubmittedPending
+                        {
+                            bail!(
+                                "An active public link already exists for this item; revoke it before publishing a new version."
+                            );
                         }
                         let orig_thread = match row.thread_id.as_deref().filter(|s| !s.is_empty()) {
                             Some(orig_tid) => {
@@ -7295,6 +7747,7 @@ pub(crate) async fn share_create_workflow(
                             images: keep(None),
                             sent_sha256: String::new(),
                             had_images: sends_images,
+                            moderation_state: None,
                         };
                         upsert_share_conn(&store.conn, &intent)?;
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -7337,6 +7790,7 @@ pub(crate) async fn share_create_workflow(
         revision: next_revision,
         upload_started_at_ms,
         workspace_path: preflight.workspace_path,
+        expected_account_binding: confirmed_account_binding,
     };
 
     // Execute provider publish/update + full post-upload commit/revocation reconciliation
@@ -7361,14 +7815,28 @@ pub(crate) async fn share_create_workflow(
         let _prelim_guard = prelim_guard;
         let _extra_guard = extra_guard;
         let outcome = async move {
-            let remote_result = if existing_remote_id.is_some() {
-                provider.update(&task_core, upload).await
+            let remote_result = if upload.expected_account_binding.is_some()
+                && provider.confirmation_account_binding(&task_core)
+                    != upload.expected_account_binding
+            {
+                Err(PreUploadError(anyhow!(
+                    "The item or sharing settings changed. Review again."
+                ))
+                .into())
+            } else if existing_remote_id.is_some() {
+                provider
+                    .update(&task_core, upload)
+                    .await
+                    .map(|result| SharePublishOutcome::Published {
+                        result,
+                        moderation_state: None,
+                    })
             } else {
-                provider.publish(&task_core, upload).await
+                provider.publish_checked(&task_core, upload).await
             };
 
-            let remote = match remote_result {
-                Ok(remote) => remote,
+            let outcome = match remote_result {
+                Ok(outcome) => outcome,
                 Err(err) => {
                     let new_uncertain = err.downcast_ref::<UploadGraceActiveError>().is_none()
                         && err.downcast_ref::<PreUploadError>().is_none();
@@ -7382,18 +7850,44 @@ pub(crate) async fn share_create_workflow(
                             new_uncertain_upload: new_uncertain,
                             had_prior_uncertain,
                             remote_gone: existing_remote_id.is_some() && is_remote_gone_error(&err),
+                            unavailable: is_new_publish && is_unavailable_error(&err),
                             images_json: kept_images,
                         },
                     );
+                    if is_unavailable_error(&err) {
+                        return Err(ShareError::Unavailable.into());
+                    }
                     return Err(err);
                 }
             };
 
-            let audience_label = remote
-                .audience_label
-                .clone()
-                .unwrap_or(initial_audience_label);
-            let revision = remote.revision.unwrap_or(next_revision);
+            let (remote_id, remote_url, revision, audience_label, state, moderation_state) =
+                match outcome {
+                    SharePublishOutcome::Published {
+                        result,
+                        moderation_state,
+                    } => (
+                        result.remote_id,
+                        result.url,
+                        result.revision.unwrap_or(next_revision),
+                        result.audience_label.unwrap_or(initial_audience_label),
+                        ShareState::Active,
+                        moderation_state,
+                    ),
+                    SharePublishOutcome::PendingModeration {
+                        remote_id,
+                        revision,
+                        audience_label,
+                        moderation_state,
+                    } => (
+                        remote_id,
+                        String::new(),
+                        revision.unwrap_or(next_revision),
+                        audience_label.unwrap_or(initial_audience_label),
+                        ShareState::SubmittedPending,
+                        Some(moderation_state),
+                    ),
+                };
             let updated_at = crate::store::utc_now();
 
             let mut record = ShareRecord {
@@ -7407,15 +7901,15 @@ pub(crate) async fn share_create_workflow(
                 canonical_path: canonical_path_str,
                 resolution_cwd: preflight_res_cwd,
                 title: preflight_title,
-                remote_id: Some(remote.remote_id.clone()),
-                url: remote.url.clone(),
+                remote_id: Some(remote_id.clone()),
+                url: remote_url.clone(),
                 audience_kind,
                 audience_label,
                 audience_emails,
-                live_sync,
+                live_sync: live_sync && state == ShareState::Active,
                 revision,
                 sha256: preflight_sha256,
-                state: ShareState::Active,
+                state,
                 revoked_at_ms: None,
                 revoke_generation: 0,
                 upload_in_flight: false,
@@ -7427,6 +7921,7 @@ pub(crate) async fn share_create_workflow(
                 images: base_record.images.clone(),
                 sent_sha256,
                 had_images: base_record.had_images,
+                moderation_state,
             };
 
             let became_blocked = {
@@ -7475,8 +7970,8 @@ pub(crate) async fn share_create_workflow(
                             record = persist_late_upload_revoke_conn(
                                 store,
                                 &record,
-                                Some(&remote.remote_id),
-                                &remote.url,
+                                Some(&remote_id),
+                                &remote_url,
                                 &updated_at,
                             )?;
                             return Ok(true);
@@ -7484,7 +7979,7 @@ pub(crate) async fn share_create_workflow(
                         upsert_share_conn(&store.conn, &record)?;
                         if !had_prior_uncertain {
                             store.conn.execute(
-                                "UPDATE artifact_shares SET upload_uncertain = 0 WHERE id = ?1 AND state = 'active'",
+                                "UPDATE artifact_shares SET upload_uncertain = 0 WHERE id = ?1 AND state IN ('active', 'submitted_pending')",
                                 [&record.id],
                             )?;
                         }
@@ -7507,7 +8002,9 @@ pub(crate) async fn share_create_workflow(
                 bail!("Share was revoked or thread privacy changed while publishing");
             }
 
-            if record.live_sync {
+            if record.state == ShareState::SubmittedPending {
+                spawn_moderation_poller(&task_core, record.id.clone());
+            } else if record.live_sync {
                 match record.target_kind {
                     ShareTargetKind::File => {
                         arm_file_watcher_or_pause(&task_core, &record);
@@ -7566,6 +8063,20 @@ pub(crate) async fn share_update_workflow(
     let picked = image_choices(input)?;
     let images = picked.clone().or_else(|| row.images.clone());
     let row_provider = find_provider(core, Some(&row.provider)).ok();
+    let is_static_public = if row.state == ShareState::SubmittedPending {
+        true
+    } else if let Some(p) = row_provider.as_deref()
+        && !p.capabilities().live_updates
+    {
+        p.dynamic_publish_policy(core).await.is_some()
+    } else {
+        false
+    };
+    if is_static_public {
+        bail!(
+            "Public links are static snapshots and cannot be updated in place; revoke and publish a new snapshot."
+        );
+    }
     let preflight = match preflight_share_classified(
         core,
         caller,
@@ -7576,6 +8087,7 @@ pub(crate) async fn share_update_workflow(
         Some(&row.title),
         row.canonical_path.as_deref().map(Path::new),
         image_rules(row_provider.as_deref(), images.as_ref()),
+        None,
     )
     .await
     {
@@ -7706,6 +8218,7 @@ pub(crate) async fn share_update_workflow(
         revision: next_revision,
         upload_started_at_ms,
         workspace_path: preflight.workspace_path,
+        expected_account_binding: None,
     };
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -7735,6 +8248,7 @@ pub(crate) async fn share_update_workflow(
                             new_uncertain_upload: new_uncertain,
                             had_prior_uncertain,
                             remote_gone: is_remote_gone_error(&err),
+                            unavailable: false,
                             images_json: kept_images,
                         },
                     );
@@ -7748,28 +8262,12 @@ pub(crate) async fn share_update_workflow(
                 store.with_durable_commit(|store| {
                     store.atomically("commit_manual_share_update", |store| {
                         let latest = get_share(store, &task_id)?;
-                        let thread_blocked = match row.thread_id.as_deref() {
-                            Some(tid) => match store.find_thread(tid)? {
-                                Some(t) => t.deleted || is_thread_blocked_for_sharing(&t),
-                                None => true,
-                            },
-                            None => false,
-                        };
-                        let artifact_gone = is_target_artifact_unavailable(
-                            store,
-                            row.target_kind,
-                            &row.target_ref,
-                            row.thread_id.as_deref(),
-                        )?;
-                        let watermark_moved =
-                            privacy_watermark_moved_since(&task_core, store, start_watermark)?;
                         let row_unusable = latest
                             .as_ref()
                             .is_none_or(|r| r.state != ShareState::Active);
                         if row_unusable
-                            || thread_blocked
-                            || artifact_gone
-                            || watermark_moved
+                            || is_share_row_blocked(store, &row)?
+                            || privacy_watermark_moved_since(&task_core, store, start_watermark)?
                             || is_history_deletion_fenced(&task_core)
                         {
                             let tombstone = persist_late_upload_revoke_conn(
@@ -7909,6 +8407,7 @@ pub(crate) async fn share_set_live_sync_workflow(
             Some(&row.title),
             row.canonical_path.as_deref().map(Path::new),
             image_rules(None, None),
+            None,
         )
         .await
         {
@@ -7991,6 +8490,231 @@ pub(crate) async fn share_revoke_workflow(
     Ok(json!({ "share": to_share_view(core, &providers(core), updated, false) }))
 }
 
+const MODERATION_POLL_DELAYS: &[Duration] = &[
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+
+/// Polls the provider once for `share_id`'s latest moderation status and persists
+/// any monotonic transition durably. Serialized per `source_key` so concurrent
+/// polls and on-demand refreshes never apply out-of-order responses. Returns
+/// `Ok(true)` once settled.
+pub(crate) async fn refresh_share_status_once(core: &Core, share_id: &str) -> Result<bool> {
+    let Some(initial) = get_share(&core.state.reader.lock(), share_id)? else {
+        return Ok(true);
+    };
+    let _guard = core
+        .state
+        .shares
+        .source_lock(&initial.source_key)
+        .lock_owned()
+        .await;
+    let Some(row) = get_share(&core.state.reader.lock(), share_id)? else {
+        return Ok(true);
+    };
+    if !matches!(row.state, ShareState::SubmittedPending | ShareState::Active) {
+        return Ok(true);
+    }
+    let Some(remote_id) = row.remote_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(row.state != ShareState::SubmittedPending);
+    };
+    let Some(provider) = providers(core).into_iter().find(|p| p.id() == row.provider) else {
+        return Ok(false);
+    };
+    let Some(remote) = provider.refresh_status(core, &row.id, remote_id).await else {
+        return Ok(row.state != ShareState::SubmittedPending);
+    };
+    let remote = remote?;
+    if let ShareRemoteStatus::Published { ref url } = remote {
+        ensure!(
+            !url.trim().is_empty(),
+            "Published share status returned an empty URL"
+        );
+    }
+    let updated_at = crate::store::utc_now();
+    let (changed, settled, needs_revoke, tid) = core.state.store.lock().with_durable_commit(|st| {
+        st.atomically("refresh_share_moderation_status", |st| {
+            let Some(latest) = get_share(st, share_id)? else {
+                return Ok((false, true, false, None));
+            };
+            if !matches!(latest.state, ShareState::SubmittedPending | ShareState::Active) {
+                return Ok((false, true, false, latest.thread_id));
+            }
+            if is_share_row_blocked(st, &latest)? || is_history_deletion_fenced(core) {
+                st.conn.execute(
+                    "UPDATE artifact_shares
+                     SET state = 'pending_revoke', live_sync = 0, url = '',
+                         revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
+                         revoke_generation = revoke_generation + 1, updated_at = max(updated_at, ?3)
+                     WHERE id = ?1 AND state IN ('active', 'submitted_pending')",
+                    params![share_id, monotonic_now_ms(), updated_at],
+                )?;
+                crate::store::sync_flag_schema_version_conn(&st.conn)?;
+                return Ok((true, true, true, latest.thread_id));
+            }
+            let (next_state, next_mod, next_url, settled) = match &remote {
+                ShareRemoteStatus::Scanning => (
+                    ShareState::SubmittedPending,
+                    Some(ShareModerationState::Scanning),
+                    "",
+                    false,
+                ),
+                ShareRemoteStatus::UnderReview => (
+                    ShareState::SubmittedPending,
+                    Some(ShareModerationState::UnderReview),
+                    "",
+                    false,
+                ),
+                ShareRemoteStatus::Published { url } => (
+                    ShareState::Active,
+                    Some(ShareModerationState::Published),
+                    url.as_str(),
+                    true,
+                ),
+                ShareRemoteStatus::Revoked => (ShareState::Revoked, None, "", true),
+                ShareRemoteStatus::Unavailable => (
+                    ShareState::Revoked,
+                    Some(ShareModerationState::Unavailable),
+                    "",
+                    true,
+                ),
+            };
+            // Server rank-0 lattice permits reversible `published <-> paused_under_review`
+            // (`Active <-> SubmittedPending(UnderReview)`), while `pending_initial`
+            // (`Scanning`) is initial-scan-only and never revisited after UnderReview/Active.
+            if next_mod == Some(ShareModerationState::Scanning)
+                && (latest.state == ShareState::Active
+                    || latest.moderation_state == Some(ShareModerationState::UnderReview))
+            {
+                return Ok((
+                    false,
+                    latest.state != ShareState::SubmittedPending,
+                    false,
+                    latest.thread_id,
+                ));
+            }
+            let next_live_sync = if next_state == ShareState::Active {
+                i64::from(latest.live_sync)
+            } else {
+                0
+            };
+            let diff = latest.state != next_state
+                || latest.moderation_state != next_mod
+                || latest.url != next_url;
+            if diff {
+                let revoked_at = (next_state == ShareState::Revoked).then(monotonic_now_ms);
+                st.conn.execute(
+                    "UPDATE artifact_shares
+                     SET state = ?2, moderation_state = ?3, url = ?4, live_sync = ?5,
+                         upload_in_flight = 0, upload_uncertain = 0,
+                         revoked_at_ms = coalesce(revoked_at_ms, ?6), updated_at = max(updated_at, ?7)
+                     WHERE id = ?1 AND state IN ('active', 'submitted_pending')",
+                    params![
+                        share_id,
+                        next_state.as_str(),
+                        next_mod.map_or("", ShareModerationState::as_str),
+                        next_url,
+                        next_live_sync,
+                        revoked_at,
+                        updated_at,
+                    ],
+                )?;
+                crate::store::sync_flag_schema_version_conn(&st.conn)?;
+            }
+            Ok((diff, settled, false, latest.thread_id))
+        })
+    })?;
+    if needs_revoke {
+        core.state.shares.stop_watcher(share_id);
+        emit_changed(core, tid.as_deref(), share_id);
+        spawn_pending_revoke_worker(core, share_id.to_owned());
+    } else if changed {
+        if !settled {
+            core.state.shares.stop_watcher(share_id);
+            spawn_moderation_poller(core, share_id.to_owned());
+        }
+        emit_changed(core, tid.as_deref(), share_id);
+    }
+    Ok(settled)
+}
+
+fn spawn_moderation_poller(core: &Core, share_id: String) {
+    if core.state.agent.shutting_down()
+        || is_history_deletion_fenced(core)
+        || !core
+            .state
+            .shares
+            .in_flight_moderation_polls
+            .lock()
+            .insert(share_id.clone())
+    {
+        return;
+    }
+    let worker = core.clone();
+    core.runtime().spawn(async move {
+        struct Guard(Core, String);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.state.shares.in_flight_moderation_polls.lock().remove(&self.1);
+            }
+        }
+        let _guard = Guard(worker.clone(), share_id.clone());
+        for attempt in 0..60 {
+            let delay = MODERATION_POLL_DELAYS.get(attempt).copied().unwrap_or(Duration::from_secs(30));
+            tokio::time::sleep(delay).await;
+            if worker.state.agent.shutting_down() || is_history_deletion_fenced(&worker) {
+                return;
+            }
+            match refresh_share_status_once(&worker, &share_id).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => debug!(share_id = %share_id, attempt, error = %format!("{error:#}"), "moderation poll deferred"),
+            }
+        }
+    });
+}
+
+fn kick_pending_moderation_polls(core: &Core) {
+    let ids: Vec<String> = core
+        .state
+        .reader
+        .lock()
+        .conn
+        .prepare("SELECT id FROM artifact_shares WHERE state = 'submitted_pending'")
+        .and_then(|mut s| {
+            s.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .unwrap_or_default();
+    for id in ids {
+        spawn_moderation_poller(core, id);
+    }
+}
+
+/// Refreshes server-authoritative moderation status for one share on demand.
+pub(crate) async fn share_refresh_workflow(
+    core: &Core,
+    input: &Value,
+    caller: ShareCaller<'_>,
+) -> Result<Value> {
+    let id = input
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("Share id is required")?;
+    load_share_for_caller(core, id, caller).await?;
+    let _ = refresh_share_status_once(core, id).await?;
+    let updated = load_share_for_caller(core, id, caller).await?;
+    if updated.state == ShareState::SubmittedPending {
+        spawn_moderation_poller(core, updated.id.clone());
+    }
+    Ok(json!({ "share": to_share_view(core, &providers(core), updated, false) }))
+}
+
 /// Why an agent's `share_artifact` call cannot run whatever the user answers,
 /// so they are not asked.
 pub(crate) async fn agent_share_refusal(
@@ -8005,25 +8729,48 @@ pub(crate) async fn agent_share_refusal(
         return None;
     };
     let provider = find_provider(core, args.provider.as_deref()).ok()?;
-    let caller = ShareCaller::Agent {
-        caller_thread_id: thread_id,
+    let dynamic_policy = match require_dynamic_policy(core, provider.as_ref()).await {
+        Ok(policy) => policy,
+        Err(err) => return Some(err.to_string()),
     };
     let audience = args
         .audience_kind
         .unwrap_or_else(|| provider.default_audience_kind());
+    let is_public_static = dynamic_policy.is_some() && !provider.capabilities().live_updates;
+    if args.live_sync.unwrap_or(false) && !provider.capabilities().live_updates {
+        return Some(if is_public_static {
+            "Public links are static snapshots and do not support live sync.".to_owned()
+        } else {
+            format!(
+                "Share provider {} does not support live updates",
+                provider.label()
+            )
+        });
+    }
+    let caller = ShareCaller::Agent {
+        caller_thread_id: thread_id,
+    };
     let emails = normalize_emails(args.audience_emails).unwrap_or_default();
     let known = {
         let source = preliminary_source_key(core, Some(thread_id), kind, target, None).await;
         let reader = core.state.reader.lock();
         find_active_by_source(&reader, provider.id(), &source).ok()?
     };
+    if let Some(ref row) = known
+        && (is_public_static || row.state == ShareState::SubmittedPending)
+    {
+        return Some(
+            "An active public link already exists for this item; revoke it before publishing a new version."
+                .to_owned(),
+        );
+    }
     let known = known.filter(|row| {
         row.thread_id.as_deref() == Some(thread_id) && !reaches_more(row, audience, &emails)
     });
     let (paths, chosen) = known
         .map(|row| (row.confirmed_paths, row.images))
         .unwrap_or_default();
-    let preflight = preflight_share_classified(
+    let preflight = match preflight_share_classified(
         core,
         caller,
         Some(thread_id),
@@ -8033,30 +8780,32 @@ pub(crate) async fn agent_share_refusal(
         args.title.as_deref(),
         None,
         image_rules(Some(provider.as_ref()), chosen.as_ref()),
+        dynamic_policy.clone(),
     )
     .await
-    .ok()?;
+    {
+        Ok(p) => p,
+        Err(err) if dynamic_policy.is_some() => return Some(err.into_anyhow().to_string()),
+        Err(_) => return None,
+    };
     ensure_paths_confirmed(&preflight, &[&paths], caller)
         .and_then(|()| ensure_images_chosen(&preflight, None, chosen.as_ref(), caller))
         .err()
         .map(|error| error.to_string())
 }
 
-/// Enriches a `share_artifact(op="publish")` agent approval payload using the
-/// EXACT SAME [`ShareArtifactArgs`] parser as execution and constructing a
-/// **brand-new** canonical JSON map containing ONLY canonical fields plus
-/// authoritative server enrichment, discarding ALL raw/unparsed/conflicting
-/// alias keys from the agent's JSON so the approval card can never be spoofed.
-pub(crate) async fn enrich_approval_arguments(
+/// Enriches a `share_artifact(op="publish")` approval card and returns
+/// `(canonical_arguments, human_only, optional_byte_bound_approval_binding)`.
+pub(crate) async fn prepare_share_approval(
     core: &Core,
     thread_id: &str,
     arguments: Value,
-) -> Value {
+) -> (Value, bool, Option<String>) {
     let Ok(args) = serde_json::from_value::<ShareArtifactArgs>(arguments.clone()) else {
-        return arguments;
+        return (arguments, false, None);
     };
     if args.op != ShareToolOp::Publish {
-        return arguments;
+        return (arguments, false, None);
     }
 
     let mut out = serde_json::Map::new();
@@ -8080,7 +8829,8 @@ pub(crate) async fn enrich_approval_arguments(
     if let Some(title) = title_override {
         out.insert("title".into(), json!(title));
     }
-    out.insert("liveSync".into(), json!(args.live_sync.unwrap_or(false)));
+    let live_sync = args.live_sync.unwrap_or(false);
+    out.insert("liveSync".into(), json!(live_sync));
 
     let normalized_emails = normalize_emails(args.audience_emails).unwrap_or_default();
     if !normalized_emails.is_empty() {
@@ -8094,6 +8844,7 @@ pub(crate) async fn enrich_approval_arguments(
         .filter(|s| !s.is_empty());
     let resolved_provider = find_provider(core, provider_arg).ok();
     let mut effective_audience_pair: Option<(ShareAudienceKind, String, Vec<String>)> = None;
+    let mut human_only = false;
 
     if let Some(ref provider) = resolved_provider {
         out.insert("provider".into(), json!(provider.id()));
@@ -8105,6 +8856,9 @@ pub(crate) async fn enrich_approval_arguments(
         let audience_label = provider.audience_label(effective_audience, &normalized_emails);
         out.insert("audienceKind".into(), json!(effective_audience.as_str()));
         out.insert("audienceLabel".into(), json!(audience_label));
+        if effective_audience == ShareAudienceKind::AnyoneWithLink {
+            human_only = true;
+        }
         effective_audience_pair = Some((effective_audience, audience_label, normalized_emails));
     } else {
         if let Some(prov) = provider_arg {
@@ -8112,11 +8866,37 @@ pub(crate) async fn enrich_approval_arguments(
         }
         if let Some(kind) = args.audience_kind {
             out.insert("audienceKind".into(), json!(kind.as_str()));
+            if kind == ShareAudienceKind::AnyoneWithLink {
+                human_only = true;
+            }
         }
     }
 
-    if let (Some(kind), Some(tref)) = (args.target_kind, target_ref)
-        && let Ok(preflight) = preflight_share_classified(
+    let dynamic_policy = match resolved_provider.as_deref() {
+        Some(p) => require_dynamic_policy(core, p).await.ok(),
+        None => Some(None),
+    };
+    let mut binding = None;
+
+    if let (Some(kind), Some(tref), Some(dynamic_policy)) =
+        (args.target_kind, target_ref, dynamic_policy)
+    {
+        // Match `share_create_workflow` image selection so updating an existing
+        // share with saved image choices hashes the exact same payload bytes.
+        let prelim_chosen = if let (Some(provider), Some((new_kind, _, new_emails))) =
+            (&resolved_provider, &effective_audience_pair)
+        {
+            let prelim_key = preliminary_source_key(core, Some(thread_id), kind, tref, None).await;
+            let reader = core.state.reader.lock();
+            find_active_by_source(&reader, provider.id(), &prelim_key)
+                .ok()
+                .flatten()
+                .filter(|row| !reaches_more(row, *new_kind, new_emails))
+                .and_then(|row| row.images)
+        } else {
+            None
+        };
+        if let Ok(preflight) = preflight_share_classified(
             core,
             ShareCaller::Agent {
                 caller_thread_id: thread_id,
@@ -8127,94 +8907,119 @@ pub(crate) async fn enrich_approval_arguments(
             None,
             title_override,
             None,
-            image_rules(resolved_provider.as_deref(), None),
+            image_rules(resolved_provider.as_deref(), prelim_chosen.as_ref()),
+            dynamic_policy,
         )
         .await
-    {
-        out.insert("sizeBytes".into(), json!(preflight.bytes.len()));
-        if let Some(ref canon) = preflight.canonical_path {
-            out.insert(
-                "canonicalPath".into(),
-                json!(canon.to_string_lossy().into_owned()),
-            );
-        }
-        if title_override.is_none() {
-            out.insert("title".into(), json!(preflight.title));
-        }
-
-        if let (Some(provider), Some((new_kind, new_label, new_emails))) =
-            (resolved_provider, effective_audience_pair)
         {
-            let target_identity = preflight
-                .canonical_path
-                .as_deref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| preflight.target_ref.clone());
-            let source_key = compute_source_key(&core.state.host, kind, &target_identity);
-            let existing = {
-                let reader = core.state.reader.lock();
-                find_active_by_source(&reader, provider.id(), &source_key)
-                    .ok()
-                    .flatten()
-            };
-            let chosen = existing
-                .as_ref()
-                .filter(|row| !reaches_more(row, new_kind, &new_emails))
-                .and_then(|row| row.images.as_ref());
-            out.insert(
-                "imagesLeftOut".into(),
-                images_left_out(
-                    &preflight.pictures,
-                    |sha256| ImageChoices::includes(chosen, sha256),
-                    "You can include it from Share.",
-                ),
-            );
-            if let Some(existing) = existing {
-                let widens = audience_widens(
-                    existing.audience_kind,
-                    &existing.audience_emails,
+            out.insert("sizeBytes".into(), json!(preflight.bytes.len()));
+            out.insert("contentType".into(), json!(preflight.content_type));
+            out.insert("payloadSha256".into(), json!(preflight.upload_sha256));
+            if let Some(ref canon) = preflight.canonical_path {
+                out.insert(
+                    "canonicalPath".into(),
+                    json!(canon.to_string_lossy().into_owned()),
+                );
+            }
+            if title_override.is_none() {
+                out.insert("title".into(), json!(preflight.title));
+            }
+
+            if let (Some(provider), Some((new_kind, new_label, new_emails))) =
+                (resolved_provider, effective_audience_pair)
+            {
+                let (digest, _) = confirmation_digest_for(
+                    core,
+                    provider.as_ref(),
                     new_kind,
                     &new_emails,
+                    live_sync,
+                    &preflight,
                 );
-                out.insert("shareId".into(), json!(existing.id));
-                out.insert("updatesExisting".into(), json!(true));
-                out.insert(
-                    "existingAudienceKind".into(),
-                    json!(existing.audience_kind.as_str()),
-                );
-                out.insert(
-                    "existingAudienceLabel".into(),
-                    json!(existing.audience_label),
-                );
-                out.insert("audienceWidens".into(), json!(widens));
-                let mut note = if existing.thread_id.as_deref() != Some(thread_id) {
-                    "Updates an existing share created in another thread".to_owned()
-                } else {
-                    "Updates an existing share".to_owned()
+                out.insert("confirmationDigest".into(), json!(digest));
+                binding = Some(digest);
+
+                let target_identity = preflight.identity();
+                let source_key = compute_source_key(&core.state.host, kind, &target_identity);
+                let existing = {
+                    let reader = core.state.reader.lock();
+                    find_active_by_source(&reader, provider.id(), &source_key)
+                        .ok()
+                        .flatten()
                 };
-                if ensure_provider_audience(provider.as_ref(), provider.capabilities(), new_kind)
+                let chosen = existing
+                    .as_ref()
+                    .filter(|row| !reaches_more(row, new_kind, &new_emails))
+                    .and_then(|row| row.images.as_ref());
+                out.insert(
+                    "imagesLeftOut".into(),
+                    images_left_out(
+                        &preflight.pictures,
+                        |sha256| ImageChoices::includes(chosen, sha256),
+                        "You can include it from Share.",
+                    ),
+                );
+                if let Some(existing) = existing {
+                    let widens = audience_widens(
+                        existing.audience_kind,
+                        &existing.audience_emails,
+                        new_kind,
+                        &new_emails,
+                    );
+                    out.insert("shareId".into(), json!(existing.id));
+                    out.insert("updatesExisting".into(), json!(true));
+                    out.insert(
+                        "existingAudienceKind".into(),
+                        json!(existing.audience_kind.as_str()),
+                    );
+                    out.insert(
+                        "existingAudienceLabel".into(),
+                        json!(existing.audience_label),
+                    );
+                    out.insert("audienceWidens".into(), json!(widens));
+                    let mut note = if existing.thread_id.as_deref() != Some(thread_id) {
+                        "Updates an existing share created in another thread".to_owned()
+                    } else {
+                        "Updates an existing share".to_owned()
+                    };
+                    if ensure_provider_audience(
+                        provider.as_ref(),
+                        provider.capabilities(),
+                        new_kind,
+                    )
                     .is_err()
-                {
-                    out.insert("unsupportedAudience".into(), json!(true));
-                    note.push_str(&format!("; unsupported audience {}", new_kind.as_str()));
-                } else if widens {
-                    note.push_str(&format!(
-                        "; widens audience from {} to {new_label}",
-                        existing.audience_label
-                    ));
-                } else if existing.audience_kind != new_kind || existing.audience_label != new_label
-                {
-                    note.push_str(&format!(
-                        "; changes audience from {} to {new_label}",
-                        existing.audience_label
-                    ));
+                    {
+                        out.insert("unsupportedAudience".into(), json!(true));
+                        note.push_str(&format!("; unsupported audience {}", new_kind.as_str()));
+                    } else if widens {
+                        note.push_str(&format!(
+                            "; widens audience from {} to {new_label}",
+                            existing.audience_label
+                        ));
+                    } else if existing.audience_kind != new_kind
+                        || existing.audience_label != new_label
+                    {
+                        note.push_str(&format!(
+                            "; changes audience from {} to {new_label}",
+                            existing.audience_label
+                        ));
+                    }
+                    out.insert("approvalNote".into(), json!(note));
                 }
-                out.insert("approvalNote".into(), json!(note));
             }
         }
     }
 
-    Value::Object(out)
+    (Value::Object(out), human_only, binding)
+}
+
+#[cfg(test)]
+pub(crate) async fn enrich_approval_arguments(
+    core: &Core,
+    thread_id: &str,
+    arguments: Value,
+) -> Value {
+    prepare_share_approval(core, thread_id, arguments).await.0
 }
 
 /// Executes the built-in `share_artifact` agent tool (`publish`, `list`, `revoke`)
@@ -8225,6 +9030,7 @@ pub(crate) async fn share_artifact_tool(
     input: Value,
     caller: ShareCaller<'_>,
 ) -> Result<Value> {
+    let args_key = share_approval_args_key(&input);
     let args: ShareArtifactArgs =
         serde_json::from_value(input).context("Invalid share_artifact arguments")?;
     match args.op {
@@ -8238,7 +9044,11 @@ pub(crate) async fn share_artifact_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .context("target_ref is required for share_artifact(op=\"publish\")")?;
-            let create_input = json!({
+            let approved_digest = core
+                .state
+                .agent
+                .take_approved_share_digest(thread_id, &args_key);
+            let mut create_input = json!({
                 "provider": args.provider,
                 "targetKind": target_kind,
                 "targetRef": target_ref,
@@ -8247,6 +9057,9 @@ pub(crate) async fn share_artifact_tool(
                 "audienceKind": args.audience_kind,
                 "audienceEmails": args.audience_emails,
             });
+            if let Some(digest) = approved_digest {
+                create_input["confirmationDigest"] = json!(digest);
+            }
             share_create_workflow(core, thread_id, &create_input, caller).await
         }
         ShareToolOp::List => {
@@ -8356,6 +9169,7 @@ pub(crate) async fn share_forget_removed_provider_workflow(
                         if matches!(
                             row.state,
                             ShareState::Active
+                                | ShareState::SubmittedPending
                                 | ShareState::PendingPublish
                                 | ShareState::PendingRevoke
                         ) || row.upload_in_flight
@@ -8367,7 +9181,7 @@ pub(crate) async fn share_forget_removed_provider_workflow(
                     let sql = format!(
                         "SELECT {SELECT_COLUMNS} FROM artifact_shares
                          WHERE provider = ?1
-                           AND (state IN ('active', 'pending_publish', 'pending_revoke')
+                           AND (state IN ('active', 'submitted_pending', 'pending_publish', 'pending_revoke')
                                 OR upload_in_flight = 1)"
                     );
                     let mut stmt = store.conn.prepare(&sql)?;
@@ -8464,6 +9278,7 @@ pub(crate) fn execute_workflow<'a>(
             "share_update" => share_update_workflow(core, &input, caller).await,
             "share_set_live_sync" => share_set_live_sync_workflow(core, &input, caller).await,
             "share_revoke" => share_revoke_workflow(core, &input, caller).await,
+            "share_refresh" => share_refresh_workflow(core, &input, caller).await,
             "share_forget_removed_provider" => {
                 share_forget_removed_provider_workflow(core, &input, caller).await
             }

@@ -166,6 +166,9 @@ function PhonesPopover({
   const ready = shown.phones && saved && status?.endpoint.state === 'ready';
   const phones = status?.phones;
   const manual = keepsSwitch(status);
+  // While River Pilot's relays are down, this computer uses the public ones.
+  const down = status?.hosted?.without === 'down';
+  const relays = down && shown.relays === 'hosted' ? 'public' : shown.relays;
   return (
     <div
       ref={panel}
@@ -199,7 +202,8 @@ function PhonesPopover({
       {moving === undefined && !shown.phones && phones?.length === 0 && (
         <p className="muted">
           See your threads and answer your agents from your phone. Traffic is encrypted end to end
-          {shown.relays === 'public' && ', through n0.computer’s public relays when needed'}.
+          {relays === 'public' && ', through n0.computer’s public relays when needed'}
+          {relays === 'hosted' && ', through River Pilot’s relays when needed'}.
         </p>
       )}
       {moving === undefined && shown.phones && !ready && (

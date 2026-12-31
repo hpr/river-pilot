@@ -188,7 +188,7 @@ pub struct Config {
     #[serde(skip_deserializing)]
     pub phones_moved: bool,
     /// Whether the build's own relays are chosen ([`HOSTED_RELAYS`]). Then
-    /// `connections` says public relays, and [`crate::relay_access::read`] what
+    /// `connections` says public relays, and [`crate::hosted_relays::read`] what
     /// that means here. Sent to clients, never in `config.toml`.
     #[serde(skip_deserializing)]
     pub hosted_relays: bool,
@@ -454,7 +454,7 @@ impl WorktreeTimeout {
             }
             Err(error) => return Err(error.into()),
         };
-        toml::from_str(&text).with_context(|| format!("reading {}", path.display()))
+        from_toml(&text, &path)
     }
 
     fn seconds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
@@ -587,8 +587,7 @@ impl Hosts {
             return Ok(Self::default());
         }
         let text = fs_err::read_to_string(path)?;
-        let mut hosts: Self =
-            toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+        let mut hosts: Self = from_toml(&text, path)?;
         hosts.hosts.retain(|host| !host.name.trim().is_empty());
         for host in &mut hosts.hosts {
             host.shared = shared;
@@ -1406,7 +1405,14 @@ fn load_side_file<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Resu
         }
         Err(error) => return Err(error.into()),
     };
-    toml::from_str(&text).with_context(|| format!("reading {}", path.display()))
+    from_toml(&text, path)
+}
+
+/// Reads a file beside `config.toml`. An error never quotes it: a relay's address,
+/// for one, can hold a password.
+pub(crate) fn from_toml<T: serde::de::DeserializeOwned>(text: &str, path: &Path) -> Result<T> {
+    let value = serde_json::to_value(parse_toml(text, path)?)?;
+    from_config(value).with_context(|| format!("reading {}", path.display()))
 }
 
 /// Merges `patch` into the side file at `path` and replaces it.
@@ -1663,7 +1669,7 @@ fn hosted_relays(config_path: &Path) -> bool {
 pub(crate) fn patch_connections(config_path: &Path, mut patch: Value) -> Result<()> {
     let hosted = match patch.get_mut("relays") {
         Some(relays) if relays == "hosted" => {
-            let offered = crate::relay_access::offered();
+            let offered = crate::hosted_relays::relays().is_some();
             anyhow::ensure!(offered, "This build has no relays of its own");
             *relays = "public".into();
             true

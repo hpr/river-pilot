@@ -22,7 +22,7 @@ import type {
 import type { WelcomeState } from '../Welcome';
 import { stateScene } from './fixtures/states';
 import {
-  fullStatus,
+  downStatus,
   goneStatus,
   hostedStatus,
   movingStatus,
@@ -1406,19 +1406,13 @@ export const scenes = {
     { state: 'open', expiresAt: Date.now() + 10 * 60_000, remaining: 600 },
     hostedStatus,
   ),
-  'phones-hosted-full': phonesScene(
-    'Phones with River Pilot’s relays chosen but not used, because they take at most 20 phones and linked computers.',
+  'phones-hosted-down': phonesScene(
+    'Phones with River Pilot’s relays chosen but not used, because they stopped answering.',
     { state: 'open', expiresAt: Date.now() + 10 * 60_000, remaining: 600 },
-    fullStatus,
-  ),
-  'phones-direct-only': phonesScene(
-    'Phones, with a code no relay lets a new phone in with, once Pair a phone is clicked: it works only on the same network or VPN.',
-    { state: 'open', expiresAt: Date.now() + 10 * 60_000, remaining: 600 },
-    hostedStatus,
-    { relay: null, directOnly: true },
+    downStatus,
   ),
   'phones-new-code': phonesScene(
-    'Phones, with a code whose relay this computer has left, once Pair a phone is clicked: it may no longer work from other networks, and New code makes another.',
+    'Phones, with a code from before this computer’s relays changed, once Pair a phone is clicked: it may work only on the same network or VPN, and New code makes another.',
     {
       state: 'open',
       expiresAt: Date.now() + 10 * 60_000,
@@ -1426,7 +1420,7 @@ export const scenes = {
       relay: 'https://relay-b.example./',
     },
     hostedStatus,
-    { relay: 'https://relay-a.example./', directOnly: false },
+    { relay: 'https://relay-a.example./' },
   ),
   'phones-button': scene(
     'The title bar’s phone button, with one phone connected: click it for the popover that allows, pairs and lists phones.',

@@ -5,7 +5,6 @@ import { DIRECT_PAIR_NOTE_ALL, PhoneConfirm, PhoneList } from './PhoneList';
 import { PhoneSettingsV1 } from './PhoneSettingsV1';
 import {
   DEFAULT_PORT_MAPPING,
-  anyHosted,
   applied,
   describe,
   httpsUrl,
@@ -558,10 +557,7 @@ function Relays({
             ? 'Your own iroh-relay, at an https URL; more than one, separated by commas. It sees addresses and timing, never content. Phones learn it from this computer.'
             : picked === 'none'
               ? 'Phones reach this computer only on the same Wi-Fi or over a VPN such as Tailscale, and nothing is relayed.'
-              : 'To use River Pilot’s relays, this computer registers its connection id and those of its phones and linked computers. A relay sees both devices’ addresses and the timing of their traffic, never its content.'}
-        {saved === 'custom' &&
-          anyHosted(relays, hosted) &&
-          ' To use River Pilot’s relays in this list, this computer registers its connection id and those of its phones and linked computers.'}
+              : 'The makers of River Pilot run these relays. A relay sees both devices’ addresses and the timing of their traffic, never its content.'}
       </p>
       {without && <p className="phone-warning">{without}</p>}
     </fieldset>

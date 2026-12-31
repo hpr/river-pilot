@@ -381,8 +381,7 @@ impl PhoneClient {
         let home_relay = self
             .inner
             .bound()
-            .and_then(|endpoint| endpoint.addr().relay_urls().next().map(ToString::to_string))
-            .map(|relay| crate::records::without_pass(&relay));
+            .and_then(|endpoint| endpoint.addr().relay_urls().next().map(ToString::to_string));
         Diagnostics {
             transport_id: self.transport_id(),
             home_relay,

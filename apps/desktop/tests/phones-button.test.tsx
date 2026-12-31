@@ -128,19 +128,34 @@ it('says what phones are for while none is paired, with Pair a phone the one thi
 
 it('goes by River Pilot’s relays where they are chosen, and by the public ones in a build without them', async () => {
   const publicly = 'n0.computer’s public relays';
+  const ours = 'Traffic is encrypted end to end, through River Pilot’s relays when needed.';
   const { hosted } = hostedStatus;
   status = { ...offStatus, hosted };
   await show(off, undefined, undefined, true);
   await click(button());
-  expect(popover()!.textContent).toContain('Traffic is encrypted end to end.');
+  expect(popover()!.textContent).toContain(ours);
   expect(popover()!.textContent).not.toContain(publicly);
   await act(async () => emitPhones!({ ...status, hosted: null }));
   expect(popover()!.textContent).toContain(publicly);
+  expect(popover()!.textContent).not.toContain(ours);
   // On, and in use: there is nothing left to apply.
   await act(async () => emitPhones!(hostedStatus));
   await show(phonesConnections, undefined, undefined, true);
   expect(popover()!.textContent).not.toContain('Applying…');
   expect(named('Pair a phone').disabled).toBe(false);
+});
+
+it('names the public relays while River Pilot’s are chosen but down', async () => {
+  const publicly =
+    'Traffic is encrypted end to end, through n0.computer’s public relays when needed.';
+  status = { ...offStatus, hosted: { ...hostedStatus.hosted!, without: 'down' } };
+  await show(off, undefined, undefined, true);
+  await click(button());
+  expect(popover()!.textContent).toContain(publicly);
+  expect(popover()!.textContent).not.toContain('River Pilot’s relays');
+  await act(async () => emitPhones!({ ...status, hosted: hostedStatus.hosted }));
+  expect(popover()!.textContent).toContain('River Pilot’s relays');
+  expect(popover()!.textContent).not.toContain(publicly);
 });
 
 it('pairs from the popover: a click in the dialog keeps both, and Escape closes the dialog first', async () => {

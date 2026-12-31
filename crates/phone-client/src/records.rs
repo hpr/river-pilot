@@ -41,7 +41,7 @@ impl fmt::Debug for PairingClaim {
 }
 
 /// How a computer is looked up by its endpoint id.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Lookup {
     /// n0's DNS service.
     Public,
@@ -49,6 +49,17 @@ pub enum Lookup {
     None,
     /// The computer owner's own `iroh-dns-server`, by its pkarr URL.
     Custom { url: String },
+}
+
+/// Names no address: one typed by hand can hold a password.
+impl fmt::Debug for Lookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Public => "Public",
+            Self::None => "None",
+            Self::Custom { .. } => "Custom",
+        })
+    }
 }
 
 impl Lookup {
@@ -88,24 +99,15 @@ pub struct DaemonAddress {
     pub addrs: Vec<String>,
 }
 
-impl std::fmt::Debug for DaemonAddress {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let relays: Vec<_> = self.relays.iter().map(|url| without_pass(url)).collect();
+/// Only counts the relays, for the same reason.
+impl fmt::Debug for DaemonAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonAddress")
             .field("endpoint_id", &self.endpoint_id)
-            .field("relays", &relays)
+            .field("relays", &self.relays.len())
             .field("lookup", &self.lookup)
             .field("addrs", &self.addrs)
             .finish()
-    }
-}
-
-/// A relay's address to show or log: its path in a pairing link is a pass,
-/// which lets one new phone through the relay.
-pub fn without_pass(relay: &str) -> String {
-    match relay.parse::<url::Url>().map(|url| url.origin()) {
-        Ok(origin) if origin.is_tuple() => format!("{}/", origin.ascii_serialization()),
-        _ => "<unreadable>".into(),
     }
 }
 
@@ -265,7 +267,7 @@ impl PathInfo {
             },
             Some(river_pilot_net::PathKind::Relay(url)) => Self {
                 kind: PathKind::Relayed,
-                remote: without_pass(url.as_str()),
+                remote: url.to_string(),
             },
             None => Self {
                 kind: PathKind::None,

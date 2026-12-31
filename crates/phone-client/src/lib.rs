@@ -32,7 +32,7 @@ pub use link::{PairingLink, parse_pairing_link};
 pub use race::{Race, RaceOutcome};
 pub use records::{
     DaemonAddress, DeviceInfo, Diagnostics, EndpointConfig, Lookup, PairingClaim, PathInfo,
-    PathKind, Welcome, WssAddress, without_pass,
+    PathKind, Welcome, WssAddress,
 };
 pub use session::{Session, SessionEvent};
 pub use signer::{Signer, SignerError};

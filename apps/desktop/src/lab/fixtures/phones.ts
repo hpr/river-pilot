@@ -71,15 +71,15 @@ export const hostedStatus: PhoneStatus = {
   hosted: { relays: hosted, chosen: true, without: null },
 };
 
-/** The same computer with too many devices for them, so on a public relay. */
-export const fullStatus: PhoneStatus = {
+/** The same computer once they stopped answering, so on a public relay. */
+export const downStatus: PhoneStatus = {
   ...hostedStatus,
   endpoint: {
     ...(phonesStatus.endpoint as Extract<PhoneStatus['endpoint'], { state: 'ready' }>),
     homeRelay: 'https://relay-p.example./',
     relays: [{ url: 'https://relay-p.example./', state: 'connected' }],
   },
-  hosted: { relays: hosted, chosen: true, without: 'devices' },
+  hosted: { relays: hosted, chosen: true, without: 'down' },
 };
 
 const OPENED = Date.now();

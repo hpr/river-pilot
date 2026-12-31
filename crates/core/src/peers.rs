@@ -1502,6 +1502,7 @@ pub async fn forward(core: &Core, host: &str, request: Request) -> Result<Value>
         if !peer.runs(link::PEER_ARTIFACT_SHARES)
             || (matches!(operation.as_str(), "share_preview" | "share_update")
                 && !peer.runs(link::PEER_SHARE_PREVIEW))
+            || (operation == "share_refresh" && !peer.runs(link::PUBLIC_ARTIFACT_SHARES))
         {
             bail!(
                 "{} does not support remote artifact sharing yet; update River Pilot there",
@@ -2339,6 +2340,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::PHONE_PAIR_REISSUE,
     link::PEER_ARTIFACT_SHARES,
     link::PEER_SHARE_PREVIEW,
+    link::PUBLIC_ARTIFACT_SHARES,
     link::TEAM_SHARING_HUMAN_APPROVAL,
     link::TEAM_SHARING_MANAGEMENT,
     link::TEAM_SHARING_PEERS,

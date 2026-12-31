@@ -104,7 +104,7 @@ it('shows them as chosen when the config says so, and the public ones in a build
   status = offers(true);
   await show(true);
   expect(chosen()).toEqual([OURS]);
-  expect(text()).toMatch(/^To use River Pilot’s relays, this computer registers/);
+  expect(text()).toMatch(/^The makers of River Pilot run these relays/);
   for (const hosted of [null, undefined]) {
     await emitPhones({ ...status, hosted });
     expect(options().map((option) => option.textContent)).toEqual([PUBLIC, OWN, NONE]);
@@ -150,7 +150,6 @@ it('takes only their addresses, entered as the user’s own, as choosing them, a
   await enter(relays.join(' '));
   expect(patches().at(-1)).toEqual({ connections: { relays } });
   expect(chosen()).toEqual([OWN]);
-  expect(text()).toContain('To use River Pilot’s relays in this list, this computer registers');
 });
 
 it('leaves a list with only their addresses as it is until someone changes it', async () => {

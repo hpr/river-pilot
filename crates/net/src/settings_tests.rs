@@ -618,30 +618,38 @@ fn seeded_fuzz_settings_parser_and_env_resolution_never_panic() {
     }
 }
 
-/// People see such an error, and logs keep it. A relay's address in a pairing
-/// link holds a pass, and one that is written wrong can have it anywhere.
+/// People see such an error, and logs keep it. An address can hold a password or
+/// a token, and one that is written wrong can have it anywhere.
 #[test]
-fn an_error_does_not_say_which_relay_cannot_be_used() {
+fn an_error_says_which_relay_it_is_and_never_its_address() {
+    let good = "https://good.example.com";
     let must = "a relay must be an https URL, such as https://relay.example.com";
-    for text in [
-        "http://r.example.com/pass/0123abcd/",
-        "http:///0123abcd",
-        "http:0123abcd",
-        "blob:https:0123abcd",
-        "data:,0123abcd",
-        "r.example.com/pass/0123abcd/",
-        "https://r.example.com:0123abcd/",
-        "https://0123abcd@/",
-        "http://0123abcd:0123abcd@r.example.com/",
+    let credentials = "relay URL must not include embedded credentials";
+    for (text, says) in [
+        ("https://user:secret@relay.example/x?token=y", credentials),
+        ("http://user:secret@relay.example/x?token=y", must),
+        ("http://relay.example/x?token=y#secret", must),
+        ("user:secret@relay.example/x?token=y", must),
+        ("relay.example/x?token=y", must),
+        ("https://relay.example:secret/x?token=y", must),
+        ("http:///secret", must),
+        ("blob:https:secret", must),
+        ("data:,secret", must),
     ] {
-        let error = Relays::custom(&[text]).unwrap_err().to_string();
-        assert!(error.starts_with(must), "{text}: {error}");
-        assert!(!error.contains("0123abcd"), "{text}: {error}");
+        let alone = Relays::custom(&[text]).unwrap_err().to_string();
+        assert!(alone.starts_with(says), "{alone}");
+        let listed = Relays::custom(&[good, text, good]).unwrap_err().to_string();
+        assert_eq!(listed, format!("relay 2 of 3: {alone}"));
+        let word = text.parse::<Relays>().unwrap_err().to_string();
+        for error in [&listed, &word] {
+            for part in ["user", "secret", "token", "/x", "?", "relay.example/"] {
+                assert!(!error.contains(part), "{part} of {text}: {error}");
+            }
+        }
     }
-    let twice = [
-        "https://r.example.com/pass/0123abcd",
-        "https://r.example.com/pass/0123abcd/",
-    ];
-    let error = Relays::custom(&twice).unwrap_err().to_string();
-    assert_eq!(error, "a relay is listed twice");
+    let twice = "https://relay.example/x?token=y";
+    let error = Relays::custom(&[twice, good, twice])
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "relay 3 of 3 is listed twice");
 }

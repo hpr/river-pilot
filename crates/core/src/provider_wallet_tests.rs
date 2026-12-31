@@ -316,6 +316,7 @@ async fn start_wallet_stand(preset_id: &str) -> WalletStand {
         }),
         billing: None,
         team: None,
+        public_shares: None,
         chat_cache_key: false,
         open_router: false,
         repeatable_header: None,

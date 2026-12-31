@@ -434,7 +434,7 @@ impl fmt::Display for Invalid {
 impl std::error::Error for Invalid {}
 
 /// No error here says what the address was: people see them, and logs keep them.
-/// A relay's in a pairing link holds a pass, which lets one new phone through it.
+/// It can hold a password or a token, and in one that does not read, anywhere.
 fn https(text: &str, what: &str) -> Result<Url, Invalid> {
     let must = format!("a {what} must be an https URL, such as https://{what}.example.com");
     let url = Url::parse(text).map_err(|error| Invalid(format!("{must}: {error}")))?;
@@ -456,9 +456,9 @@ impl FromStr for Relays {
         match word {
             "public" => Ok(Self::Public),
             "none" => Ok(Self::None),
-            other => Err(Invalid(format!(
-                "relays must be \"public\", \"none\" or a list of https URLs, not {other:?}"
-            ))),
+            _ => Err(Invalid(
+                "relays must be \"public\", \"none\" or a list of https URLs".into(),
+            )),
         }
     }
 }
@@ -473,10 +473,15 @@ impl Relays {
             ));
         }
         let mut relays: Vec<RelayUrl> = Vec::with_capacity(urls.len());
-        for text in urls {
-            let url = RelayUrl::from(https(text.as_ref(), "relay")?);
+        for (at, text) in urls.iter().enumerate() {
+            let which = format!("relay {} of {}", at + 1, urls.len());
+            let url = https(text.as_ref(), "relay").map_err(|error| match urls.len() {
+                1 => error,
+                _ => Invalid(format!("{which}: {error}")),
+            })?;
+            let url = RelayUrl::from(url);
             if relays.contains(&url) {
-                return Err(Invalid("a relay is listed twice".into()));
+                return Err(Invalid(format!("{which} is listed twice")));
             }
             relays.push(url);
         }

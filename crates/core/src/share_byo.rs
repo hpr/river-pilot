@@ -61,7 +61,12 @@ fn redact_err(err: &anyhow::Error, needles: &[&str]) -> String {
 /// Rejects provider IDs reserved by built-in share providers (e.g. `github-gist`).
 pub(crate) fn ensure_not_reserved(id: &str) -> Result<()> {
     let builtin = crate::modules::share_providers();
-    let taken = id == crate::share_github::GIST_PROVIDER_ID || builtin.iter().any(|p| p.id() == id);
+    let taken = id == crate::share_github::GIST_PROVIDER_ID
+        || builtin.iter().any(|p| p.id() == id)
+        || crate::provider::presets()
+            .iter()
+            .filter_map(crate::provider::Preset::public_share_provider_id)
+            .any(|p| p == id);
     ensure!(!taken, "Provider id {id:?} is reserved");
     Ok(())
 }

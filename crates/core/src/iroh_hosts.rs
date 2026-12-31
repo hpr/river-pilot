@@ -252,8 +252,7 @@ fn load_toml_file<T: Default + serde::de::DeserializeOwned>(
         return Ok(T::default());
     }
     let text = fs_err::read_to_string(path)?;
-    let mut parsed: T =
-        toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+    let mut parsed: T = crate::config::from_toml(&text, path)?;
     validate(&mut parsed).with_context(|| format!("validating {}", path.display()))?;
     Ok(parsed)
 }
@@ -614,7 +613,6 @@ fn sync_allowed_and_revoke(hosts: &IrohHosts, links: &IrohLinks) {
     let allowed = crate::ssh_iroh::allowed();
     let removed = allowed.replace(hosts.allowed_endpoints(), hosts.ssh_port);
     let unlinked = allowed.replace_links(links.grants_in(hosts));
-    crate::relay_access::look_again();
     let (lines, link_lines) = (crate::ssh_iroh::lines(), crate::ssh_iroh::link_lines());
     let disallowed = Close::new(CloseCode::REVOKED, "computer disallowed");
     for peer in &removed {
@@ -1102,8 +1100,7 @@ async fn probe_link(
     })
 }
 
-/// This computer's endpoint for a trial connection, up as long as the lease lasts
-/// and where it stays.
+/// This computer's endpoint for a trial connection, up as long as the lease lasts.
 async fn for_a_trial(
     core: &Core,
 ) -> Result<(
@@ -1111,7 +1108,6 @@ async fn for_a_trial(
     crate::phone_endpoint::HostEndpointStatus,
 )> {
     let lease = crate::phone_endpoint::acquire_probe_lease(core);
-    crate::relay_access::settles().await;
     let status = crate::phone_endpoint::wait_for_ready(STEP_DEADLINE).await?;
     Ok((lease, status))
 }
@@ -1263,7 +1259,6 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
             .context("joining host_iroh_allow")??;
 
             crate::phones::configure(core);
-            crate::relay_access::settles().await;
             let mut endpoint = crate::phone_endpoint::wait_for_ready_with_relay(STEP_DEADLINE)
                 .await
                 .unwrap_or_else(|_| crate::phone_endpoint::host_endpoint_status());
@@ -1351,7 +1346,6 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
             .context("joining host_iroh_enable")??;
 
             crate::phones::configure(core);
-            crate::relay_access::settles().await;
             let mut endpoint = crate::phone_endpoint::wait_for_ready(STEP_DEADLINE)
                 .await
                 .unwrap_or_else(|_| crate::phone_endpoint::host_endpoint_status());

@@ -37,6 +37,10 @@ portMapping = false    # off by default; set true to ask the router to forward t
   otherwise to `none`. The daemon publishes only its relay URL there, never
   its IP addresses. A phone uses lookup only to find which relay the
   computer is on now.
+  Without lookup, a phone that is away while the relays change finds the
+  computer again only on the same network. That goes for a change in
+  Settings, and for an update or a rollback to a build that offers other
+  relays.
 - **Listen.** `all` listens on every interface. A list of addresses, such
   as the machine's Tailscale address, keeps the UDP port off every other
   network. Relays work whatever this says.
@@ -90,7 +94,8 @@ Turning phones off closes every phone's connection with 4004, ends any
 pairing waiting for Allow, and closes every open code. Pairings stay.
 
 Headless: `river-pilot-daemon phones enable [--relays …] [--lookup …] [--listen …]
-[--port …]`, and `river-pilot-daemon phones disable`.
+[--port …]`, and `river-pilot-daemon phones disable`. `--relays` takes `public`,
+`none`, `hosted` (the build's own, if it has any) or addresses.
 
 ## The connection key
 

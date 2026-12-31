@@ -107,25 +107,17 @@ export const isHosted = (url: string, hosted: Hosted) =>
   !!hosted?.relays.some((relay) => sameUrl(relay, url));
 
 /** Whether `relays` are River Pilot's, or a list of the user's own with any of them in it. */
-export const anyHosted = (relays: Relays, hosted: Hosted) =>
+const anyHosted = (relays: Relays, hosted: Hosted) =>
   relays === 'hosted' || (Array.isArray(relays) && relays.some((url) => isHosted(url, hosted)));
-
-const WITHOUT: Record<NonNullable<HostedRelays['without']>, string> = {
-  devices: 'it has more phones and linked computers than River Pilot’s relays allow (20).',
-  team: 'team sharing is on, and teammates can’t connect through River Pilot’s relays yet.',
-  down: 'River Pilot’s relays stopped answering. It tries them again after the next River Pilot update or a restart of this computer.',
-  unregistered: 'it hasn’t been able to register with River Pilot’s relays yet. It keeps trying.',
-};
 
 /** What this computer uses for now instead of River Pilot's relays, and why, if it does. */
 export function withoutHosted(relays: Relays, hosted: Hosted) {
   // A newer daemon may have a reason this window does not know.
-  const why = hosted?.without && WITHOUT[hosted.without];
-  if (!why || !anyHosted(relays, hosted)) return undefined;
+  if (hosted?.without !== 'down' || !anyHosted(relays, hosted)) return undefined;
   const listed = Array.isArray(relays) ? relays : [];
   const own = listed.filter((url) => !isHosted(url, hosted)).map(relayHost);
   const used = own.length ? new Intl.ListFormat('en').format(own) : 'the public relays';
-  return `This computer uses ${used} for now, because ${why}`;
+  return `This computer uses ${used} for now, because River Pilot’s relays stopped answering. It tries them again after the next River Pilot update or a restart of this computer.`;
 }
 
 /**

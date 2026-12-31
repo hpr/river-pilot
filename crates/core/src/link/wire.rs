@@ -662,6 +662,11 @@ pub const PEER_ARTIFACT_SHARES: &str = "peer_artifact_shares";
 /// (`share_preview`) and update a link in place (`share_update`). Withheld from shared-daemon links.
 pub const PEER_SHARE_PREVIEW: &str = "peer_share_preview";
 
+/// A daemon capability: supports public (`anyone_with_link`) artifact sharing
+/// lifecycle (`submitted_pending`, `share_refresh`, byte-bound confirmation).
+/// Withheld from shared-daemon links.
+pub const PUBLIC_ARTIFACT_SHARES: &str = "public_artifact_shares";
+
 /// A daemon capability: supports core team sharing (`crate::team_sharing`).
 /// Withheld from `shared-daemon.toml` links and clients; older peers without
 /// it are unaffected.
@@ -683,7 +688,7 @@ pub const TEAM_SHARING_PEERS: &str = "team_sharing_peers";
 
 /// Capabilities that require a mutual `Actor::Peer` session and are withheld
 /// from one-way shared-daemon client links.
-pub const PEER_ONLY_CAPABILITIES: [&str; 14] = [
+pub const PEER_ONLY_CAPABILITIES: [&str; 15] = [
     ATTACHMENT_SLICE,
     HOST_RUN,
     ROOT_WARP_MOVES,
@@ -694,6 +699,7 @@ pub const PEER_ONLY_CAPABILITIES: [&str; 14] = [
     PHONE_PAIR_REISSUE,
     PEER_ARTIFACT_SHARES,
     PEER_SHARE_PREVIEW,
+    PUBLIC_ARTIFACT_SHARES,
     TEAM_SHARING,
     TEAM_SHARING_HUMAN_APPROVAL,
     TEAM_SHARING_MANAGEMENT,

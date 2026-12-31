@@ -1181,8 +1181,6 @@ pub(crate) struct MockServer {
     pub(crate) base_url: String,
     requests: Arc<Mutex<Vec<RecordedReq>>>,
     handler: Arc<Mutex<MockHandler>>,
-    /// The first request that it answers now. Those before it wait.
-    pub(crate) answers_from: tokio::sync::watch::Sender<usize>,
     responded: Arc<Notify>,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -1196,8 +1194,6 @@ impl MockServer {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let handler: Arc<Mutex<MockHandler>> = Arc::new(Mutex::new(Arc::new(handler)));
         let responded = Arc::new(Notify::new());
-        let answers_from = tokio::sync::watch::Sender::new(0);
-        let answers_bg = answers_from.clone();
         let reqs_bg = requests.clone();
         let handler_bg = handler.clone();
         let responded_bg = responded.clone();
@@ -1205,20 +1201,12 @@ impl MockServer {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let reqs = reqs_bg.clone();
                 let h = handler_bg.clone();
-                let mut answers = answers_bg.subscribe();
                 let done = responded_bg.clone();
                 tokio::spawn(async move {
                     if let Some(req) = read_http_request(&mut stream).await {
-                        let this = {
-                            let mut reqs = reqs.lock();
-                            reqs.push(req.clone());
-                            reqs.len() - 1
-                        };
+                        reqs.lock().push(req.clone());
                         let f = h.lock().clone();
                         let resp = f(&req);
-                        if answers.wait_for(|from| this >= *from).await.is_err() {
-                            return;
-                        }
                         let _ = write_http_response(&mut stream, &resp).await;
                         let _ = stream.shutdown().await;
                         drop(stream);
@@ -1231,7 +1219,6 @@ impl MockServer {
             base_url: format!("http://127.0.0.1:{port}"),
             requests,
             handler,
-            answers_from,
             responded,
             handle,
         }
@@ -1353,6 +1340,7 @@ fn sample_upload(share_id: &str, remote_id: Option<&str>, bytes: &[u8]) -> Share
         images: vec![],
         image_slots: vec![],
         had_images: false,
+        expected_account_binding: None,
     }
 }
 

@@ -675,8 +675,6 @@ jobs:
           # The Mixpanel project usage analytics report to; unset, the build reports nothing
           # (docs/privacy.md).
           RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
-          RIVER_PILOT_HOSTED_IROH_RELAYS: ${{ vars.RIVER_PILOT_HOSTED_IROH_RELAYS }}
-          RIVER_PILOT_HOSTED_IROH_LOOKUP: ${{ vars.RIVER_PILOT_HOSTED_IROH_LOOKUP }}
         run: |
           version=$(python3 scripts/build-metadata.py --channel "$RIVER_PILOT_CHANNEL" | jq -er .version)
           pnpm=(npx --yes "$(node -p 'require("./apps/desktop/package.json").packageManager')")
@@ -1026,8 +1024,6 @@ jobs:
           # The Mixpanel project usage analytics report to; unset, the build reports nothing
           # (docs/privacy.md).
           RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
-          RIVER_PILOT_HOSTED_IROH_RELAYS: ${{ vars.RIVER_PILOT_HOSTED_IROH_RELAYS }}
-          RIVER_PILOT_HOSTED_IROH_LOOKUP: ${{ vars.RIVER_PILOT_HOSTED_IROH_LOOKUP }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -1204,8 +1200,6 @@ jobs:
           # The Mixpanel project usage analytics report to; unset, the build reports nothing
           # (docs/privacy.md).
           RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
-          RIVER_PILOT_HOSTED_IROH_RELAYS: ${{ vars.RIVER_PILOT_HOSTED_IROH_RELAYS }}
-          RIVER_PILOT_HOSTED_IROH_LOOKUP: ${{ vars.RIVER_PILOT_HOSTED_IROH_LOOKUP }}
         run: |
           scripts/build-macos-app.sh "$RUNNER_TEMP/river-pilot-build"
           if [ "$AUTO_RELEASE" = true ]; then

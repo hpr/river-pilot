@@ -102,7 +102,8 @@ enum PhonesCommand {
     /// Lets phones connect. Without options, with the settings chosen
     /// before; a fresh install uses n0.computer's public relays.
     Enable {
-        /// `public`, `none`, or relay URLs separated by commas.
+        /// `public`, `none`, `hosted` for River Pilot's own relays if this
+        /// build has any, or relay URLs separated by commas.
         #[arg(long)]
         relays: Option<String>,
         /// `public`, `none`, or a pkarr URL.
@@ -566,7 +567,7 @@ pub fn phones(dirs: &Dirs, args: PhonesArgs) -> Result<()> {
             let mut connections = json!({"phones": true});
             let chose_relays = relays.is_some();
             if let Some(relays) = relays {
-                connections["relays"] = list_or_word(&relays, &["public", "none"]);
+                connections["relays"] = list_or_word(&relays, &["public", "none", "hosted"]);
             }
             if let Some(lookup) = lookup {
                 connections["lookup"] = json!(lookup.trim());
@@ -842,26 +843,29 @@ pub(crate) fn describe(status: &Value) -> String {
                 endpoint["port"]
             ));
             let hosted = &status["hosted"];
-            let relays = match &connections["relays"] {
-                _ if hosted["chosen"] == true && hosted["without"].is_null() => {
-                    "River Pilot's relays".to_owned()
-                }
-                _ if hosted["chosen"] == true => {
-                    "n0.computer's public relays, for now. River Pilot's relays are chosen; Settings → Phones says why they are not used".to_owned()
-                }
-                Value::String(word) if word == "public" => "n0.computer's public relays".to_owned(),
-                Value::String(word) if word == "none" => {
+            let down = hosted["without"] == "down";
+            let is_hosted = |url: &&Value| {
+                let relays = hosted["relays"].as_array();
+                relays.is_some_and(|relays| relays.contains(url))
+            };
+            let named: Vec<_> = (connections["relays"].as_array().into_iter().flatten())
+                .filter(|url| !(down && is_hosted(url)))
+                .filter_map(Value::as_str)
+                .collect();
+            let relays = match named.join(", ") {
+                _ if hosted["chosen"] == true && !down => "River Pilot's relays".to_owned(),
+                _ if connections["relays"] == "none" => {
                     "none: phones reach it directly only (same network or VPN)".to_owned()
                 }
-                Value::Array(urls) => urls
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                _ => "n0.computer's public relays".to_owned(),
+                named if named.is_empty() => "n0.computer's public relays".to_owned(),
+                named => named,
+            };
+            let why = match down {
+                true => " for now, because River Pilot's relays stopped answering. This computer tries them again after the next River Pilot update or a restart of this computer",
+                false => "",
             };
             out.push_str(&format!(
-                "Relays: {relays}. Relays see addresses and timing, never content.\n"
+                "Relays: {relays}{why}. Relays see addresses and timing, never content.\n"
             ));
             match endpoint["homeRelay"].as_str() {
                 Some(relay) => out.push_str(&format!("Connected to relay {relay}.\n")),

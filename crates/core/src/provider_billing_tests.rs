@@ -312,6 +312,7 @@ pub(crate) fn billing_preset(origin: &str) -> Preset {
             min_client_version_header: String::new(),
         }),
         team: None,
+        public_shares: None,
         chat_cache_key: false,
         open_router: false,
         repeatable_header: None,

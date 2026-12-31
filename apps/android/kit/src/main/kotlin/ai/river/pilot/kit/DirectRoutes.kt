@@ -20,7 +20,10 @@ sealed interface Lookup {
 
     data object None : Lookup
 
-    data class Custom(val url: String) : Lookup
+    data class Custom(val url: String) : Lookup {
+        /** Names no address: one typed by hand can hold a password. */
+        override fun toString(): String = "Custom"
+    }
 
     /** As a pairing saves it: `public`, `none`, or the server's URL. */
     val saved: String
@@ -56,8 +59,7 @@ sealed interface RiverPilotAddress {
     /**
      * A River Pilot's Iroh endpoint, as river-pilot-mobile-ffi's `DaemonAddress` names it: its
      * endpoint id, the relays and lookup it uses, and the addresses (`ip:port`) to try directly.
-     * None of it is secret, but for a relay's path in a pairing link: that can be a pass, which
-     * lets one new phone through the relay. The endpoint id is verified in the handshake.
+     * None of it is secret; the endpoint id is verified in the handshake.
      */
     data class Iroh(
         val endpointId: String,
@@ -73,7 +75,7 @@ sealed interface RiverPilotAddress {
                 put("addrs", buildJsonArray { addrs.forEach { add(JsonPrimitive(it)) } })
             }
 
-        /** Only counts the relays, so logging an address never gives a pass away. */
+        /** Only counts the relays, for the same reason as [Lookup.Custom]. */
         override fun toString(): String =
             "Iroh(endpointId=$endpointId, relays=${relays.size}, lookup=$lookup, addrs=$addrs)"
 

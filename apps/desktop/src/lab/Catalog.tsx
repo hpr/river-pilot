@@ -94,8 +94,7 @@ export const groups: Record<string, SceneName[]> = {
   Phones: [
     'phones',
     'phones-hosted',
-    'phones-hosted-full',
-    'phones-direct-only',
+    'phones-hosted-down',
     'phones-new-code',
     'phones-button',
     'phones-button-off',

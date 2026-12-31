@@ -40,6 +40,8 @@ pub mod app;
 mod approval_grant_tests;
 pub mod artifact_shares;
 #[cfg(test)]
+mod artifact_shares_public_core_tests;
+#[cfg(test)]
 mod artifact_shares_tests;
 #[cfg(test)]
 mod background_replies_tests;
@@ -219,6 +221,9 @@ mod staff_tests;
 // Network namespaces are Linux's.
 #[cfg(test)]
 mod form_tests;
+pub(crate) mod hosted_relays;
+#[cfg(test)]
+mod hosted_relays_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod netns_tests;
 mod next_message;
@@ -337,9 +342,6 @@ pub mod records;
 #[cfg(test)]
 mod records_tests;
 pub mod redact;
-pub(crate) mod relay_access;
-#[cfg(test)]
-mod relay_access_tests;
 pub mod remote_control;
 #[cfg(test)]
 mod remote_control_tests;

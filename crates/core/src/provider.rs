@@ -763,6 +763,11 @@ pub struct Preset {
     /// (`crate::team_sharing`). Explicit opt-in via `team-sharing.toml`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<PresetTeam>,
+    /// Hosted public (`anyone_with_link`) artifact sharing endpoints exposed by
+    /// a sign-in preset's service. Hidden and refused fail-closed until
+    /// `capabilities_url` advertises public sharing enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_shares: Option<PresetPublicShares>,
     /// Its providers send `prompt_cache_key` on Chat Completions
     /// (`Dialect::chat_cache_key`), for a service that keeps a conversation
     /// on the replica holding its prompt cache by that field. Here rather
@@ -951,6 +956,25 @@ pub struct PresetTeam {
 impl PresetTeam {
     pub fn normalized_base_url(&self) -> &str {
         self.base_url.trim_end_matches('/')
+    }
+}
+
+/// Hosted public (`anyone_with_link`) artifact sharing endpoints exposed by a
+/// sign-in preset's service.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PresetPublicShares {
+    pub capabilities_url: String,
+    pub base_url: String,
+    pub public_view_origin: String,
+}
+
+impl Preset {
+    /// Reserved public-share provider ID (`"<id>-public"`) when this preset
+    /// declares OAuth sign-in and `[publicShares]`.
+    pub fn public_share_provider_id(&self) -> Option<String> {
+        (self.oauth.is_some() && self.public_shares.is_some())
+            .then(|| format!("{}-public", self.id))
     }
 }
 
@@ -1312,6 +1336,43 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
         );
         validate_https_urls(file, &[("team.baseUrl", team.base_url.as_str(), true)])?;
     }
+    if let Some(ps) = &preset.public_shares {
+        ensure!(
+            preset.connect == Connect::SignIn && preset.oauth.is_some(),
+            "presets/{file}.toml: only an [oauth] sign-in preset exposes public artifact sharing"
+        );
+        validate_https_urls(
+            file,
+            &[
+                ("publicShares.capabilitiesUrl", &ps.capabilities_url, true),
+                ("publicShares.baseUrl", &ps.base_url, true),
+                (
+                    "publicShares.publicViewOrigin",
+                    &ps.public_view_origin,
+                    true,
+                ),
+            ],
+        )?;
+        for (field, raw) in [
+            ("publicShares.capabilitiesUrl", &ps.capabilities_url),
+            ("publicShares.baseUrl", &ps.base_url),
+        ] {
+            let u = reqwest::Url::parse(raw)?;
+            ensure!(
+                u.username().is_empty()
+                    && u.password().is_none()
+                    && u.query().is_none()
+                    && u.fragment().is_none(),
+                "presets/{file}.toml: {field} must not include credentials, query, or fragment"
+            );
+        }
+        ensure!(
+            valid_http_origin(&ps.public_view_origin)
+                && same_origin(&ps.capabilities_url, &ps.base_url)
+                && !same_origin(&ps.public_view_origin, &ps.base_url),
+            "presets/{file}.toml: invalid publicShares origins"
+        );
+    }
     for provider in &mut preset.providers {
         provider.preset = preset.id.clone();
     }
@@ -1394,6 +1455,14 @@ pub(crate) fn is_preset_service_url(url: &str) -> bool {
                 .billing
                 .as_ref()
                 .map(|billing| billing.account_url.as_str()),
+            preset
+                .public_shares
+                .as_ref()
+                .map(|public_shares| public_shares.base_url.as_str()),
+            preset
+                .public_shares
+                .as_ref()
+                .map(|public_shares| public_shares.capabilities_url.as_str()),
         ]
         .into_iter()
         .flatten()

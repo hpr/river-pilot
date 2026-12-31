@@ -303,8 +303,7 @@ test('the phones scenes answer everything Settings → Phones reads', async () =
     'phones-moving',
     'phones-move-now',
     'phones-hosted',
-    'phones-hosted-full',
-    'phones-direct-only',
+    'phones-hosted-down',
     'phones-new-code',
   ] as const) {
     const report = installHost(scenes[name]);
@@ -323,7 +322,7 @@ test('the phones scenes answer everything Settings → Phones reads', async () =
       );
     } else {
       expect(config.connections, name).toMatchObject({ phones: true, relays: 'public' });
-      const chosen = /hosted|direct|new-code/.test(name);
+      const chosen = /hosted|new-code/.test(name);
       expect(!!(config as { hostedRelays?: unknown }).hostedRelays, name).toBe(chosen);
     }
     expect([...report.unanswered], name).toEqual([]);

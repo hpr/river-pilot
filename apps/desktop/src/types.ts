@@ -2007,7 +2007,7 @@ export interface HostedRelays {
   /** Whether they are chosen, for the `connections` that come with it. */
   chosen: boolean;
   /** Why this computer is not using them though its settings ask for them. */
-  without: 'team' | 'devices' | 'down' | 'unregistered' | null;
+  without: 'down' | null;
 }
 
 /** What Settings → Phones shows, as `phones` and `river-pilot-phones` report it. */
@@ -2066,10 +2066,8 @@ export interface PhonePairing {
   text: string;
   /** Unix milliseconds. */
   expiresAt: number;
-  /** The one relay the link names, if it is just one. Absent, as `directOnly`, from an older daemon. */
+  /** The first relay the link names, if any. Absent from an older daemon. */
   relay?: string | null;
-  /** No relay lets a new phone in with it. */
-  directOnly?: boolean;
 }
 
 /** A phone that presented a code and waits for Allow, as one attempt. */
@@ -2093,8 +2091,8 @@ export type PhoneOfferState =
   /**
    * `remaining`: whole seconds left by the daemon's clock, rounded up, 0
    * once expired: what the countdown shows. A daemon from before Iroh sends
-   * none. `relay`: the one this computer is on now, in a build that offers
-   * hosted relays.
+   * none. `relay`: the first this computer uses now, if any. Absent from an
+   * older daemon.
    */
   | { state: 'open'; expiresAt: number; remaining?: number; relay?: string | null }
   | { state: 'pairing' }

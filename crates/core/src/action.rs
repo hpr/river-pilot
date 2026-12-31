@@ -955,6 +955,59 @@ fn warp_home(core: &Core, threads: &[String]) -> Result<Option<String>> {
         },
     }
 }
+/// The address of a relay or a lookup can hold a password, also in a change that
+/// is refused. The log says that it changed, and of the connection settings keeps
+/// only switches and numbers.
+fn leave_addresses_out(patch: &mut Value) {
+    let Some(connections) = patch.get_mut("connections") else {
+        return;
+    };
+    let hide = |value: &mut Value| {
+        if !(value.is_null() || value.is_boolean() || value.is_number()) {
+            *value = "changed".into();
+        }
+    };
+    match connections {
+        Value::Object(settings) => settings.values_mut().for_each(hide),
+        other => hide(other),
+    }
+}
+
+/// Does the same, as the store opens, to what an earlier version logged. Someone
+/// may go back to one at any time, so it starts from where it last got to.
+pub(crate) fn clean_logged_addresses(conn: &rusqlite::Connection) -> Result<()> {
+    const PLACE: &str = "SELECT (SELECT coalesce(max(seq),0) FROM events),
+        (SELECT through FROM maintenance WHERE task='addresses_out')";
+    let (newest, through): (i64, Option<i64>) =
+        conn.query_row(PLACE, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    if through == Some(newest) {
+        return Ok(());
+    }
+    let logged: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT seq,body FROM events INDEXED BY events_kind_thread
+                WHERE json_extract(body,'$.kind')='action' AND thread_id IS NULL AND seq>?1
+                AND json_type(body,'$.action.patch.connections') IS NOT NULL",
+        )?
+        .query_map([through.unwrap_or(0)], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (seq, body) in logged {
+        let Ok(mut event) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        leave_addresses_out(&mut event["action"]["patch"]);
+        let clean = event.to_string();
+        if clean != body {
+            conn.execute("UPDATE events SET body=?2 WHERE seq=?1", (seq, clean))?;
+        }
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO maintenance(task,through,done) VALUES('addresses_out',?1,1)",
+        [newest],
+    )?;
+    Ok(())
+}
+
 pub fn dispatch(core: &Core, actor: Actor, action: Action) -> impl Future<Output = Result<Value>> {
     dispatch_with_receipt(core, actor, action, None)
 }
@@ -1009,6 +1062,7 @@ pub(crate) async fn dispatch_with_receipt(
             && let Some(patch) = logged.get_mut("patch")
         {
             crate::config::redact(patch);
+            leave_addresses_out(patch);
         }
         let record = json!({"kind":"action","actor":actor,"action":logged});
         store.record(action.thread_id(), &record)?;
@@ -2203,6 +2257,9 @@ pub(crate) async fn dispatch_with_receipt(
             let ok = crate::team_sharing::allow_human_in(core, None, &actor);
             if allow && crate::team_sharing::is_human_only_approval_id(&request) && !ok {
                 bail!("Only the human user can approve team sharing widening");
+            }
+            if allow && state.agent.is_human_only_approval(&request) && !ok {
+                bail!("Only the human user can approve publishing a public link");
             }
             if for_thread && allow {
                 if !matches!(actor, Actor::User | Actor::Peer(_)) {

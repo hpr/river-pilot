@@ -33,9 +33,9 @@ interface Session {
   id: number;
   offer?: string;
   /** The link and QR code: the password itself. Dropped once a phone presents it, its time is up, or it ends. */
-  secret?: Pick<PhonePairing, 'link' | 'svg' | 'relay' | 'directOnly'>;
-  /** This computer has left the one relay the link names. */
-  moved?: boolean;
+  secret?: Pick<PhonePairing, 'link' | 'svg' | 'relay'>;
+  /** The first relay this computer uses now, if any, as the latest answer said. */
+  relay?: string | null;
   /** Seconds the code has left, by the daemon's clock, as its latest answer said. */
   remaining?: number;
   /** The daemon said the code's time is up; its next answer says how it ended. */
@@ -169,13 +169,12 @@ export function PairPhone({
     switch (next.state) {
       case 'open': {
         const up = next.remaining !== undefined && next.remaining <= 0;
-        const { relay } = next;
         setSession((shown) =>
           shown?.id === id && !shown.outcome
             ? {
                 ...shown,
                 remaining: next.remaining,
-                moved: !!shown.secret?.relay && !(relay && sameUrl(relay, shown.secret.relay)),
+                relay: next.relay,
                 // Its time is up: off the screen now, before the daemon says so.
                 ...(up ? { secret: undefined, up: true, copy: undefined } : {}),
               }
@@ -287,10 +286,10 @@ export function PairPhone({
     )
       heading.current?.focus();
   }, [phase, fallback]);
-  // New code goes away once the computer is back on the code's relay.
+  // New code goes away once the computer is back on the code's relay, or uses none.
   useLayoutEffect(() => {
     if (document.activeElement === document.body) heading.current?.focus({ preventScroll: true });
-  }, [session?.moved]);
+  }, [session?.relay]);
 
   /** Whether the session still wants its code: not closed, replaced or left. */
   const wanted = (id: number) => current.current?.id === id && !current.current.left;
@@ -745,13 +744,14 @@ function PairingBody({
         </div>
       </div>
     );
-  const left = session.remaining;
+  const { relay, remaining: left } = session;
+  const changed = !!secret.relay && !!relay && !sameUrl(relay, secret.relay);
   // Empty until the daemon's first answer: a screen reader reads out only what is new in it.
-  const note =
-    left !== undefined &&
-    (secret.directOnly
-      ? 'This code works only if your phone is on the same network or VPN as this computer. To pair from elsewhere, try a new code.'
-      : session.moved && 'This code may no longer work from other networks. Make a new code.');
+  const note = changed
+    ? 'This computer’s relays changed, so this code may work only on the same network or VPN. Make a new code.'
+    : secret.relay &&
+      relay === null &&
+      'This computer no longer uses a relay, so phones can pair only on the same network or VPN.';
   return (
     <>
       <PhonePairingQrCard svg={secret.svg} expanded={expanded} onToggleExpand={onToggleExpand} />
@@ -787,7 +787,7 @@ function PairingBody({
         </button>
       </div>
       <div className="phone-pairing-actions">
-        {note && (
+        {changed && (
           <button type="button" onClick={onNew}>
             New code
           </button>

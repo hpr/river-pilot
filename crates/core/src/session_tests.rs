@@ -2816,6 +2816,76 @@ async fn a_malformed_or_retired_config_change_records_no_token() -> Result<()> {
     Ok(())
 }
 
+/// The address of a relay can hold a password, and one that does is refused.
+#[tokio::test]
+async fn a_recorded_config_change_carries_no_address() -> Result<()> {
+    let (_root, core) = core()?;
+    let secret = "https://user:hunter2@relay.example/";
+    let patches = [
+        json!({"connections": {"relays": [secret], "lookup": secret, "port": 4000, "phones": null}}),
+        json!({"connections": {"relay": secret}}),
+        json!({"connections": secret}),
+    ];
+    for patch in patches.clone() {
+        let action = crate::action::Action::SetConfig { patch };
+        let result = crate::action::dispatch(&core, Actor::User, action).await;
+        assert!(result.is_err());
+    }
+    let logged = |store: &crate::store::Store| -> Result<Vec<Value>> {
+        let events =
+            "SELECT body FROM events WHERE json_extract(body,'$.action.action')='set_config'";
+        let events = crate::store::rows(&store.conn, events, [])?;
+        Ok(events
+            .iter()
+            .map(|event| event["action"]["patch"].clone())
+            .collect())
+    };
+    let changed = [
+        json!({"connections": {"relays": "changed", "lookup": "changed", "port": 4000, "phones": null}}),
+        json!({"connections": {"relay": "changed"}}),
+        json!({"connections": "changed"}),
+    ];
+    assert_eq!(logged(&core.state.store.lock())?, changed);
+
+    // What an earlier version logged is cleaned as the store opens, also when
+    // someone goes back to it later.
+    let kept = [
+        json!({"connections": {"phones": true}}),
+        json!({"defaultModel": secret}),
+    ];
+    let changed = [&changed[..], &kept].concat();
+    let root = tempfile::tempdir()?;
+    for times in 1..=2 {
+        let mut store = crate::store::Store::open(root.path())?;
+        for patch in patches.iter().chain(&kept) {
+            let action = json!({"action": "set_config", "patch": patch});
+            let event = json!({"kind": "action", "actor": "User", "action": action});
+            store.record(None, &event)?;
+        }
+        drop(store);
+        let logged = logged(&crate::store::Store::open(root.path())?)?;
+        let expected = std::iter::repeat_n(&changed, times).flatten();
+        assert!(logged.iter().eq(expected), "{logged:#?}");
+    }
+    // It writes nothing if nothing is new, and leaves alone what is clean.
+    let mut store = crate::store::Store::open(root.path())?;
+    let writes = |store: &crate::store::Store| -> Result<i64> {
+        let count = || (store.conn).query_row("SELECT total_changes()", [], |row| row.get(0));
+        let before: i64 = count()?;
+        crate::action::clean_logged_addresses(&store.conn)?;
+        Ok(count()? - before)
+    };
+    writes(&store)?;
+    assert_eq!(writes(&store)?, 0);
+    let action = json!({"action": "set_config", "patch": changed[0]});
+    store.record(
+        None,
+        &json!({"kind": "action", "actor": "User", "action": action}),
+    )?;
+    assert_eq!(writes(&store)?, 1, "only how far it got");
+    Ok(())
+}
+
 fn copying_fork(core: &Core, host: &str, id: &str) -> Result<crate::model::Thread> {
     let mut store = core.state.store.lock();
     let mut fork = store.new_thread(
@@ -11584,6 +11654,7 @@ async fn every_peer_callable_workflow_op_withholds_private_data() -> Result<()> 
             | "share_update"
             | "share_set_live_sync"
             | "share_revoke"
+            | "share_refresh"
             | "share_forget_removed_provider"
             | "share_byo"
             | "share_artifact"

@@ -525,11 +525,10 @@ pub(crate) fn has_probe_lease() -> bool {
 struct Wanted {
     revision: u64,
     needs: Option<EndpointNeeds>,
-    /// A change is held back. It shows as one that is being applied.
-    held: bool,
 }
 
 /// What the endpoint is to serve, if anything.
+#[cfg(test)]
 pub(crate) fn needs() -> Option<EndpointNeeds> {
     CONTROL.wanted.borrow().needs.clone()
 }
@@ -628,19 +627,6 @@ where
     (Some(requested), None)
 }
 
-/// Holds a change of settings back until the next [`want`], if an endpoint
-/// runs. Without one, no phone is connected that could miss it.
-pub(crate) fn hold(core: &Core) -> bool {
-    let slot = CONTROL.state.lock();
-    let runs = matches!(slot.state, EndpointState::Ready { .. });
-    if runs {
-        CONTROL.wanted.send_modify(|wanted| wanted.held = true);
-        drop(slot);
-        crate::phones::changed(core);
-    }
-    runs
-}
-
 fn want_with_resolver<F>(core: &Core, needs: Option<EndpointNeeds>, resolve: F)
 where
     F: Fn(
@@ -664,13 +650,11 @@ where
         let was_phones = slot.phones_serving;
         let mut was_want_phones = false;
         let mut needs_transition = false;
-        let mut was_held = false;
         let mut ssh_affected = needs.as_ref().is_some_and(EndpointNeeds::uses_ssh);
         CONTROL.wanted.send_if_modified(|current| {
             was_want_phones = current.needs.as_ref().is_some_and(|n| n.phones);
-            was_held = std::mem::take(&mut current.held);
             if current.needs == needs {
-                return was_held;
+                return false;
             }
             ssh_affected |= current.needs.as_ref().is_some_and(EndpointNeeds::uses_ssh);
             let same_runtime_endpoint = match (&current.needs, &needs) {
@@ -714,7 +698,7 @@ where
                 (want_phones || was_phones, ssh_affected)
             }
         } else {
-            (was_held, false)
+            (false, false)
         }
     };
     if phones_changed {
@@ -766,16 +750,14 @@ pub(crate) fn snapshot() -> (EndpointState, u64, u64) {
         }
         return (EndpointState::Off, wanted.revision, wanted.revision);
     }
-    let state = if wanted.held
-        || slot.revision != wanted.revision
+    let state = if slot.revision != wanted.revision
         || (!slot.phones_serving && slot.state != EndpointState::Off)
     {
         EndpointState::Starting
     } else {
         slot.state.clone()
     };
-    let wanted_revision = wanted.revision + u64::from(wanted.held);
-    (state, wanted_revision, slot.revision)
+    (state, wanted.revision, slot.revision)
 }
 
 /// [`host_endpoint_status`] as it changes.
@@ -1332,7 +1314,6 @@ pub(crate) fn ready_for_pairing() -> Option<(String, Reach)> {
     let slot = CONTROL.state.lock();
     let wanted = CONTROL.wanted.borrow();
     if slot.revision != wanted.revision
-        || wanted.held
         || !slot.phones_serving
         || !wanted.needs.as_ref().is_some_and(|n| n.phones)
     {
@@ -1351,22 +1332,9 @@ pub(crate) fn serves_on() -> Option<(String, Vec<RelayUrl>)> {
     let EndpointState::Ready { id, .. } = &slot.state else {
         return None;
     };
-    let needs = wanted.needs.as_ref().filter(|_| !wanted.held)?;
+    let needs = wanted.needs.as_ref()?;
     let settings = effective_settings(&needs.settings).ok()?;
     (slot.revision == wanted.revision).then(|| (id.clone(), settings.relays.urls()))
-}
-
-/// The relay this computer is connected to, where phones reach it.
-pub(crate) fn home_relay() -> Option<String> {
-    let EndpointState::Ready {
-        home_relay, relays, ..
-    } = snapshot().0
-    else {
-        return None;
-    };
-    home_relay.filter(|home| {
-        (relays.iter()).any(|relay| relay.url == *home && relay.state == RelayConnection::Connected)
-    })
 }
 
 /// Waits up to `wait` for the endpoint to be `Ready` and serving phones for
@@ -1919,8 +1887,8 @@ async fn save_picked_port(core: &Core, settings: &Connections, bound: u16, revis
                 if !crate::phones::phone_test_owns(&core) {
                     return false;
                 }
-                let saved = crate::relay_access::read(config);
-                saved.map(crate::relay_access::usable).as_ref() == Some(&expected)
+                let saved = crate::hosted_relays::read(config);
+                saved.map(crate::hosted_relays::usable).as_ref() == Some(&expected)
             },
         )
     })
@@ -1993,7 +1961,6 @@ async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endp
             .context("joining the connection key")??;
     let secret_key = SecretKey::from_bytes(key.bytes());
     drop(key);
-    crate::relay_access::look_again();
     #[cfg(test)]
     {
         let gate = START_GATE.lock().take();
@@ -2245,13 +2212,9 @@ async fn handle_wanted_change(
 }
 
 /// How long the endpoint can take to run with new settings, or to say why it
-/// cannot. The service hosted relays belong to answers first, after a request to
-/// it that is under way. Then phones hear of the change, and it stops and starts.
+/// cannot. Phones hear of the change first, and then it stops and starts.
 pub const SETTLES_WITHIN: Duration = Duration::from_secs(
-    2 * crate::relay_access::REQUEST_LIMIT.as_secs()
-        + crate::phone_iroh::LAST_FRAME.as_secs()
-        + crate::phone_server::DRAIN.as_secs()
-        + 5,
+    crate::phone_iroh::LAST_FRAME.as_secs() + crate::phone_server::DRAIN.as_secs() + 5,
 );
 
 /// The first wait before starting again after a start failed while
@@ -3134,74 +3097,23 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_picked_port_is_saved_with_a_build_s_own_relays() -> Result<()> {
         let _guard = crate::phones::lock_for_test().await;
-        crate::relay_access::reset_for_test();
+        crate::hosted_relays::reset_for_test();
         let root = tempfile::tempdir()?;
         let core = crate::projector_tests::core(root.path())?;
         crate::phones::own_core_for_test(&core);
         let relay = "https://us.relay.example.com/";
-        *crate::relay_access::TEST_ACCESS.lock() = Some(crate::relay_access::Access {
-            url: "https://service.example.com".into(),
-            relays: vec![relay.parse()?],
-        });
+        *crate::hosted_relays::TEST_RELAYS.lock() = Some(vec![relay.parse()?]);
         let chosen = serde_json::json!({"phones": true, "relays": "hosted", "port": 0});
         crate::config::patch(&core, serde_json::json!({"connections": chosen})).await?;
         let settings = needs().context("no endpoint is wanted")?.settings;
         assert_eq!(settings.lookup, Some(Lookup::Public));
         let revision = CONTROL.wanted.borrow().revision;
         save_picked_port(&core, &settings, 51234, revision).await;
-        crate::relay_access::reset_for_test();
+        crate::hosted_relays::reset_for_test();
         let config = core.state.config.lock();
         let saved = config.connections.clone().unwrap();
         assert_eq!((saved.port, saved.lookup), (51234, None));
         assert!(config.hosted_relays);
-        Ok(())
-    }
-
-    /// The window compares it with the relay that the code names. That can be one
-    /// of the owner's, which needs no registration.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_open_code_says_which_relay_this_computer_is_on() -> Result<()> {
-        let _guard = crate::phones::lock_for_test().await;
-        crate::relay_access::reset_for_test();
-        let root = tempfile::tempdir()?;
-        let core = crate::projector_tests::core(root.path())?;
-        crate::phones::own_core_for_test(&core);
-        let (hosted, own) = (
-            "https://us.relay.example.com/",
-            "https://relay.example.org/",
-        );
-        *crate::relay_access::TEST_ACCESS.lock() = Some(crate::relay_access::Access {
-            url: "https://service.example.com".into(),
-            relays: vec![hosted.parse()?],
-        });
-        let chosen = serde_json::json!({"phones": true, "relays": [hosted, own]});
-        crate::config::patch(&core, serde_json::json!({"connections": chosen})).await?;
-        let connected = RelayState {
-            url: own.into(),
-            state: RelayConnection::Connected,
-            error: None,
-        };
-        let ready = EndpointState::Ready {
-            id: "id".into(),
-            port: 4000,
-            home_relay: Some(own.into()),
-            addrs: Vec::new(),
-            missing: Vec::new(),
-            relays: vec![connected],
-            network: None,
-        };
-        let revision = CONTROL.wanted.borrow().revision;
-        let (none, team) = (Vec::new(), &mut Vec::new());
-        publish_ready(
-            &core, revision, true, false, false, "id", none, ready, &mut None, team,
-        );
-        assert!(!crate::relay_access::registered());
-        let code = serde_json::json!({"offer": crate::phones::offers().open()?.id});
-        let state = || crate::phones::backend(&core, "phone_pair_state", &code);
-        let says = state().await?["relay"].clone();
-        crate::relay_access::reset_for_test();
-        assert_eq!(says, own);
-        assert!(state().await?.get("relay").is_none(), "this build has none");
         Ok(())
     }
 

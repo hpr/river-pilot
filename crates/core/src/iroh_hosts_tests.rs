@@ -3385,3 +3385,23 @@ async fn a_native_grant_does_not_survive_a_disallow_and_allow_by_an_older_build(
     client.shut(Close::restarting()).await;
     Ok(())
 }
+
+/// The address of a relay can hold a password or a token.
+#[test]
+fn an_error_never_quotes_the_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("iroh-hosts.toml");
+    for text in [
+        "[[dial]]\nrelays = [\"https://relay.example/x?token=hunter2\"\n",
+        "dial = \"https://relay.example/x?token=hunter2\"\n",
+    ] {
+        fs_err::write(&path, text)?;
+        let error = format!("{:#}", IrohHosts::load_from(&path).unwrap_err());
+        assert!(error.contains("iroh-hosts.toml"), "{error}");
+        assert!(
+            !error.contains("token") && !error.contains("hunter2"),
+            "{error}"
+        );
+    }
+    Ok(())
+}

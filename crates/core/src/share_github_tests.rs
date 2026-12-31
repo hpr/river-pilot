@@ -755,6 +755,7 @@ async fn github_gist_audience_honesty_approval_payload_binary_refusal_and_privat
                 images: vec![],
                 image_slots: vec![],
                 had_images: false,
+                expected_account_binding: None,
             },
         )
         .await

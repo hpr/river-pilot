@@ -36,9 +36,7 @@ impl TeamSharingConfig {
     pub fn load(config_path: &Path) -> Result<Self> {
         let path = Self::path(config_path);
         match fs_err::read_to_string(&path) {
-            Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
-            }
+            Ok(text) => crate::config::from_toml(&text, &path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }

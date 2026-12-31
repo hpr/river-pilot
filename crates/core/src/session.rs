@@ -874,6 +874,9 @@ impl Request {
             Request::Workflow { operation, .. } if operation == "share_preview" => {
                 Some(crate::link::PEER_SHARE_PREVIEW)
             }
+            Request::Workflow { operation, .. } if operation == "share_refresh" => {
+                Some(crate::link::PUBLIC_ARTIFACT_SHARES)
+            }
             Request::Workflow {
                 operation,
                 input: Some(input),
@@ -3856,6 +3859,16 @@ async fn run_in_session(
             .context("Joining the items catch-up")?
         }
         Request::Act { action } => {
+            if shared_client
+                && let Action::Approve {
+                    allow: true,
+                    ref request,
+                    ..
+                } = action
+                && core.state.agent.is_human_only_approval(request)
+            {
+                bail!("Only the local user can approve publishing a public link");
+            }
             let flag_seq_before = crate::store::current_flag_enable_seq();
             let tracked_ids = precheck_peer_act(core, &actor, &policy, &action)?;
             let mut reply = Box::pin(dispatch(core, actor.clone(), action)).await?;
@@ -4051,7 +4064,10 @@ async fn run_in_session(
                         {
                             policy.require_thread_flags(&actor, &owner_thread.flags)?;
                         }
-                    } else if matches!(operation.as_str(), "share_revoke" | "share_update") {
+                    } else if matches!(
+                        operation.as_str(),
+                        "share_revoke" | "share_update" | "share_refresh"
+                    ) {
                         let reader = core.state.reader.lock();
                         if let Ok(Some(share)) =
                             crate::artifact_shares::get_share(&reader, id_arg.trim())
