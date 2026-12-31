@@ -25,16 +25,18 @@ use reqwest::{
 use river_pilot_harness::{SessionAuth, SessionCredentials, tools::BoxFuture};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
     app::Core,
     artifact_shares::{
-        DynamicPublishPolicy, MAX_SHARE_BYTES, PreUploadError, PublicShareQuotas,
+        DynamicPublishPolicy, MAX_SHARE_BYTES, PUBLIC_LINK_BAD_TYPE, PUBLIC_LINK_EXISTS,
+        PUBLIC_LINK_FIXED, PUBLIC_LINKS_OFF, PreUploadError, PublicShareQuotas, REVIEW_AGAIN,
         ShareAudienceKind, ShareCapabilities, ShareError, ShareModerationState, ShareProvider,
         ShareProviderStatus, SharePublishOutcome, ShareRemoteResult, ShareRemoteStatus,
         ShareRevoke, ShareTargetKind, ShareUpload, Shares, mutate_provider_state,
-        normalize_base_mime,
+        normalize_base_mime, too_large_to_share,
     },
     oauth::Session,
     provider::{Preset, valid_http_origin},
@@ -44,12 +46,18 @@ use crate::{
 
 const PRODUCER: &str = "river_pilot";
 const PUBLIC_LABEL: &str = "Anyone with the link";
-const UNAVAILABLE: &str = "Public sharing is currently unavailable.";
-const UNCERTAIN_STATUS: &str = "We can't confirm the link's status. It may still be accessible.";
-const STATIC_MSG: &str =
-    "Public links are static snapshots; revoke the existing link before publishing a new version.";
+const UNCERTAIN_STATUS: &str = "Couldn’t check this link. It may be live.";
+const UNREACHABLE: &str =
+    "Couldn’t reach the sharing service. Check your connection and try again.";
+/// The core revokes whatever an upload may have left (see [`PreUploadError`]).
+const UNCERTAIN_UPLOAD: &str =
+    "Couldn’t confirm that the link was created. You can try again once it’s revoked.";
+const SIGN_IN: &str = "Sign in to create or manage public links.";
+const ACCOUNT_CHANGED: &str = "Your account changed. Try again.";
+const OTHER_ACCOUNT: &str = "Sign in with the account that created this link.";
+const REVOKED_EARLY: &str = "This link was revoked before the upload finished.";
 const MISSING_LEDGER: &str =
-    "Public share owner record is missing locally; refusing unverified revocation.";
+    "This computer has no record of who created this link, so it can’t check or revoke it.";
 
 /// Generic configuration describing one preset's public artifact sharing service.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,7 +76,7 @@ impl PublicShareConfig {
         let p = preset.public_shares.as_ref()?;
         Some(Self {
             provider_id: preset.public_share_provider_id()?,
-            label: format!("{} \u{00b7} Public Link", preset.name),
+            label: format!("{} \u{00b7} Public link", preset.name),
             account: preset.sign_in.clone(),
             account_label: preset.name.clone(),
             capabilities_url: p.capabilities_url.clone(),
@@ -203,7 +211,11 @@ impl ShareProvider for PublicShareProvider {
         }
     }
     fn revoke_note(&self) -> Option<&str> {
-        Some("Revoking removes the public link. Copies someone already saved cannot be recalled.")
+        // The same words as before there is a link (`PublicLinkFacts` in the desktop app).
+        Some(
+            "Revoking turns the link off. The hosted copy is deleted too, unless it must be kept for \
+             safety or legal reasons. Copies people saved aren’t affected.",
+        )
     }
     fn status<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
         Box::pin(async move {
@@ -243,7 +255,9 @@ impl ShareProvider for PublicShareProvider {
         Box::pin(async move {
             match publish_flow(self, core, req).await? {
                 SharePublishOutcome::Published { result, .. } => Ok(result),
-                SharePublishOutcome::PendingModeration { .. } => bail!("Public share is scanning."),
+                SharePublishOutcome::PendingModeration { .. } => {
+                    bail!("This link is still being checked.")
+                }
             }
         })
     }
@@ -259,7 +273,7 @@ impl ShareProvider for PublicShareProvider {
         _: &'a Core,
         _: ShareUpload,
     ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
-        Box::pin(async { pre_upload(STATIC_MSG) })
+        Box::pin(async { pre_upload(PUBLIC_LINK_FIXED) })
     }
     fn refresh_status<'a>(
         &'a self,
@@ -283,21 +297,18 @@ async fn bind_client<'a>(
         .state
         .sign_ins
         .get(&p.config.account)
-        .context("Sign in before sharing")?;
-    ensure!(Account::ready(&session), "Sign in before sharing");
+        .map_err(|error| in_words(error, SIGN_IN))?;
+    ensure!(Account::ready(&session), SIGN_IN);
     let epoch = session.epoch();
     if let Some(exp) = expected {
-        ensure!(
-            format!("{}:{epoch}", p.config.account) == exp,
-            "The item or sharing settings changed. Review again."
-        );
+        ensure!(format!("{}:{epoch}", p.config.account) == exp, REVIEW_AGAIN);
     }
     let creds = SessionAuth::credentials(&session, None).await?;
     ensure!(
         session.epoch() == epoch && !creds.access_token.is_empty(),
-        "Sign-in changed"
+        ACCOUNT_CHANGED
     );
-    let owner = extract_jwt_owner(&creds.access_token)?;
+    let owner = extract_jwt_owner(&creds.access_token).map_err(|error| in_words(error, SIGN_IN))?;
     Ok(AuthedClient {
         provider: p,
         session,
@@ -354,6 +365,7 @@ async fn fetch_policy_with(c: &mut AuthedClient<'_>) -> DynamicPublishPolicy {
         sync_max_bytes: ps["syncMaxBytes"].as_u64().unwrap_or(0),
         allowed_mime_types: mimes,
         quotas: serde_json::from_value::<PublicShareQuotas>(ps["quotas"].clone()).ok(),
+        public_view_origin: Some(c.provider.config.public_view_origin.clone()),
     }
 }
 
@@ -367,7 +379,7 @@ async fn publish_flow(
         || req.live_sync
         || req.remote_id.is_some()
     {
-        return pre_upload(STATIC_MSG);
+        return pre_upload(PUBLIC_LINK_FIXED);
     }
     p.mutate_ledger(core, |l| {
         l.pre_auth(&req.share_id, req.upload_started_at_ms)
@@ -377,16 +389,16 @@ async fn publish_flow(
         .map_err(PreUploadError)?;
     let policy = fetch_policy_with(&mut c).await;
     if !policy.publish_enabled {
-        return pre_upload(UNAVAILABLE);
+        return pre_upload(PUBLIC_LINKS_OFF);
     }
     if req.bytes.is_empty() || req.bytes.len() > policy.max_bytes {
-        return pre_upload("This file exceeds the public link size limit.");
+        return pre_upload(&too_large_to_share(policy.max_bytes));
     }
     let Some(mime) = normalize_base_mime(&req.content_type)
         .filter(|m| policy.allows_mime(m))
         .map(str::to_ascii_lowercase)
     else {
-        return pre_upload("This format can't be published as a public link.");
+        return pre_upload(PUBLIC_LINK_BAD_TYPE);
     };
     let leaf = Path::new(&req.filename)
         .file_name()
@@ -412,8 +424,8 @@ async fn publish_flow(
         )
         .await
         .map_err(PreUploadError)?;
-    let (gid, sid, upload_url, headers) =
-        parse_upload_grant(p, &gv, &mime, size).map_err(PreUploadError)?;
+    let (gid, sid, upload_url, headers) = parse_upload_grant(p, &gv, &mime, size)
+        .map_err(|error| PreUploadError(in_words(error, PUBLIC_LINKS_OFF)))?;
     c.check_epoch().map_err(PreUploadError)?;
 
     // Atomically bind `(owner, shareId, grantId)` right before recording remote_id and PUT.
@@ -421,9 +433,33 @@ async fn publish_flow(
         l.update(&req.share_id, &c.owner, Some(&sid), Some(&gid), false)
     })??;
     if !Shares::record_pending_remote_id(core, &req.share_id, &sid)? {
-        return pre_upload("Share revoked before upload.");
+        return pre_upload(REVOKED_EARLY);
     }
 
+    let commit_req = json!({
+        "grantId": gid, "producer": PRODUCER, "sourceKey": req.source_key,
+        "title": title, "filename": filename,
+        "artifactKind": artifact_kind_for(req.target_kind, &mime),
+        "sha256": req.sha256, "startedAtMs": req.upload_started_at_ms,
+    });
+    upload_flow(core, &mut c, req, &commit_req, &sid, upload_url, headers)
+        .await
+        .map_err(|error| in_words(error, UNCERTAIN_UPLOAD))
+}
+
+/// Sends the bytes and commits them. Once this starts, no failure but a refusal can say
+/// that there is no link.
+async fn upload_flow(
+    core: &Core,
+    c: &mut AuthedClient<'_>,
+    req: ShareUpload,
+    commit_req: &Value,
+    sid: &str,
+    upload_url: Url,
+    headers: HeaderMap,
+) -> Result<SharePublishOutcome> {
+    let p = c.provider;
+    let size = req.bytes.len() as u64;
     // PUT raw bytes to pinned `uploadUrl`: NO Bearer token, NO redirects.
     let put_resp = http_client()?
         .put(upload_url)
@@ -436,7 +472,7 @@ async fn publish_flow(
     let (put_st, put_text) = read_status_text(put_resp).await?;
     let (_, uv) = parse_json_status(put_st, &put_text, false)?;
     ensure!(
-        uv["grantId"].as_str() == Some(gid.as_str())
+        uv["grantId"] == commit_req["grantId"]
             && uv["sha256"]
                 .as_str()
                 .is_some_and(|h| h.eq_ignore_ascii_case(&req.sha256))
@@ -445,17 +481,11 @@ async fn publish_flow(
     );
 
     // Server sync moderation (30s) + R2 promotion (60s) is leased for 120s (`SYNC_MODERATION_LEASE_MS`).
-    let commit_req = json!({
-        "grantId": gid, "producer": PRODUCER, "sourceKey": req.source_key,
-        "title": title, "filename": filename,
-        "artifactKind": artifact_kind_for(req.target_kind, &mime),
-        "sha256": req.sha256, "startedAtMs": req.upload_started_at_ms,
-    });
     let (st, cv) = c
         .send_json(
             Method::POST,
             &format!("{}/commit", p.config.base_url),
-            Some(&commit_req),
+            Some(commit_req),
             130,
             false,
         )
@@ -494,7 +524,7 @@ async fn publish_flow(
         ("pending_initial" | "scanning", _) | (_, Some("quarantined_async")) => {
             ShareModerationState::Scanning
         }
-        _ => bail!("{UNCERTAIN_STATUS}"),
+        _ => bail!("Unknown state of the committed share"),
     };
     Ok(SharePublishOutcome::PendingModeration {
         remote_id: cid.to_owned(),
@@ -547,35 +577,27 @@ async fn refresh_flow(
         ))
     })??;
     let mut c = bind_client(p, core, None).await?;
-    ensure!(
-        c.owner == rec,
-        "Sign in with the creating account to check status."
-    );
-    // Fail closed on generic 404 (e.g. kill-switch middleware) and 5xx so live
-    // revocation tracking is never dropped; only explicit `share_not_found` 404
-    // or authoritative 200 JSON states are terminal.
-    let (st, body) = c
-        .send_raw(
-            Method::GET,
-            &format!("{}/{rid}", p.config.base_url),
-            None,
-            30,
-        )
-        .await?;
-    if st != StatusCode::OK {
-        if st == StatusCode::NOT_FOUND && error_code(&body) == "share_not_found" {
-            return Ok(ShareRemoteStatus::Unavailable);
-        }
-        return Err(
-            if st == StatusCode::NOT_FOUND || st.is_server_error() || st.is_success() {
-                anyhow!("{UNCERTAIN_STATUS}")
-            } else {
-                map_api_err(st, &body, false)
-            },
-        );
+    ensure!(c.owner == rec, OTHER_ACCOUNT);
+    read_status(&mut c, rid)
+        .await
+        .map_err(|error| in_words(error, UNCERTAIN_STATUS))
+}
+
+/// Fails closed on a generic 404 (e.g. kill-switch middleware) and 5xx so live revocation
+/// tracking is never dropped; only an explicit `share_not_found` 404 or authoritative 200
+/// JSON states are terminal.
+async fn read_status(c: &mut AuthedClient<'_>, rid: &str) -> Result<ShareRemoteStatus> {
+    let p = c.provider;
+    let url = format!("{}/{rid}", p.config.base_url);
+    let (st, body) = c.send_raw(Method::GET, &url, None, 30).await?;
+    if st == StatusCode::NOT_FOUND && error_code(&body) == "share_not_found" {
+        return Ok(ShareRemoteStatus::Unavailable);
     }
-    let sv: Value = serde_json::from_str(&body).context("Invalid share status JSON")?;
-    ensure!(sv["id"].as_str() == Some(rid), "Status share ID mismatch");
+    let (st, sv) = parse_json_status(st, &body, false)?;
+    ensure!(
+        st == StatusCode::OK && sv["id"].as_str() == Some(rid),
+        "Status share ID mismatch"
+    );
     match sv["status"].as_str().unwrap_or("") {
         "pending_initial" | "scanning" => Ok(ShareRemoteStatus::Scanning),
         "paused_under_review" | "under_review" => Ok(ShareRemoteStatus::UnderReview),
@@ -586,7 +608,7 @@ async fn refresh_flow(
         "taken_down" | "taken_down_legal" | "unavailable" | "blocked" => {
             Ok(ShareRemoteStatus::Unavailable)
         }
-        _ => bail!("{UNCERTAIN_STATUS}"),
+        _ => bail!("Unknown share status"),
     }
 }
 
@@ -602,10 +624,7 @@ async fn revoke_flow(p: &PublicShareProvider, core: &Core, req: ShareRevoke) -> 
         return Ok(());
     };
     let mut c = bind_client(p, core, None).await?;
-    ensure!(
-        c.owner == rec,
-        "Sign back in with the creating account to revoke this link."
-    );
+    ensure!(c.owner == rec, OTHER_ACCOUNT);
     let remote = req
         .remote_id
         .as_deref()
@@ -654,10 +673,7 @@ struct AuthedClient<'a> {
 
 impl AuthedClient<'_> {
     fn check_epoch(&self) -> Result<()> {
-        ensure!(
-            self.session.epoch() == self.epoch,
-            "Sign-in changed; try again"
-        );
+        ensure!(self.session.epoch() == self.epoch, ACCOUNT_CHANGED);
         Ok(())
     }
 
@@ -683,7 +699,7 @@ impl AuthedClient<'_> {
         self.check_epoch()?;
         ensure!(
             extract_jwt_owner(&refreshed.access_token)? == self.owner,
-            "Account switched"
+            ACCOUNT_CHANGED
         );
         self.creds = refreshed;
         send_once(m, parsed, &self.creds, body, secs).await
@@ -736,10 +752,7 @@ impl Ledger {
         });
         entry.revoked |= fenced;
         if entry.revoked {
-            return Ok((
-                fenced,
-                pre_upload("This share was revoked before upload began."),
-            ));
+            return Ok((fenced, pre_upload(REVOKED_EARLY)));
         }
         Ok((true, Ok(())))
     }
@@ -756,15 +769,12 @@ impl Ledger {
             return Ok((false, Err(anyhow!("{MISSING_LEDGER}"))));
         };
         if !committed && e.revoked {
-            return Ok((
-                false,
-                pre_upload("This share was revoked before upload began."),
-            ));
+            return Ok((false, pre_upload(REVOKED_EARLY)));
         }
         match e.owner.as_deref() {
             None => e.owner = Some(owner.to_owned()),
             Some(ex) if ex == owner => {}
-            Some(_) => return Ok((false, Err(anyhow!("Share owner mismatch.")))),
+            Some(_) => return Ok((false, Err(anyhow!(OTHER_ACCOUNT)))),
         }
         if let Some(r) = rid {
             e.remote_id = Some(r.to_owned());
@@ -856,13 +866,26 @@ async fn send_once(
     let resp = r
         .send()
         .await
-        .map_err(|e| anyhow!("Public sharing request failed: {}", scrub_reqwest(e)))?;
+        .map_err(|error| in_words(anyhow!(scrub_reqwest(error)), UNREACHABLE))?;
     read_status_text(resp).await
+}
+
+/// Tells the user `words` in place of an error about the service or its protocol, which
+/// goes to the log. A refusal keeps its own.
+fn in_words(error: anyhow::Error, words: &'static str) -> anyhow::Error {
+    if error.downcast_ref::<ShareError>().is_some() {
+        return error;
+    }
+    warn!(error = %format!("{error:#}"), shown = words, "public share service failed");
+    anyhow!(words)
 }
 
 async fn read_status_text(resp: reqwest::Response) -> Result<(StatusCode, String)> {
     let st = resp.status();
-    let text = String::from_utf8(read_response_body(resp).await?).context("Non-UTF-8 response")?;
+    let text = read_response_body(resp)
+        .await
+        .and_then(|body| String::from_utf8(body).context("Non-UTF-8 response"))
+        .map_err(|error| in_words(error, UNREACHABLE))?;
     Ok((st, text))
 }
 
@@ -870,7 +893,9 @@ fn parse_json_status(st: StatusCode, text: &str, pre_upload: bool) -> Result<(St
     if !st.is_success() {
         return Err(map_api_err(st, text, pre_upload));
     }
-    Ok((st, serde_json::from_str(text).context("Invalid JSON")?))
+    let json =
+        serde_json::from_str(text).map_err(|error| in_words(error.into(), PUBLIC_LINKS_OFF))?;
+    Ok((st, json))
 }
 
 fn build_upload_headers(granted: &Value, mime: &str, size: u64) -> Result<HeaderMap> {
@@ -912,27 +937,27 @@ fn error_code(body: &str) -> String {
 /// and never claims nonpublication after an upload/commit has started.
 fn map_api_err(status: StatusCode, body: &str, pre_upload: bool) -> anyhow::Error {
     let code = error_code(body);
+    if status != StatusCode::UNPROCESSABLE_ENTITY {
+        warn!(%status, code, "public share service refused a request");
+    }
     match (status.as_u16(), code.as_str()) {
         (422, "content_blocked" | "content_rejected") => ShareError::Unavailable.into(),
-        (401, _) => anyhow!("Sign in required before sharing."),
+        (401, _) => anyhow!(SIGN_IN),
         (403, "account_suspended" | "standing_required") => {
-            anyhow!("Public sharing is unavailable for this account.")
+            anyhow!("Public links aren’t available for your account.")
         }
-        (451, _) => anyhow!("Public sharing is currently available only in the United States."),
-        (413, _) => anyhow!("This file exceeds the public link size limit."),
-        (400, "unsupported_media_type") => {
-            anyhow!("This format can't be published as a public link.")
+        (451, _) => anyhow!("Public links are available only in the United States."),
+        (413, _) => anyhow!("This is too large to share."),
+        (400, "unsupported_media_type") => anyhow!(PUBLIC_LINK_BAD_TYPE),
+        (409, "active_share_exists") => anyhow!(PUBLIC_LINK_EXISTS),
+        (410, "share_revoked") => anyhow!(REVOKED_EARLY),
+        (429, _) => {
+            anyhow!("You’ve reached the limit for public links. Revoke one or try again later.")
         }
-        (409, "active_share_exists") => {
-            anyhow!("An active public link already exists for this item; revoke it first.")
-        }
-        (410, "share_revoked") => anyhow!("This share was revoked before upload completed."),
-        (429, _) => anyhow!("Public sharing limit reached; try again later."),
         (503, _) if pre_upload => {
-            anyhow!("Public sharing is temporarily unavailable. Nothing was published.")
+            anyhow!("Public links aren’t available right now. Nothing was shared.")
         }
-        (503, _) => anyhow!("{UNCERTAIN_STATUS}"),
-        _ => anyhow!("{UNAVAILABLE}"),
+        _ => anyhow!(PUBLIC_LINKS_OFF),
     }
 }
 

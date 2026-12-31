@@ -85,6 +85,7 @@ impl MockPublicProvider {
                     max_active_shares: 50,
                     max_publishes_per_day: 20,
                 }),
+                public_view_origin: Some("https://view.acmeusercontent.example".to_owned()),
             }),
             account_binding: Mutex::new(Some("acme:1".to_owned())),
             switch_account_on_status: Mutex::new(None),
@@ -102,7 +103,7 @@ impl ShareProvider for MockPublicProvider {
         &self.id
     }
     fn label(&self) -> &str {
-        "Acme · Public Link"
+        "Acme · Public link"
     }
     fn default_audience_kind(&self) -> ShareAudienceKind {
         ShareAudienceKind::AnyoneWithLink
@@ -900,6 +901,7 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
     )
     .await?;
     let digest = preview["confirmationDigest"].as_str().unwrap().to_owned();
+    assert_eq!(preview["filename"], "report.md");
 
     // Missing digest refused.
     assert!(
@@ -939,7 +941,10 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
     )
     .await
     .unwrap_err();
-    assert!(err.to_string().contains("changed. Review again."));
+    assert!(
+        err.to_string()
+            .contains("Check it again before creating the link.")
+    );
 
     // File edit invalidates digest!
     let preview2 = wf(
@@ -961,7 +966,10 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
     )
     .await
     .unwrap_err();
-    assert!(err2.to_string().contains("changed. Review again."));
+    assert!(
+        err2.to_string()
+            .contains("Check it again before creating the link.")
+    );
     assert_eq!(prov.publish_hits.load(Ordering::SeqCst), 0);
 
     // Account switch occurring DURING `provider.status()` (after digest check, before upload)
@@ -985,7 +993,11 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
     )
     .await
     .unwrap_err();
-    assert!(mid_err.to_string().contains("changed. Review again."));
+    assert!(
+        mid_err
+            .to_string()
+            .contains("Check it again before creating the link.")
+    );
     assert_eq!(prov.publish_hits.load(Ordering::SeqCst), 0);
     assert_eq!(user_version(&core)?, 2);
 
@@ -1012,6 +1024,14 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
     let enriched = enrich_approval_arguments(&core, &tid, args.clone()).await;
     assert_eq!(enriched["audienceKind"], "anyone_with_link");
     assert_eq!(enriched["confirmationDigest"].as_str().unwrap().len(), 64);
+    // What the window needs to start on Decline and to say what is published, and where.
+    assert_eq!(enriched["defaultDecline"], true);
+    assert_eq!(enriched["confirmActionLabel"], "Create public link");
+    assert_eq!(enriched["filename"], "report.md");
+    assert_eq!(
+        enriched["publicViewOrigin"],
+        "https://view.acmeusercontent.example"
+    );
 
     let req_id = "pub-req-1";
     let item_id = format!("{tid}:{req_id}");
@@ -1086,6 +1106,20 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
         "shared_client session must not approve human-only public-link prompts"
     );
 
+    // Needs you names the request instead of showing its arguments.
+    let needs = core.state.store.lock().needs_human(None)?;
+    let row = needs
+        .iter()
+        .find(|need| need.item_id.as_deref() == Some(item_id.as_str()))
+        .unwrap();
+    assert_eq!(
+        row.title,
+        format!(
+            "Create a public link: {}",
+            enriched["title"].as_str().unwrap()
+        )
+    );
+
     // Older desktop window (empty `answers`, no `confirmationDigest`) MUST be refused!
     assert!(
         dispatch(
@@ -1138,7 +1172,10 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
     )
     .await
     .unwrap_err();
-    assert!(err.to_string().contains("changed. Review again."));
+    assert!(
+        err.to_string()
+            .contains("Check it again before creating the link.")
+    );
     assert_eq!(prov.publish_hits.load(Ordering::SeqCst), 0);
 
     // Fresh approval with untouched file publishes cleanly, and second publish/update is refused!

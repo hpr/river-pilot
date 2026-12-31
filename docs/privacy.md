@@ -179,15 +179,22 @@ stay as they are, and an edit that was waiting is not sent. The next edit to a
 document with **Live sync** on is then sent as it is, with its paths.
 
 **Public links.** When you sign in to a hosted plan that declares public sharing
-(such as the River Pilot plan), **Anyone with the link** stays off by default and
-hidden until the plan's service enables it for your account and region (United
-States only). Nothing is sent until you explicitly confirm each snapshot—or
-explicitly approve an agent's `share_artifact` request, which is never granted
-for a thread and is bound to the exact bytes, title, account, and settings
-shown. Each public link is a single static snapshot (**Live sync** is not
-available).
+(such as the River Pilot plan), **Share** can offer a **Public link**, which
+anyone can open. It is off by default, and hidden until the plan's service
+enables it for your account and region (United States only). Opening **Share**
+asks the plan's service, with your sign-in, whether public links are available
+for your account, and asks again if a sign-in or your sharing providers change
+while it is open. River Pilot also asks when you review and create a public link,
+and when an agent asks to create one. After you create one, it asks for that
+link's status while the link is checked or under review, when you open **Share**
+on that item, and when you choose **Check status**. If you are not signed in to
+such a plan, nothing is asked. No artifact, file name, or thread content is sent
+until you explicitly confirm each public link—or explicitly approve an agent's
+`share_artifact` request, which is never granted for a thread and is bound to
+the exact bytes, title, account, and settings shown. Each public link shares one
+version only: later edits are not included, and **Live sync** is not available.
 
-When you confirm a public snapshot, River Pilot uploads the exact artifact bytes
+When you create a public link, River Pilot uploads the exact artifact bytes
 (within the formats and size limit the plan's service advertises—text, Markdown,
 briefs, plans, images, PDFs, HTML/SVG, and short audio or video; archives,
 executables, private or restricted threads, protected directories, and files

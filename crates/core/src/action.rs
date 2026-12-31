@@ -2259,7 +2259,7 @@ pub(crate) async fn dispatch_with_receipt(
                 bail!("Only the human user can approve team sharing widening");
             }
             if allow && state.agent.is_human_only_approval(&request) && !ok {
-                bail!("Only the human user can approve publishing a public link");
+                bail!("Only the user can approve a link that anyone can open.");
             }
             if allow
                 && let Some(expected) = state.agent.required_share_digest(&request)
@@ -2267,7 +2267,7 @@ pub(crate) async fn dispatch_with_receipt(
                     .get("confirmationDigest")
                     .is_some_and(|g| g.eq_ignore_ascii_case(&expected))
             {
-                bail!("Update River Pilot to approve public snapshots.");
+                bail!("To approve a public link, use the latest River Pilot on your computer.");
             }
             if for_thread && allow {
                 if !matches!(actor, Actor::User | Actor::Peer(_)) {

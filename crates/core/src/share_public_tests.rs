@@ -97,7 +97,7 @@ struct MockState {
 enum CommitMode {
     SyncPublished,
     AsyncPending(&'static str),
-    Reject422(&'static str, &'static str),
+    Reject(StatusCode, &'static str, &'static str),
 }
 
 impl MockState {
@@ -398,8 +398,8 @@ async fn h_commit(
             )
                 .into_response()
         }
-        CommitMode::Reject422(code, secret_msg) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
+        CommitMode::Reject(status, code, secret_msg) => (
+            status,
             Json(json!({ "error": { "code": code, "message": secret_msg } })),
         )
             .into_response(),
@@ -572,7 +572,7 @@ fn make_provider(srv: &MockPublicServer) -> Arc<PublicShareProvider> {
     Arc::new(
         PublicShareProvider::new(PublicShareConfig {
             provider_id: "acme-public".into(),
-            label: "Acme · Public Link".into(),
+            label: "Acme · Public link".into(),
             account: "acme".into(),
             account_label: "Acme".into(),
             capabilities_url: format!("{}/v1/shares/capabilities", srv.origin),
@@ -811,12 +811,93 @@ async fn capabilities_gate_and_legacy_client_opt_in_hide_provider_fail_closed() 
     assert_eq!(arr[0]["id"], "acme-public");
     assert_eq!(arr[0]["capabilities"]["liveUpdates"], false);
     assert_eq!(arr[0]["publicPolicy"]["maxBytes"], 50_000_000);
+    assert_eq!(arr[0]["publicPolicy"]["publicViewOrigin"], srv.view_origin);
     assert!(
         !srv.state.lock().caps_saw_extra_data,
         "GET /shares/capabilities must send only Authorization: Bearer and zero metadata/body/query"
     );
     assert_eq!(srv.state.lock().upload_grant_hits, 0);
     assert_eq!(user_version(&core)?, 2);
+    Ok(())
+}
+
+/// Opening Share asks `share_providers`. Only a sign-in to a plan that declares
+/// `[publicShares]` may turn that into a request to the plan's service.
+#[tokio::test(flavor = "multi_thread")]
+async fn capabilities_are_asked_only_when_signed_in_to_a_plan_with_public_shares() -> Result<()> {
+    let (srv, _) = start_mock_server().await?;
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    std::fs::write(ws.path().join("note.md"), "# Hello\n")?;
+    let core = make_core(root.path(), Vec::new())?;
+    let tid = create_thread(&core, "Who is asked", ws.path())?;
+    let gist: Arc<dyn ShareProvider> = Arc::new(
+        crate::share_github::GitHubGistShareProvider::with_gh_for_test(Arc::new(|_, _, _| {
+            Box::pin(async { Ok(String::new()) })
+        })),
+    );
+    let own_server: Arc<dyn ShareProvider> = Arc::new(crate::share_byo::HttpByoShareProvider::new(
+        crate::share_byo::HttpProviderConfig {
+            id: "own-server".into(),
+            label: "Own server".into(),
+            url: "https://share.example.test".into(),
+            auth_header: "Authorization".into(),
+            auth_scheme: "Bearer".into(),
+            auth_gated: false,
+            audience_label: None,
+            extra: toml::Table::new(),
+        },
+        root.path().join("share-providers.toml"),
+        Arc::new(crate::api_keys::MemorySecrets::default()),
+    )?);
+    let own = vec![gist, own_server];
+    let mut with_plan = own.clone();
+    with_plan.push(make_provider(&srv));
+    let open_share = async || -> Result<Vec<String>> {
+        let list = wf(
+            &core,
+            &tid,
+            "share_providers",
+            json!({ "publicSnapshots": true }),
+        )
+        .await?;
+        let list = list["providers"].as_array().unwrap();
+        Ok(list
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().to_owned())
+            .collect())
+    };
+    let asked = || srv.state.lock().caps_hits;
+
+    // Signed out, then signed in to a plan without public shares.
+    core.state.shares.set_test_providers(with_plan.clone());
+    assert_eq!(open_share().await?, ["github-gist", "own-server"]);
+    sign_in_account(&core, "other", &make_jwt("https://api.other.example", "u1")).await?;
+    assert_eq!(open_share().await?, ["github-gist", "own-server"]);
+    assert_eq!(asked(), 0);
+
+    // Signed in to the plan: opening Share asks once. Sharing elsewhere asks nothing.
+    sign_in_account(&core, "acme", &make_jwt("https://api.acme.example", "u1")).await?;
+    assert_eq!(
+        open_share().await?,
+        ["github-gist", "own-server", "acme-public"]
+    );
+    assert_eq!(asked(), 1);
+    for provider in ["github-gist", "own-server"] {
+        let target = json!({ "provider": provider, "targetKind": "file", "targetRef": "note.md" });
+        wf(&core, &tid, "share_preview", target).await?;
+        let request = json!({
+            "op": "publish", "provider": provider, "target_kind": "file", "target_ref": "note.md",
+        });
+        prepare_share_approval(&core, &tid, request).await;
+    }
+    assert_eq!(asked(), 1);
+
+    // Only a gist and the user's own server, whoever is signed in.
+    core.state.shares.set_test_providers(own);
+    assert_eq!(open_share().await?, ["github-gist", "own-server"]);
+    assert_eq!(asked(), 1);
+    assert!(!srv.state.lock().caps_saw_extra_data);
     Ok(())
 }
 
@@ -946,7 +1027,11 @@ async fn sync_200_pinned_origins_zero_bearer_pre_put_errors_utf8_and_401_refresh
         )
         .await
         .unwrap_err();
-    assert!(direct_err.to_string().contains("changed. Review again."));
+    assert!(
+        direct_err
+            .to_string()
+            .contains("Check it again before creating the link.")
+    );
     assert_eq!(srv.state.lock().upload_grant_hits, grants_before);
 
     // Multilingual UTF-8 byte truncation (>500 bytes CJK title + mixed-case MIME) passes strict commit validator!
@@ -1003,7 +1088,7 @@ async fn sync_200_pinned_origins_zero_bearer_pre_put_errors_utf8_and_401_refresh
         .unwrap_err()
         .to_string();
     assert!(!err_503.contains("wasn't published"));
-    assert!(err_503.contains("still be accessible"));
+    assert!(err_503.contains("It may be live"));
     let still_active_503 =
         get_share(&core.state.store.lock(), share["id"].as_str().unwrap())?.unwrap();
     assert_eq!(still_active_503.state, ShareState::Active);
@@ -1015,7 +1100,7 @@ async fn sync_200_pinned_origins_zero_bearer_pre_put_errors_utf8_and_401_refresh
         .await
         .unwrap_err()
         .to_string();
-    assert!(err_404.contains("still be accessible"));
+    assert!(err_404.contains("It may be live"));
     let still_active_404 =
         get_share(&core.state.store.lock(), share["id"].as_str().unwrap())?.unwrap();
     assert_eq!(still_active_404.state, ShareState::Active);
@@ -1231,6 +1316,7 @@ async fn async_202_kill_switch_404_fail_closed_pause_resume_and_zero_tip_off() -
         "This link is unavailable."
     );
     assert!(!r_down.to_string().contains("legal"));
+    assert!(r_down["share"]["revokeNote"].is_null());
     assert_eq!(user_version(&core2)?, 2);
 
     // Explicit `404 {"error":{"code":"share_not_found"}}` settles cleanly to `unavailable`!
@@ -1267,8 +1353,11 @@ async fn async_202_kill_switch_404_fail_closed_pause_resume_and_zero_tip_off() -
 
     // Sync 422 rejection never echoes remote internal message.
     std::fs::write(ws.path().join("blocked.md"), "test")?;
-    srv.state.lock().commit_mode =
-        CommitMode::Reject422("content_blocked", "INTERNAL_SENSITIVE_RULE_XYZ");
+    srv.state.lock().commit_mode = CommitMode::Reject(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "content_blocked",
+        "INTERNAL_SENSITIVE_RULE_XYZ",
+    );
     let p_blk = wf(
         &core2,
         &tid,
@@ -1287,6 +1376,72 @@ async fn async_202_kill_switch_404_fail_closed_pause_resume_and_zero_tip_off() -
     assert_eq!(err.to_string(), "This link is unavailable.");
     assert!(!err.to_string().contains("INTERNAL_SENSITIVE_RULE_XYZ"));
     assert_eq!(user_version(&core2)?, 2);
+    Ok(())
+}
+
+/// A user reads these as they are, so none holds a path, an ID or the service's own words,
+/// and none says that there is no link once there may be one.
+#[tokio::test(flavor = "multi_thread")]
+async fn failures_are_told_in_plain_words() -> Result<()> {
+    let (srv, _) = start_mock_server().await?;
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let core = make_core(root.path(), vec![make_provider(&srv)])?;
+    let tid = create_thread(&core, "Plain words", ws.path())?;
+    sign_in_account(&core, "acme", &make_jwt("https://api.acme.example", "u1")).await?;
+    let target =
+        |file: &str| json!({ "provider": "acme-public", "targetKind": "file", "targetRef": file });
+
+    std::fs::File::create(ws.path().join("large.md"))?.set_len(50_000_001)?;
+    std::fs::write(ws.path().join("tool.zip"), b"PK\x03\x04 not text")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(ws.path().join("large.md"), ws.path().join("linked.md"))?;
+    let unreadable = [
+        (
+            "gone.md",
+            "This file can’t be found. It may have been moved or deleted.",
+        ),
+        (
+            "large.md",
+            "This is too large to share. The limit is 50 MB.",
+        ),
+        ("tool.zip", "Public links don’t support this type of file."),
+        #[cfg(unix)]
+        (
+            "linked.md",
+            "This path includes a symbolic link. Share the original file instead.",
+        ),
+    ];
+    for (file, says) in unreadable {
+        let error = wf(&core, &tid, "share_preview", target(file)).await;
+        assert_eq!(format!("{:#}", error.unwrap_err()), says, "{file}");
+    }
+
+    let failures = [
+        (None, 500),
+        (None, 502),
+        (None, 504),
+        (Some(StatusCode::BAD_GATEWAY), 200),
+    ];
+    for (n, (put, commit)) in failures.into_iter().enumerate() {
+        let file = format!("rota-{n}.md");
+        std::fs::write(ws.path().join(&file), format!("# Lunch rota {n}\n"))?;
+        let mut input = target(&file);
+        input["confirmationDigest"] =
+            wf(&core, &tid, "share_preview", input.clone()).await?["confirmationDigest"].clone();
+        {
+            let mut state = srv.state.lock();
+            state.fail_put_status = put;
+            state.commit_mode =
+                CommitMode::Reject(StatusCode::from_u16(commit)?, "upstream", "INTERNAL_XYZ");
+        }
+        let error = wf(&core, &tid, "share_create", input).await.unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "Couldn’t confirm that the link was created. You can try again once it’s revoked.",
+            "PUT {put:?}, commit {commit}"
+        );
+    }
     Ok(())
 }
 
@@ -1367,6 +1522,16 @@ async fn pre_commit_revoke_by_source_pre_auth_crash_fence_and_p2_hardening() -> 
         .is_err()
     );
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    // The window tells it from a private link by its moderation state.
+    let list = wf(
+        &core,
+        &tid,
+        "share_list",
+        json!({ "publicSnapshots": true }),
+    )
+    .await?;
+    assert_eq!(list["shares"][0]["state"], "pending_revoke");
+    assert_eq!(list["shares"][0]["moderationState"], "scanning");
     // `POST /revoke-by-source` returning 404 or 503 MUST keep the row `pending_revoke` for retry!
     for fail in [StatusCode::NOT_FOUND, StatusCode::SERVICE_UNAVAILABLE] {
         srv.state.lock().fail_revoke_status = Some(fail);
