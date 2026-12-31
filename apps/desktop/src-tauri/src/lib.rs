@@ -63,6 +63,7 @@ mod update;
 mod usage;
 mod window_events;
 mod window_fit;
+mod windows;
 
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
