@@ -128,6 +128,9 @@ impl ShareProvider for MockPublicProvider {
         }
         Box::pin(async { ShareProviderStatus::Ready })
     }
+    fn is_public_snapshot_provider(&self) -> bool {
+        true
+    }
     fn dynamic_publish_policy<'a>(
         &'a self,
         _: &'a Core,
@@ -713,9 +716,24 @@ async fn dynamic_policy_gate_day1_media_preflight_and_30936_binary_withheld_scan
         .is_some()
     );
 
-    // Enable policy -> `publicPolicy` advertised, day-1 media allowed strictly within `allowedMimeTypes`.
+    // Enable policy -> older windows omitting `publicSnapshots: true` still hide it;
+    // clients declaring `publicSnapshots: true` receive `publicPolicy`.
     prov.policy.lock().publish_enabled = true;
-    let listed = wf(&core, "", "share_providers", json!({})).await?;
+    let legacy = wf(&core, "", "share_providers", json!({})).await?;
+    assert!(
+        !legacy["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "acme-public")
+    );
+    let listed = wf(
+        &core,
+        "",
+        "share_providers",
+        json!({ "publicSnapshots": true }),
+    )
+    .await?;
     let pub_item = listed["providers"]
         .as_array()
         .unwrap()
@@ -1068,7 +1086,29 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
         "shared_client session must not approve human-only public-link prompts"
     );
 
-    // Human `Actor::User` approves -> tamper before execute fails closed with 0 uploads!
+    // Older desktop window (empty `answers`, no `confirmationDigest`) MUST be refused!
+    assert!(
+        dispatch(
+            &core,
+            Actor::User,
+            Action::Approve {
+                id: tid.clone(),
+                request: item_id.clone(),
+                allow: true,
+                answers: Default::default(),
+                for_thread: false,
+            },
+        )
+        .await
+        .is_err(),
+        "older client omitting confirmationDigest must not approve public snapshots"
+    );
+    // Human `Actor::User` approves with matching `confirmationDigest` -> tamper before execute fails closed!
+    let req_digest = core
+        .state
+        .agent
+        .required_share_digest(&item_id)
+        .expect("public share approval requires confirmationDigest");
     dispatch(
         &core,
         Actor::User,
@@ -1076,7 +1116,10 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
             id: tid.clone(),
             request: item_id,
             allow: true,
-            answers: Default::default(),
+            answers: std::collections::HashMap::from([(
+                "confirmationDigest".to_owned(),
+                req_digest,
+            )]),
             for_thread: false,
         },
     )
@@ -1128,6 +1171,11 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    let req_digest2 = core
+        .state
+        .agent
+        .required_share_digest(&item_id2)
+        .expect("public share approval requires confirmationDigest");
     dispatch(
         &core,
         Actor::User,
@@ -1135,7 +1183,10 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
             id: tid.clone(),
             request: item_id2,
             allow: true,
-            answers: Default::default(),
+            answers: std::collections::HashMap::from([(
+                "confirmationDigest".to_owned(),
+                req_digest2,
+            )]),
             for_thread: false,
         },
     )
@@ -1672,6 +1723,16 @@ async fn approval_bindings_are_args_scoped_and_cleared_on_decline_or_stop() -> R
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+            let answers = if allow {
+                let d = core
+                    .state
+                    .agent
+                    .required_share_digest(&item_id)
+                    .expect("public share approval requires confirmationDigest");
+                std::collections::HashMap::from([("confirmationDigest".to_owned(), d)])
+            } else {
+                Default::default()
+            };
             dispatch(
                 &core,
                 Actor::User,
@@ -1679,7 +1740,7 @@ async fn approval_bindings_are_args_scoped_and_cleared_on_decline_or_stop() -> R
                     id: tid,
                     request: item_id,
                     allow,
-                    answers: Default::default(),
+                    answers,
                     for_thread: false,
                 },
             )

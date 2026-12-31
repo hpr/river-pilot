@@ -178,6 +178,32 @@ If you go back to a version of River Pilot from before this check, links you mad
 stay as they are, and an edit that was waiting is not sent. The next edit to a
 document with **Live sync** on is then sent as it is, with its paths.
 
+**Public links.** When you sign in to a hosted plan that declares public sharing
+(such as the River Pilot plan), **Anyone with the link** stays off by default and
+hidden until the plan's service enables it for your account and region (United
+States only). Nothing is sent until you explicitly confirm each snapshot—or
+explicitly approve an agent's `share_artifact` request, which is never granted
+for a thread and is bound to the exact bytes, title, account, and settings
+shown. Each public link is a single static snapshot (**Live sync** is not
+available).
+
+When you confirm a public snapshot, River Pilot uploads the exact artifact bytes
+(within the formats and size limit the plan's service advertises—text, Markdown,
+briefs, plans, images, PDFs, HTML/SVG, and short audio or video; archives,
+executables, private or restricted threads, protected directories, and files
+referencing withheld threads are always refused), along with its title, file
+name, media type, and SHA-256 digest, to the plan's sharing service (declared in
+the sign-in preset's `[publicShares]` block) for automated safety scanning and
+re-encoding. No public link is shown until the service confirms the snapshot
+passed checks; once approved, the re-encoded snapshot is hosted publicly without
+sign-in on the preset's separate public viewer origin (`view.riverusercontent.com`
+for the River Pilot plan, United States only). Revoking a public link asks the
+service to remove public access and delete the hosted copy (unless preserved
+under a legal or safety hold), though copies someone already saved cannot be
+recalled. Marking a thread private or restricted, trashing or deleting the
+artifact or thread, or deleting local history automatically queues revocation
+for pending and active public links.
+
 ## Phones
 
 Phones are off until you choose **Pair a phone**, and again once no phone is

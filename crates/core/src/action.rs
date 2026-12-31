@@ -2251,8 +2251,8 @@ pub(crate) async fn dispatch_with_receipt(
             id,
             request,
             allow,
+            answers,
             for_thread,
-            ..
         } => {
             let ok = crate::team_sharing::allow_human_in(core, None, &actor);
             if allow && crate::team_sharing::is_human_only_approval_id(&request) && !ok {
@@ -2260,6 +2260,14 @@ pub(crate) async fn dispatch_with_receipt(
             }
             if allow && state.agent.is_human_only_approval(&request) && !ok {
                 bail!("Only the human user can approve publishing a public link");
+            }
+            if allow
+                && let Some(expected) = state.agent.required_share_digest(&request)
+                && !answers
+                    .get("confirmationDigest")
+                    .is_some_and(|g| g.eq_ignore_ascii_case(&expected))
+            {
+                bail!("Update River Pilot to approve public snapshots.");
             }
             if for_thread && allow {
                 if !matches!(actor, Actor::User | Actor::Peer(_)) {

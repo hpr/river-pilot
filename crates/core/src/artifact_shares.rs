@@ -776,6 +776,12 @@ pub trait ShareProvider: Send + Sync + 'static {
         None
     }
     fn status<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, ShareProviderStatus>;
+    /// Whether this provider implements the dynamic public-snapshot protocol
+    /// (`confirmationDigest` + `submitted_pending`), allowing legacy `share_providers`
+    /// callers without `publicSnapshots: true` to skip its network capability check.
+    fn is_public_snapshot_provider(&self) -> bool {
+        false
+    }
     /// Dynamic runtime policy fetched from a server (`None` for static providers).
     fn dynamic_publish_policy<'a>(
         &'a self,
@@ -1810,6 +1816,40 @@ fn providers_with_byo_status(core: &Core) -> crate::share_byo::ByoLoad {
     let mut byo = crate::share_byo::load_providers_status(core);
     let mut out = crate::modules::share_providers();
     out.push(Arc::new(crate::share_github::GitHubGistShareProvider::new()));
+    // Preserve any pre-existing BYO provider (or legacy unrevoked BYO rows without
+    // a public ledger) that used a newly-added preset public ID (`<preset>-public`).
+    let mut claimed: HashSet<String> = byo
+        .providers
+        .iter()
+        .map(|p| p.id().to_owned())
+        .chain(byo.unavailable_ids.iter().cloned())
+        .collect();
+    let presets = crate::share_public::preset_providers();
+    if !presets.is_empty() {
+        let store = core.state.store.lock();
+        for p in &presets {
+            let blocked: bool = store
+                .conn
+                .query_row(
+                    "SELECT CASE
+                        WHEN EXISTS(SELECT 1 FROM share_provider_state WHERE provider = ?1) THEN 0
+                        WHEN ?2 THEN 1
+                        ELSE EXISTS(
+                            SELECT 1 FROM artifact_shares
+                            WHERE provider = ?1
+                              AND state IN ('active', 'pending_publish', 'pending_revoke', 'abandoned')
+                        )
+                     END",
+                    params![p.id(), byo.failed],
+                    |row| row.get(0),
+                )
+                .unwrap_or(true);
+            if blocked {
+                claimed.insert(p.id().to_owned());
+            }
+        }
+    }
+    out.extend(presets.into_iter().filter(|p| !claimed.contains(p.id())));
     out.extend(byo.providers);
     byo.providers = out;
     byo
@@ -5609,22 +5649,32 @@ fn settle_uncertain_upload_error(
                 let privacy_or_gone = is_share_row_blocked(store, base)?
                     || privacy_watermark_moved_since(core, store, start_watermark)?
                     || is_history_deletion_fenced(core);
-                if ctx.unavailable
+                let clean_pre_upload_abort = !ctx.new_uncertain_upload
+                    && ctx.is_new_publish
+                    && current.as_ref().is_some_and(|r| {
+                        matches!(
+                            r.state,
+                            ShareState::PendingPublish | ShareState::PendingRevoke
+                        ) && r.remote_id.is_none()
+                    });
+                if (ctx.unavailable
                     && ctx.is_new_publish
                     && !privacy_or_gone
                     && current
                         .as_ref()
-                        .is_some_and(|r| r.state == ShareState::PendingPublish)
+                        .is_some_and(|r| r.state == ShareState::PendingPublish))
+                    || clean_pre_upload_abort
                 {
                     let revoked_at = monotonic_now_ms();
+                    let mod_state = if ctx.unavailable { "unavailable" } else { "" };
                     store.conn.execute(
                         "UPDATE artifact_shares
-                         SET state = 'revoked', moderation_state = 'unavailable', live_sync = 0, url = '',
+                         SET state = 'revoked', moderation_state = ?4, live_sync = 0, url = '',
                              upload_in_flight = 0, audience_change_in_flight = 0,
                              upload_uncertain = 0, revoked_at_ms = coalesce(revoked_at_ms, ?2),
                              updated_at = max(updated_at, ?3)
-                         WHERE id = ?1 AND state = 'pending_publish'",
-                        params![base.id, revoked_at, updated_at],
+                         WHERE id = ?1 AND state IN ('pending_publish', 'pending_revoke')",
+                        params![base.id, revoked_at, updated_at, mod_state],
                     )?;
                     crate::store::sync_flag_schema_version_conn(&store.conn)?;
                     return Ok((UploadErrorSettlement::Unavailable, base.revoke_generation));
@@ -6750,8 +6800,15 @@ pub(crate) fn share_approval_args_key(arguments: &Value) -> String {
     hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
-pub(crate) async fn share_providers_workflow(core: &Core) -> Result<Value> {
-    let registered = providers(core);
+pub(crate) async fn share_providers_workflow(core: &Core, input: &Value) -> Result<Value> {
+    let supports_public_snapshots = input
+        .get("publicSnapshots")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let registered: Vec<_> = providers(core)
+        .into_iter()
+        .filter(|provider| supports_public_snapshots || !provider.is_public_snapshot_provider())
+        .collect();
     let statuses = join_all(registered.iter().map(|provider| provider.status(core))).await;
     let policies = join_all(
         registered
@@ -6763,8 +6820,9 @@ pub(crate) async fn share_providers_workflow(core: &Core) -> Result<Value> {
     for ((provider, status), policy) in registered.into_iter().zip(statuses).zip(policies) {
         let public_policy = match policy {
             None => None,
-            Some(Ok(p)) if p.publish_enabled => Some(p),
-            // Fail closed: hide dynamic public providers until server enables them.
+            Some(Ok(p)) if supports_public_snapshots && p.publish_enabled => Some(p),
+            // Fail closed: hide dynamic public providers from clients lacking
+            // confirmation-digest/pending-moderation support or when disabled.
             Some(Ok(_)) | Some(Err(_)) => continue,
         };
         let audience_kind = provider.default_audience_kind();
@@ -6833,6 +6891,10 @@ pub(crate) async fn share_list_workflow(
         .map(str::to_owned);
     let include_revoked = input
         .get("includeRevoked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let supports_public_snapshots = input
+        .get("publicSnapshots")
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
@@ -6981,7 +7043,13 @@ pub(crate) async fn share_list_workflow(
                 } else {
                     false
                 };
-                to_share_view(&core_for_hash, &available, row, changed)
+                let mut view = to_share_view(&core_for_hash, &available, row, changed);
+                if !supports_public_snapshots && view.state == ShareState::SubmittedPending {
+                    // Legacy windows only enable Revoke when `state == "active"`, and disable
+                    // Copy/Open while `url` is empty; keep `moderationState`/`statusMessage`.
+                    view.state = ShareState::Active;
+                }
+                view
             })
             .collect()
     })
@@ -7347,15 +7415,16 @@ async fn share_preview_workflow(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     // An earlier window has no way to offer them.
-    let can_pick = input
-        .get("images")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let picked = if input.get("images").is_some_and(|v| !v.is_boolean()) {
         image_choices(input)?
     } else {
         None
     };
+    let can_pick = picked.is_some()
+        || input
+            .get("images")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     // A new link asks about everything, also when this document has a link the
     // window does not know of, since the new one can reach more people.
     let link = match input.get("shareId").and_then(Value::as_str) {
@@ -7364,7 +7433,7 @@ async fn share_preview_workflow(
     };
     let chosen = link.as_ref().and_then(|row| row.images.as_ref());
     let mut rules = image_rules(Some(provider.as_ref()), picked.as_ref().or(chosen));
-    rules.thumbnails = can_pick || picked.is_some();
+    rules.thumbnails = can_pick;
     let preflight = preflight_share_classified(
         core,
         caller,
@@ -7554,8 +7623,7 @@ pub(crate) async fn share_create_workflow(
         }
     }
     ensure!(
-        confirmed_account_binding.is_none()
-            || provider.confirmation_account_binding(core) == confirmed_account_binding,
+        provider.confirmation_account_binding(core) == confirmed_account_binding,
         "The item or sharing settings changed. Review again."
     );
 
@@ -7750,6 +7818,12 @@ pub(crate) async fn share_create_workflow(
                             moderation_state: None,
                         };
                         upsert_share_conn(&store.conn, &intent)?;
+                        if provider.is_public_snapshot_provider() {
+                            store.conn.execute(
+                                "INSERT OR IGNORE INTO share_provider_state(provider, body) VALUES(?1, '{\"version\":1,\"shares\":{}}')",
+                                [provider.id()],
+                            )?;
+                        }
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
                         Ok((
                             new_id,
@@ -7815,9 +7889,8 @@ pub(crate) async fn share_create_workflow(
         let _prelim_guard = prelim_guard;
         let _extra_guard = extra_guard;
         let outcome = async move {
-            let remote_result = if upload.expected_account_binding.is_some()
-                && provider.confirmation_account_binding(&task_core)
-                    != upload.expected_account_binding
+            let remote_result = if provider.confirmation_account_binding(&task_core)
+                != upload.expected_account_binding
             {
                 Err(PreUploadError(anyhow!(
                     "The item or sharing settings changed. Review again."
@@ -8795,17 +8868,17 @@ pub(crate) async fn agent_share_refusal(
 }
 
 /// Enriches a `share_artifact(op="publish")` approval card and returns
-/// `(canonical_arguments, human_only, optional_byte_bound_approval_binding)`.
+/// `(canonical_arguments, human_only, optional_byte_bound_approval_binding, require_digest_echo)`.
 pub(crate) async fn prepare_share_approval(
     core: &Core,
     thread_id: &str,
     arguments: Value,
-) -> (Value, bool, Option<String>) {
+) -> (Value, bool, Option<String>, bool) {
     let Ok(args) = serde_json::from_value::<ShareArtifactArgs>(arguments.clone()) else {
-        return (arguments, false, None);
+        return (arguments, false, None, false);
     };
     if args.op != ShareToolOp::Publish {
-        return (arguments, false, None);
+        return (arguments, false, None, false);
     }
 
     let mut out = serde_json::Map::new();
@@ -8869,6 +8942,8 @@ pub(crate) async fn prepare_share_approval(
             if kind == ShareAudienceKind::AnyoneWithLink {
                 human_only = true;
             }
+        } else {
+            human_only = true;
         }
     }
 
@@ -8876,6 +8951,7 @@ pub(crate) async fn prepare_share_approval(
         Some(p) => require_dynamic_policy(core, p).await.ok(),
         None => Some(None),
     };
+    let require_digest_echo = !matches!(dynamic_policy, Some(None));
     let mut binding = None;
 
     if let (Some(kind), Some(tref), Some(dynamic_policy)) =
@@ -9010,7 +9086,7 @@ pub(crate) async fn prepare_share_approval(
         }
     }
 
-    (Value::Object(out), human_only, binding)
+    (Value::Object(out), human_only, binding, require_digest_echo)
 }
 
 #[cfg(test)]
@@ -9068,6 +9144,7 @@ pub(crate) async fn share_artifact_tool(
                 "targetKind": args.target_kind,
                 "targetRef": args.target_ref,
                 "includeRevoked": args.include_revoked.unwrap_or(false),
+                "publicSnapshots": true,
             });
             share_list_workflow(core, thread_id, &list_input, caller, None).await
         }
@@ -9269,7 +9346,7 @@ pub(crate) fn execute_workflow<'a>(
             ShareCaller::LocalUser
         };
         match operation {
-            "share_providers" => share_providers_workflow(core).await,
+            "share_providers" => share_providers_workflow(core, &input).await,
             "share_list" => {
                 share_list_workflow(core, thread_id, &input, caller, snapshot_withheld).await
             }
