@@ -457,6 +457,17 @@ reached). Off (`automatic = false` in `updates.toml` beside `config.toml`),
 neither the app nor its self-healing installer checks on its own; **Check for
 updates** still does.
 
+When you link or update a Linux computer from a Mac and this Mac does not
+already have the matching River Pilot daemon cached (or provided through
+`RIVER_PILOT_DAEMON_DIR`), River Pilot downloads the matching Linux daemon
+archive and its signature over HTTPS from the same GitHub release as the app,
+verifies the signature against the public key built into the app, and caches
+the verified binary locally. The request carries no account, host, or usage
+data—only the release build, target Linux architecture, and a standard
+`User-Agent` (so GitHub sees only your IP address and those fields, using
+`GH_TOKEN`, `GITHUB_TOKEN`, or your `gh` sign-in only when GitHub refuses an
+anonymous download).
+
 ## Launch offers at setup
 
 A hosted account the first-run setup offers may come with a launch offer

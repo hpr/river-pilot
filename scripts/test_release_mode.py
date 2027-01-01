@@ -669,8 +669,17 @@ class DispatchOptionsTests(unittest.TestCase):
     def test_each_dispatch_combination_and_ref(self):
         workflow = yaml.safe_load((WORKFLOWS / "river-pilot-android.yml").read_text())
         script = workflow["jobs"]["options"]["steps"][0]["run"]
-        for event, main, release, play, snippet, certificate in itertools.product(
+        for (
+            event,
+            main,
+            release,
+            play,
+            export,
+            snippet,
+            certificate,
+        ) in itertools.product(
             ("push", "workflow_dispatch"),
+            (False, True),
             (False, True),
             (False, True),
             (False, True),
@@ -683,6 +692,7 @@ class DispatchOptionsTests(unittest.TestCase):
                     main=main,
                     release=release,
                     play=play,
+                    export=export,
                     snippet=snippet,
                     certificate=certificate,
                 ),
@@ -697,6 +707,7 @@ class DispatchOptionsTests(unittest.TestCase):
                     else "refs/tags/release-test",
                     "RELEASE": str(release).lower(),
                     "PLAY_BUNDLE": str(play).lower(),
+                    "EXPORT_PLAY_SIGNING_KEY": str(export).lower(),
                     "OWNERSHIP_SNIPPET": "SYNTHETIC_REGISTRATION_SNIPPET"
                     if snippet
                     else "",
@@ -711,10 +722,11 @@ class DispatchOptionsTests(unittest.TestCase):
                     check=False,
                 )
                 invalid = event == "workflow_dispatch" and (
-                    snippet != certificate
+                    (export and (release or play or snippet or certificate))
+                    or snippet != certificate
                     or (snippet and (release or play))
                     or (play and release)
-                    or ((snippet or play) and not main)
+                    or ((snippet or play or export) and not main)
                 )
                 if invalid:
                     assert result.returncode != 0
@@ -722,7 +734,12 @@ class DispatchOptionsTests(unittest.TestCase):
                 else:
                     mode = "app"
                     if event == "workflow_dispatch":
-                        mode = "ownership" if snippet else "play" if play else "app"
+                        if export:
+                            mode = "key-export"
+                        elif snippet:
+                            mode = "ownership"
+                        elif play:
+                            mode = "play"
                     assert result.returncode == 0, result.stderr
                     assert output.read_text().strip() == f"mode={mode}"
 

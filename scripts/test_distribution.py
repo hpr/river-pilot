@@ -477,6 +477,17 @@ class DistributionTests(unittest.TestCase):
         assert manifest["build_id"] == BUILD_ID
         assert "River-Pilot.dmg" not in json.dumps(manifest)
 
+    def test_dmg_size_guard_warns_above_50_mib_without_failing(self):
+        # At or below 50 MiB (52,428,800 B): logs size with no warning.
+        under = self.run_script("scripts/release.sh", mode="validate", MOCK_HDIUTIL_DMG_SIZE="52428800")
+        assert "River-Pilot.dmg size: 52428800 bytes" in under.stdout
+        assert "::warning title=River-Pilot.dmg exceeds 50 MiB::" not in under.stdout
+
+        # Above 50 MiB: emits an advisory warning without failing publication.
+        over = self.run_script("scripts/release.sh", mode="validate", MOCK_HDIUTIL_DMG_SIZE="52428801")
+        assert "River-Pilot.dmg size: 52428801 bytes" in over.stdout
+        assert "::warning title=River-Pilot.dmg exceeds 50 MiB::" in over.stdout
+
     def test_the_release_channel_build_is_the_latest_release_and_main_is_not(self):
         self.add_all_desktops()
         self.run_script("scripts/release.sh")
@@ -1323,11 +1334,14 @@ class DistributionTests(unittest.TestCase):
             f"from pathlib import Path\n"
             f"if 'tauri' in sys.argv:\n"
             f"    cfg = json.loads(sys.argv[sys.argv.index('--config') + 1])\n"
+            f"    assert 'resources' not in cfg.get('bundle', {{}}), f'macOS app must not bundle daemon resources: {{cfg}}'\n"
+            f"    assert os.environ.get('CARGO_PROFILE_RELEASE_OPT_LEVEL') == 's', os.environ.get('CARGO_PROFILE_RELEASE_OPT_LEVEL')\n"
             f"    app = Path({str(target_dir)!r}) / 'release' / 'bundle' / 'macos' / 'River Pilot.app'\n"
             f"    shutil.rmtree(app, ignore_errors=True)\n"
             f"    (app / 'Contents' / 'MacOS').mkdir(parents=True)\n"
             f"    (app / 'Contents' / 'Resources').mkdir(parents=True)\n"
-            f"    shutil.copytree({str(linux_dir / 'daemon')!r}, app / 'Contents' / 'Resources' / 'daemon')\n"
+            f"    if os.environ.get('STUB_BUNDLED_DAEMON') == '1':\n"
+            f"        shutil.copytree({str(linux_dir / 'daemon')!r}, app / 'Contents' / 'Resources' / 'daemon')\n"
             f"    embedded = os.environ.get('STUB_EMBED_VERSION', cfg['version'])\n"
             f"    exe = app / 'Contents' / 'MacOS' / 'river-pilot'\n"
             f"    exe.write_bytes(f'THIRD-PARTY SOFTWARE IN THIS BUILD {{embedded}}'.encode())\n"
@@ -1371,6 +1385,18 @@ class DistributionTests(unittest.TestCase):
         resources = out_dir / "River Pilot.app" / "Contents" / "Resources"
         assert (resources / "Assets.car").read_bytes() == b"native icon catalog"
         assert (resources / plist["CFBundleIconFile"]).read_bytes() == b"icns"
+        assert not (resources / "daemon").exists(), "macOS app bundle must not embed Linux daemons"
+
+        # A stray bundled daemon directory must be refused.
+        bundled_daemon = subprocess.run(
+            ["bash", str(repo / "scripts" / "build-macos-app.sh"), "--linux-assets", str(linux_dir), str(out_dir)],
+            env={**base_env, "STUB_BUNDLED_DAEMON": "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bundled_daemon.returncode != 0
+        assert "must not bundle remote Linux daemons" in bundled_daemon.stderr
 
         # Channel/version mismatch in env must be refused.
         bad_env = subprocess.run(

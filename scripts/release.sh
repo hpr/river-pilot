@@ -939,6 +939,12 @@ package_downloads() {
     retry_apple "stapler staple River-Pilot.dmg" xcrun stapler staple "$dmg"
     xcrun stapler validate "$dmg"
     spctl --assess --type open --context context:primary-signature "$dmg"
+    local dmg_bytes dmg_safe_browsing_limit=52428800
+    dmg_bytes=$(gh_file_size "$dmg")
+    echo "River-Pilot.dmg size: $dmg_bytes bytes (Chrome Safe Browsing 50 MiB limit: $dmg_safe_browsing_limit bytes)"
+    if [ "$dmg_bytes" -gt "$dmg_safe_browsing_limit" ]; then
+      echo "::warning title=River-Pilot.dmg exceeds 50 MiB::River-Pilot.dmg is $dmg_bytes bytes (limit $dmg_safe_browsing_limit bytes); Chrome Safe Browsing skips DMG signature analysis and deep scanning above 50 MiB"
+    fi
   fi
 }
 

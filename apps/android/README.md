@@ -479,6 +479,48 @@ ownership flow. It uses the existing key and does not build or publish the app.
 An existing release APK, or an APK signed with a new or debug key, does not prove
 ownership of this challenge. Keep the snippet and keys out of source control.
 
+To enroll the existing signing identity in Play App Signing, use the dedicated
+export mode on reviewed public `main`:
+
+```sh
+gh workflow run river-pilot-android.yml --repo riverai-org/river-pilot --ref main \
+  -f export_play_signing_key=true
+```
+
+Leave all other dispatch inputs empty or false. This job uses the existing
+`mobile-release` secrets and Google's PEPK tool to produce only
+`river-pilot-google-play-encrypted-signing-key`, retained for one day. Download
+the artifact and upload its contained `google-play-encrypted-signing-key.zip`
+in this app's Play App Signing import flow. A browser download wraps that file
+in an outer artifact ZIP, which must be extracted first. The inner archive
+contains the Google-encrypted private key and its public certificate;
+the keystore and its passwords are never workflow artifacts. The job does not
+build or publish an app, rotate a key, or change existing signing secrets.
+
+The recipient public key and its SHA-256, the PEPK download SHA-256, and the
+existing signing certificate SHA-256 are pinned beside
+`scripts/android-play-signing-key-export.py`. They must be taken from the app's
+authenticated Play Console import instructions and reviewed before use. The
+workflow accepts no recipient override. A changed recipient, tool or signing
+certificate fails before an export artifact is produced. Passwords reach the
+official PEPK implementation inside its JVM rather than through process
+arguments; temporary keystore files and tool output remain private to the job.
+
+The committed RSA-3072 recipient was downloaded on 2027-01-01 from the
+authenticated Play Console **App signing → Provide a copy of your app signing
+key → Download encryption public key** flow. The PEM retains the original LF
+line endings and public-key bytes. The original download's
+SHA-256 was
+`68171b09ba73ba1ccb6594ccc73ee09884a9a78b6afe0263b97d86c045602421`;
+the DER public-key SHA-256 is
+`519905aca81d075ed068f202f64b68323c73645d187ebc1b63914d7184fc8c71`.
+The policy pins the committed PEM bytes. Any replacement must be retrieved
+from this authenticated flow and reviewed together with its updated pin.
+
+After Google accepts the import, compare the app-signing certificate shown in
+Play Console with the published APK's certificate before rolling out a release.
+Retain the existing protected CI key for uploads and non-Play distribution.
+
 ### Usage reporting
 
 Signed, versioned releases use the same `RIVER_PILOT_MIXPANEL_TOKEN` as iOS
