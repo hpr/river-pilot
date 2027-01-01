@@ -337,9 +337,29 @@ try {
             $bundleJsonPath  = "bundle.json"
         }
         $iconDir = (Resolve-Path -LiteralPath (Join-Path $tauriDir $IconPrefix)).Path
+        # Pictures and words from scripts/windows-installer (render.sh, hooks.nsh).
+        $artDir = Join-Path $PSScriptRoot "windows-installer"
+        # WiX takes a bitmap here; the repository holds the smaller PNG.
+        $msiDialog = Join-Path $stageDir "msi-dialog.bmp"
+        Add-Type -AssemblyName System.Drawing
+        $picture = [System.Drawing.Image]::FromFile((Join-Path $artDir "msi-dialog.png"))
+        try { $picture.Save($msiDialog, [System.Drawing.Imaging.ImageFormat]::Bmp) }
+        finally { $picture.Dispose() }
+        $appIcon = Join-Path $iconDir "icon.ico"
+        $notice = Select-String -LiteralPath (Join-Path $repoRoot "NOTICE") -Pattern '^Copyright (\d{4} .+)$' | Select-Object -First 1
+        if ($null -eq $notice) { throw "NOTICE has no copyright line" }
         $windowsBundle = [ordered]@{
-            wix = [ordered]@{
-                version = $wixVersion
+            wix  = [ordered]@{
+                version         = $wixVersion
+                bannerPath      = (Join-Path $artDir "msi-banner.bmp")
+                dialogImagePath = $msiDialog
+            }
+            nsis = [ordered]@{
+                installerIcon   = $appIcon
+                uninstallerIcon = $appIcon
+                headerImage     = (Join-Path $artDir "header.bmp")
+                sidebarImage    = (Join-Path $artDir "sidebar.bmp")
+                installerHooks  = (Join-Path $artDir "hooks.nsh")
             }
         }
         if ($signingEnabled) {
@@ -358,9 +378,11 @@ try {
                     (Join-Path $iconDir "128x128.png"),
                     (Join-Path $iconDir "128x128@2x.png"),
                     (Join-Path $iconDir "icon.icns"),
-                    (Join-Path $iconDir "icon.ico")
+                    $appIcon
                 )
                 resources = $resourcesMap
+                # NSIS shows this under each page, in place of its own name.
+                copyright = "$([char]0xA9) $($notice.Matches[0].Groups[1].Value)"
                 windows   = $windowsBundle
             }
         } | ConvertTo-Json -Depth 8

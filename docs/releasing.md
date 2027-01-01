@@ -310,7 +310,10 @@ before, including a `.env.local` beside an existing `.env`, run
   producing `River-Pilot-windows-x86_64-setup.exe` (NSIS),
   `River-Pilot-windows-x86_64.msi` (WiX), `River-Pilot-windows-x86_64.zip`
   (portable), and `River-Pilot-windows-x86_64.tar.gz` (updater archive under
-  `"windows-x86_64"` in `latest.json`). All four are signed with
+  `"windows-x86_64"` in `latest.json`). Both installers take their pictures from
+  `scripts/windows-installer`, where `render.sh` redraws them on a Mac; the
+  `.exe` also takes the words of its first and last pages, from `hooks.nsh`.
+  All four files are signed with
   `TAURI_SIGNING_PRIVATE_KEY`, listed in `SHA256SUMS`, and SLSA-attested by
   `macos-release`. Optional Windows Authenticode signing (`scripts/sign-windows-artifacts.ps1`
   via Azure Artifact Signing) stays inert in CI until Entra OIDC is provisioned
