@@ -234,7 +234,10 @@ impl ChatClient {
         let (response, sent_at) = (sent.response, sent.sent_at);
         let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
         let routing = Routing::observe(self.endpoint(), body, response.headers())
-            .with_attempt(sent_at, auth_resends);
+            .with_attempt(sent_at, auth_resends)
+            .with_reasoning_replay(
+                self.reasoning_replay(body["model"].as_str().unwrap_or_default()),
+            );
         let _ = sink.send(StreamEvent::Answered(routing)).await;
         let mut diagnostics = StreamDiagnostics::new("chat", self.endpoint(), body, &response);
         let mut stream = response.bytes_stream();
@@ -377,6 +380,41 @@ impl ResponsesClient for ChatClient {
             }
         })
     }
+
+    fn reasoning_replay(&self, model: &str) -> crate::compaction::ReasoningReplay {
+        crate::compaction::ReasoningReplay::Chat {
+            source: self.dialect.reasoning_source(),
+            reasoning_text: self.dialect.reasoning_text,
+            open_router_model: self.dialect.open_router.then(|| model.to_owned()),
+        }
+    }
+}
+
+pub(crate) enum ReplayedReasoning<'a> {
+    OpenRouterDetails(&'a [Value]),
+    OpenRouterText(String),
+    Text(String),
+}
+
+pub(crate) fn replayed_reasoning<'a>(
+    item: &'a Reasoning,
+    source: &crate::item::ReasoningSource,
+    reasoning_text: bool,
+    open_router_model: Option<&str>,
+) -> Option<ReplayedReasoning<'a>> {
+    if item.source() != *source {
+        return None;
+    }
+    if let Some(model) = open_router_model
+        && let Some(step) = &item.native_step
+        && step["model"].as_str() == Some(model)
+    {
+        if let Some(details) = step["reasoning_details"].as_array() {
+            return Some(ReplayedReasoning::OpenRouterDetails(details));
+        }
+        return Some(ReplayedReasoning::OpenRouterText(item.text()));
+    }
+    reasoning_text.then(|| ReplayedReasoning::Text(item.text()))
 }
 
 /// The Chat Completions body for `request` to a server that reads `dialect`.
@@ -498,25 +536,28 @@ fn messages(request: &Request, dialect: &Dialect) -> Vec<Value> {
                     assistant["content"] = json!(content);
                 }
             },
-            Item::Reasoning(item) if item.source() == source => {
-                if dialect.open_router
-                    && let Some(step) = &item.native_step
-                    && step["model"] == request.model
-                {
-                    if let Some(details) = step["reasoning_details"].as_array() {
+            Item::Reasoning(item) => {
+                let open_router_model = dialect.open_router.then_some(request.model.as_str());
+                match replayed_reasoning(item, &source, dialect.reasoning_text, open_router_model) {
+                    Some(ReplayedReasoning::OpenRouterDetails(details)) => {
                         reasoning.details.extend_from_slice(details);
-                    } else {
-                        reasoning.text.push_str(&item.text());
+                        // A length stop may end the reply before any text or tool
+                        // call. Don't move its signature past a continuation prompt.
+                        let replies = if hold_reply { &mut held } else { &mut messages };
+                        open_assistant(replies, &mut reasoning);
                     }
-                    // A length stop may end the reply before any text or tool
-                    // call. Don't move its signature past a continuation prompt.
-                    let replies = if hold_reply { &mut held } else { &mut messages };
-                    open_assistant(replies, &mut reasoning);
-                } else if dialect.reasoning_text {
-                    reasoning.text.push_str(&item.text());
+                    Some(ReplayedReasoning::OpenRouterText(text)) => {
+                        reasoning.text.push_str(&text);
+                        let replies = if hold_reply { &mut held } else { &mut messages };
+                        open_assistant(replies, &mut reasoning);
+                    }
+                    Some(ReplayedReasoning::Text(text)) => {
+                        reasoning.text.push_str(&text);
+                    }
+                    None => {}
                 }
             }
-            Item::Reasoning(_) | Item::Other(_) => {}
+            Item::Other(_) => {}
             Item::FunctionCall(call) => {
                 if !held.is_empty() {
                     messages.append(&mut held);

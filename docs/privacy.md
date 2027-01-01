@@ -270,7 +270,9 @@ as iPhone and desktop. Reporting starts when the app reaches the screen,
 not during a background-only refresh. Like iPhone, there is no prompt or
 switch. Debug, Lab, unsigned and unconfigured builds never create a usage
 ID, queue events or send them. Android keeps the random installation ID
-in private storage excluded from backups. Clearing app data resets it.
+in private storage excluded from backups. Clearing app data resets it. The
+Android sample computer never reports analytics; its synthetic work stays on
+the phone and uses no host or model-provider connection.
 
 ## Mobile usage events
 

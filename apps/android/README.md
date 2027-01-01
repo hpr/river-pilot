@@ -432,8 +432,28 @@ serve different purposes; do not replace the existing release key merely to
 create the Play app.
 
 Before submitting, complete the Play listing and declarations using Android
-screenshots and the actual build's analytics configuration. The iOS review demo
-link is not implemented in Android: reviewers need the desktop pairing flow.
+screenshots and the actual build's analytics configuration.
+
+Reviewers can choose **Try a sample** on the welcome screen, or open
+`river-pilot://pair?demo`. No account, credentials, computer, or network connection
+is needed. The sample uses the regular Android screens with invented threads,
+questions, approvals, plans, briefs and pull requests. Messages, approvals,
+builds and merges only change the in-memory sample computer; they run no real
+commands. The sample never reports analytics, checks for APK updates, sends
+notifications or opens external links.
+
+The **Sample data** bar offers **Reset**, **Exit**, and **Connect**. Reset starts
+fresh; Exit returns to the user's existing computers; Connect opens the normal
+pairing flow. Sample preferences stay in memory and drafts/caches use a separate
+disposable directory. Leaving removes that directory, and it is never restored
+into a new sample. A real pairing link exits the sample and opens the usual
+confirmation. The sample's link is also accepted by the pairing screen's link
+field.
+
+For Google Play app access instructions, direct reviewers to **Try a sample**,
+then the Threads, Docs and Pull Requests tabs. They can answer the question in
+**Captain: Rapids**, approve or deny the request in **Uploads that time out**,
+send a message and create a thread. There is no login or expiring access code.
 
 Once the reviewed workflow is on the public repository's `main`, build a signed
 bundle using its existing protected signing secrets:
