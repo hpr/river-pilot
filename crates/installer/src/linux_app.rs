@@ -81,11 +81,7 @@ pub fn ensure(paths: &Paths) -> Result<()> {
         }
         set_mode(&path, mode)?;
     }
-    let icon = app.join("icon.png");
-    let installed = icon_path(&paths.home);
-    if icon.is_file() && fs_err::read(&icon).ok() != fs_err::read(&installed).ok() {
-        write_atomic(&installed, &fs_err::read(&icon)?)?;
-    }
+    install_icon(&app, &paths.home)?;
     Ok(())
 }
 
@@ -175,11 +171,62 @@ WantedBy=timers.target
     ]
 }
 
+fn icon_theme(home: &Path) -> PathBuf {
+    home.join(".local/share/icons/hicolor")
+}
+
 fn icon_path(home: &Path) -> PathBuf {
     let bundle_id = crate::flavor::current().bundle_id;
-    home.join(format!(
-        ".local/share/icons/hicolor/256x256/apps/{bundle_id}.png"
-    ))
+    icon_theme(home).join(format!("256x256/apps/{bundle_id}.png"))
+}
+
+fn install_icon(app: &Path, home: &Path) -> Result<()> {
+    install_icon_with(app, home, index_icons)
+}
+
+fn install_icon_with(app: &Path, home: &Path, mut index: impl FnMut(&Path)) -> Result<()> {
+    let icon = app.join("icon.png");
+    if !icon.is_file() {
+        return Ok(());
+    }
+    let installed = icon_path(home);
+    if fs_err::read(&icon).ok() != fs_err::read(&installed).ok() {
+        write_atomic(&installed, &fs_err::read(&icon)?)?;
+    }
+    // Refresh on every heal, not only a changed PNG: an older icon cache may
+    // not know the icon even when the installed file itself was already right.
+    index(&icon_theme(home));
+    Ok(())
+}
+
+/// Indexes the user's hicolor theme after installing or repairing its icon.
+/// GTK treats a cache as current from the theme root's mtime, which adding a
+/// file under `256x256/apps` does not change, so updating the PNG alone can
+/// leave GNOME showing its generic application icon.
+fn index_icons(theme: &Path) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "run to completion: gtk-update-icon-cache indexes the installed desktop icon"
+    )]
+    let indexed = Command::new("gtk-update-icon-cache")
+        .args(["--quiet", "--force", "--ignore-theme-index"])
+        .arg(theme)
+        .output();
+    match indexed {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => warn!(
+            theme = %theme.display(),
+            status = %output.status,
+            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+            "gtk-update-icon-cache failed; the desktop may keep its old River Pilot icon"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => warn!(
+            theme = %theme.display(),
+            %error,
+            "could not run gtk-update-icon-cache; the desktop may keep its old River Pilot icon"
+        ),
+    }
 }
 
 /// The app's menu entry, which also registers it for `river-pilot://` links
@@ -405,6 +452,23 @@ mod tests {
             "{entry}"
         );
         assert!(entry.contains("river-pilot-window\" %U\n"), "{entry}");
+    }
+
+    #[test]
+    fn every_heal_indexes_the_icon_theme_even_when_the_png_is_unchanged() {
+        let home = tempfile::tempdir().unwrap();
+        let app = home.path().join("bundle");
+        fs_err::create_dir_all(&app).unwrap();
+        fs_err::write(app.join("icon.png"), b"River Pilot icon").unwrap();
+        let mut indexed = Vec::new();
+        for _ in 0..2 {
+            install_icon_with(&app, home.path(), |theme| indexed.push(theme.to_owned())).unwrap();
+        }
+        assert_eq!(
+            fs_err::read(icon_path(home.path())).unwrap(),
+            b"River Pilot icon"
+        );
+        assert_eq!(indexed, [icon_theme(home.path()), icon_theme(home.path())]);
     }
 
     #[cfg(target_os = "linux")]
