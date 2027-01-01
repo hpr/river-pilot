@@ -1113,21 +1113,30 @@ impl MessagesClient {
         instructions: &str,
         input: String,
     ) -> Result<Option<String>> {
-        let body = json!({
-            "model": model,
-            "max_tokens": PREVIEW_OUTPUT_TOKENS,
-            "system": instructions,
-            "messages": [{"role": "user", "content": [{"type": "text", "text": input}]}],
-            "tools": [],
-            "stream": true,
-        });
+        let request = Request::preview(model, instructions, input, None);
+        Ok(self.preview(&request).await?.preview_text())
+    }
+
+    async fn preview(&self, request: &Request) -> Result<Completion> {
+        let mut request = request.clone();
+        request.thread = None;
+        request.tools.clear();
+        request.tools_read_only = true;
+        request.force_tools_none = true;
+        request.web_search = None;
+        let mut body = body_at(&request, &self.endpoint().base_url)?;
+        if let Some(object) = body.as_object_mut() {
+            // No conversation cache key, adaptive thinking, or unbounded answer.
+            object.remove("thinking");
+            object.insert("max_tokens".into(), json!(PREVIEW_OUTPUT_TOKENS));
+        }
+        self.dialect.check_size(&body)?;
         let (sink, events) = tokio::sync::mpsc::channel(1);
         drop(events);
         let stalled = AtomicBool::new(false);
-        let done = self
+        Ok(self
             .stream_once(&body, &sink, &stalled, Some(PREVIEW_STREAM_BYTES), None)
-            .await?;
-        Ok(done.preview_text())
+            .await?)
     }
 
     async fn stream_once(
@@ -1828,6 +1837,13 @@ impl OpenBlock {
 }
 
 impl ResponsesClient for MessagesClient {
+    fn bounded_stream<'a>(
+        &'a self,
+        request: &'a Request,
+    ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+        Box::pin(self.preview(request))
+    }
+
     fn stream<'a>(
         &'a self,
         request: &'a Request,

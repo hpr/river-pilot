@@ -2259,7 +2259,7 @@ pub(crate) async fn dispatch_with_receipt(
                 bail!("Only the human user can approve team sharing widening");
             }
             if allow && state.agent.is_human_only_approval(&request) && !ok {
-                bail!("Only the user can approve a link that anyone can open.");
+                bail!("Only the human user can approve this request");
             }
             if allow
                 && let Some(expected) = state.agent.required_share_digest(&request)

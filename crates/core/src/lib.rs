@@ -394,6 +394,7 @@ mod share_public_tests;
 pub mod sharing;
 #[cfg(all(test, unix))]
 mod sharing_tests;
+mod shell_review;
 pub mod simulator;
 pub mod sleep;
 #[cfg(test)]

@@ -119,6 +119,82 @@ fn chat_typography_rejects_invalid_values_without_replacing_the_saved_setting() 
 }
 
 #[test]
+fn shell_review_is_opt_in_bounded_and_rollback_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let setting = dir.path().join("shell-review.toml");
+    fs_err::write(&path, "defaultModel = \"gpt-5.5\"\n").unwrap();
+
+    assert_eq!(
+        load(&path).unwrap().shell_review,
+        crate::config::ShellReviewConfig::default()
+    );
+    assert!(!setting.exists());
+    let config = patch_file(&path, json!({"shellReview": {"enabled": true}})).unwrap();
+    assert!(config.shell_review.enabled);
+    assert_eq!(config.shell_review.timeout_seconds, 20);
+    assert_eq!(
+        fs_err::read_to_string(&path).unwrap(),
+        "defaultModel = \"gpt-5.5\"\n"
+    );
+    toml::from_str::<Config>(&fs_err::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        fs_err::read_to_string(&setting).unwrap(),
+        "enabled = true\ntimeoutSeconds = 20\n"
+    );
+
+    let config = patch_file(
+        &path,
+        json!({"shellReview": {"timeoutSeconds": 45}, "daily": true}),
+    )
+    .unwrap();
+    assert!(config.shell_review.enabled);
+    assert_eq!(config.shell_review.timeout_seconds, 45);
+    assert!(config.daily);
+    assert!(
+        fs_err::read_to_string(&setting)
+            .unwrap()
+            .contains("timeoutSeconds = 45\n")
+    );
+    assert_eq!(
+        json!(load(&path).unwrap())["shellReview"],
+        json!({"enabled": true, "timeoutSeconds": 45})
+    );
+
+    // A rejected later patch restores both the side file and main config.
+    assert!(
+        patch_file(
+            &path,
+            json!({"shellReview": {"timeoutSeconds": 60}, "editor": {"fontSize": 0}})
+        )
+        .is_err()
+    );
+    assert_eq!(load(&path).unwrap().shell_review.timeout_seconds, 45);
+    assert!(patch_file(&path, json!({"shellReview": {"timeoutSeconds": 0}})).is_err());
+    assert!(patch_file(&path, json!({"shellReview": {"timeoutSeconds": 301}})).is_err());
+    assert!(patch_file(&path, json!({"shellReview": {"unknown": true}})).is_err());
+    assert!(load(&path).unwrap().shell_review.enabled);
+    assert_eq!(load(&path).unwrap().shell_review.timeout_seconds, 45);
+
+    fs_err::write(&setting, "enabled = true\ntimeoutSeconds = 0\n").unwrap();
+    let error = format!("{:#}", load(&path).unwrap_err());
+    assert!(error.contains("shell-review.toml"), "{error}");
+    assert!(error.contains("1 to 300"), "{error}");
+    // A settings event naming the side file is recognized by WatchedSettings.
+    let watched = crate::config::WatchedSettings::beside(&path);
+    assert!(
+        watched.matches(
+            &notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Data(
+                notify::event::DataChange::Any
+            ),))
+            .add_path(fs_err::canonicalize(&setting).unwrap())
+        )
+    );
+    fs_err::remove_file(&setting).unwrap();
+    assert!(!load(&path).unwrap().shell_review.enabled);
+}
+
+#[test]
 fn send_after_turn_lives_in_its_own_file_so_config_toml_stays_rollback_readable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

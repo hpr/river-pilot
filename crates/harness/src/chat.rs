@@ -23,10 +23,11 @@ use crate::{
         Role,
     },
     responses::{
-        Authorizer, Completion, Endpoint, EventSink, ModelEntry, Request, RequestError,
-        ResponsesClient, RetryPolicy, Routing, SentResponse, SessionAuth, SharedBackoff, SseFrames,
-        StreamDiagnostics, StreamEvent, StreamPhase, Usage, affordable_output, format_http_error,
-        quota_error, read_http_error, retry_after, with_retries_with,
+        Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
+        PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
+        SentResponse, SessionAuth, SharedBackoff, SseFrames, StreamDiagnostics, StreamEvent,
+        StreamPhase, Usage, affordable_output, format_http_error, quota_error, read_http_error,
+        retry_after, with_retries_with,
     },
     tools::BoxFuture,
 };
@@ -156,13 +157,26 @@ impl ChatClient {
     async fn send(
         &self,
         body: &Value,
+        one_shot: bool,
         resends: Option<&AtomicU32>,
     ) -> Result<SentResponse, RequestError> {
-        let send = self.authorizer.send(
-            "chat/completions",
-            |http| self.completion_request(http, body),
-            resends,
-        );
+        let send = async {
+            if one_shot {
+                self.authorizer
+                    .send_once("chat/completions", |http| {
+                        self.completion_request(http, body)
+                    })
+                    .await
+            } else {
+                self.authorizer
+                    .send(
+                        "chat/completions",
+                        |http| self.completion_request(http, body),
+                        resends,
+                    )
+                    .await
+            }
+        };
         let sent = tokio::time::timeout(self.retry.first_event_timeout, send)
             .await
             .map_err(|_| {
@@ -176,6 +190,14 @@ impl ChatClient {
             return Ok(sent);
         }
         let response = sent.response;
+        if one_shot {
+            // A provider error body can repeat the reviewed command. Record only the status.
+            tracing::info!(
+                http_status = status.as_u16(),
+                "one-shot chat completion rejected"
+            );
+            return Err(RequestError::Terminal(format!("HTTP {status}")));
+        }
         let quota = self.dialect.quota_exhausted(response.headers());
         let after = retry_after(response.headers());
         let repeatable = self.dialect.repeatable(response.headers());
@@ -228,9 +250,10 @@ impl ChatClient {
         &self,
         body: &Value,
         sink: &EventSink,
+        mut byte_budget: Option<usize>,
         resends: Option<&AtomicU32>,
     ) -> Result<Completion, RequestError> {
-        let sent = self.send(body, resends).await?;
+        let sent = self.send(body, byte_budget.is_some(), resends).await?;
         let (response, sent_at) = (sent.response, sent.sent_at);
         let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
         let routing = Routing::observe(self.endpoint(), body, response.headers())
@@ -257,7 +280,7 @@ impl ChatClient {
                     chunk
                 }
             };
-            frames.push(&chunk);
+            frames.push_bounded(&chunk, &mut byte_budget)?;
             while let Some(frame) = frames.next_frame()? {
                 let data = frame
                     .lines()
@@ -304,9 +327,35 @@ impl ChatClient {
             "stream ended before the completion finished".to_owned(),
         ))
     }
+    /// One independent, tool-free bounded request, sent once with no refresh retry.
+    async fn preview(&self, request: &Request) -> Result<Completion> {
+        let mut request = request.clone();
+        request.thread = None;
+        request.tools.clear();
+        request.tools_read_only = true;
+        request.force_tools_none = true;
+        request.web_search = None;
+        let mut body = body(&request, &self.dialect);
+        if let Some(object) = body.as_object_mut() {
+            // No conversation cache key, usage-only optional field, or unbounded answer.
+            object.remove("prompt_cache_key");
+            object.remove("stream_options");
+            object.insert("max_tokens".into(), json!(PREVIEW_OUTPUT_TOKENS));
+        }
+        self.dialect.check_size(&body)?;
+        let (sink, events) = tokio::sync::mpsc::channel(1);
+        drop(events);
+        Ok(self
+            .stream_once(&body, &sink, Some(PREVIEW_STREAM_BYTES), None)
+            .await?)
+    }
 }
 
 impl ResponsesClient for ChatClient {
+    fn bounded_stream<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<Completion>> {
+        Box::pin(self.preview(request))
+    }
+
     fn stream<'a>(
         &'a self,
         request: &'a Request,
@@ -337,7 +386,7 @@ impl ResponsesClient for ChatClient {
                     self.backoff.as_deref(),
                     self.provider_name.as_deref(),
                     &request.model,
-                    |_| self.stream_once(&body, &sink, Some(&resends)),
+                    |_| self.stream_once(&body, &sink, None, Some(&resends)),
                 )
                 .await;
                 let refused = match result.as_ref().map_err(|error| error.downcast_ref()) {

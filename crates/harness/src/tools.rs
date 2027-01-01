@@ -217,6 +217,31 @@ mod image_base64 {
     }
 }
 
+/// Exact arguments for one `bash` call and its execution context.
+pub struct ShellReviewRequest<'a> {
+    pub name: &'a str,
+    pub arguments: &'a serde_json::Value,
+    pub cwd: &'a Path,
+    pub class: Class,
+}
+
+/// Synthetic progress, persisted by the core as a trace row rather than a
+/// reviewer thread or an insertion into the acting model's history.
+#[derive(Clone, Debug)]
+pub struct ShellReviewProgress {
+    pub call_id: String,
+    pub tool: String,
+    pub state: ShellReviewState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ShellReviewState {
+    Running,
+    Allowed,
+    Ask { reason: String },
+    Cancelled,
+}
+
 /// A child result awaiting the thread's review: the child and the delivery
 /// the review is of, so the child's next result is a new review.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -224,6 +249,14 @@ pub struct PendingReview {
     pub thread: String,
     /// `None` for a result from an owner from before deliveries had ids.
     pub delivery: Option<String>,
+}
+
+/// The advisory result of a pre-execution shell review. An `allow` cannot
+/// satisfy policy or human approval, and no verdict grants any authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellReviewDecision {
+    Allow,
+    Ask { reason: String },
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +298,41 @@ pub trait Host: Send + Sync {
     /// The approval policy now; read before every tool call so a change
     /// applies to the next call.
     fn policy(&self) -> Policy;
+
+    /// Review the exact serialized shell operation with the current thread's
+    /// model, before any shell approval or execution. Failures become `Ask`;
+    /// no reviewer failure can grant authority or masquerade as a denial.
+    fn review_shell<'a>(
+        &'a self,
+        request: crate::ShellReviewRequest<'a>,
+    ) -> BoxFuture<'a, ShellReviewDecision> {
+        let _ = request;
+        Box::pin(async {
+            ShellReviewDecision::Ask {
+                reason: "This host cannot review shell commands. Allow or decline this command yourself.".into(),
+            }
+        })
+    }
+
+    /// A model escalation always needs a fresh human decision, even if the
+    /// user previously allowed unrelated shell commands for this thread.
+    /// The default fails closed: a host that enables review must implement this.
+    fn approve_shell_review<'a>(
+        &'a self,
+        request: Approval,
+        reason: &'a str,
+    ) -> BoxFuture<'a, bool> {
+        let _ = (request, reason);
+        Box::pin(async { false })
+    }
+
+    /// Progress for a review, kept out of the reviewer's model history.
+    fn review_progress(&self, _progress: crate::ShellReviewProgress) {}
+
+    /// Whether shell review is currently enabled for this host.
+    fn shell_review_enabled(&self) -> bool {
+        false
+    }
 
     /// Optional pre-approval availability check for a host tool. Returning
     /// `Some(reason)` fails the tool call immediately with `Error: {reason}`

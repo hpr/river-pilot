@@ -36,6 +36,7 @@ after a rollback.
 | `status-bar.toml` | Which widgets the status bar shows, and where ([Appearance](appearance.md#status-bar-widgets)) |
 | `web-links.toml` | Whether a web link you open goes to your default browser instead of a browser tab ([Web links](#web-links)) |
 | `review-effort.toml` | The reasoning effort of reviewer threads ([Reviewer threads](agents.md#the-reviewer-model)) |
+| `shell-review.toml` | Opt-in pre-execution shell review with the acting thread's model ([LLM shell-command review](shell-review.md)) |
 | `memory.toml`, `memory-agent.toml` | Agent memory ([Memory](memory.md)) |
 | `http.toml` | Set `http1Only = true` to force HTTP/1.1 behind a proxy that breaks HTTP/2 ([Providers](providers.md#model-gateway-outages)) |
 | `themes/` | Your own themes, read on the machine the window runs on ([Appearance](appearance.md#your-own-theme)) |

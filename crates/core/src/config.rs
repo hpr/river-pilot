@@ -296,6 +296,10 @@ pub struct Config {
     /// Experimental Daily (`crate::daily`): the Daily view, the `daily` tool
     /// for every thread, and chat pointers. Off keeps the data.
     pub daily: bool,
+    /// Model review from `shell-review.toml`, kept out of strict config.toml
+    /// so rolling back to an older build cannot reject the whole config.
+    #[serde(skip_deserializing)]
+    pub shell_review: ShellReviewConfig,
     /// The nudge a non-persistent thread gets when it goes idle with an
     /// open task (`nudge.rs`).
     pub nudge: Nudge,
@@ -316,6 +320,46 @@ pub struct Config {
 /// ones, resolved like `Config::model_info`. Gemini spends most of a turn in
 /// long silent model calls, so a steer preempts them; every other model
 /// splices.
+pub const DEFAULT_SHELL_REVIEW_TIMEOUT_SECONDS: u64 = 20;
+pub const MAX_SHELL_REVIEW_TIMEOUT_SECONDS: u64 = 300;
+
+/// Per-host, opt-in model review. It is stored in `shell-review.toml` beside
+/// `config.toml`; an absent file or field preserves the prior disabled behavior.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct ShellReviewConfig {
+    pub enabled: bool,
+    /// Bounds the entire stateless call, including provider retries and stream reading.
+    #[serde(alias = "timeout_seconds", deserialize_with = "shell_review_timeout")]
+    pub timeout_seconds: u64,
+}
+
+fn shell_review_timeout<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let seconds = u64::deserialize(deserializer)?;
+    if (1..=MAX_SHELL_REVIEW_TIMEOUT_SECONDS).contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(D::Error::custom(format_args!(
+            "timeoutSeconds must be from 1 to {MAX_SHELL_REVIEW_TIMEOUT_SECONDS}"
+        )))
+    }
+}
+
+impl ShellReviewConfig {
+    pub fn timeout(self) -> Duration {
+        Duration::from_secs(self.timeout_seconds)
+    }
+}
+
+impl Default for ShellReviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timeout_seconds: DEFAULT_SHELL_REVIEW_TIMEOUT_SECONDS,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Steering {
     pub(crate) models: BTreeMap<String, SamplingSteer>,
@@ -993,6 +1037,7 @@ macro_rules! impl_side_file {
 }
 
 impl_side_file!(Composer, "composer.toml", "composer");
+impl_side_file!(ShellReviewConfig, "shell-review.toml", "shell review");
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1992,6 +2037,7 @@ impl Default for Config {
             warp_styling: false,
             page_replies: false,
             daily: false,
+            shell_review: ShellReviewConfig::default(),
             nudge: Nudge::default(),
             pigeon_post: false,
             search: Search::default(),
@@ -2634,6 +2680,7 @@ fn load_side_files(config: &mut Config, path: &Path) -> Result<()> {
     config.compaction = Compaction::load(path)?;
     config.ticks = Ticks::load(path)?;
     config.http = Http::load(path)?;
+    config.shell_review = ShellReviewConfig::load(path)?;
     config.send_after_turn = SendAfterTurn::load(path)?;
     config.auto_overflow_to_wallet = ProviderOverflow::load(path)?.auto_overflow_to_wallet;
     config.code_mode = CodeModeSetting::load(path)?.code_mode;
@@ -2729,6 +2776,7 @@ fn resolve_config(mut settings: Value, apply_env: bool) -> Result<Config> {
     let root = base.as_object_mut().expect("config object");
     root.remove("keys");
     root.remove("keybindings");
+    root.remove("shellReview");
     root.remove("sendAfterTurn");
     root.remove("autoOverflowToWallet");
     root.remove("codeMode");
@@ -4764,6 +4812,7 @@ impl WatchedSettings {
             settings.want(&folder, WatchFor::Contents);
             for file in [
                 path.to_path_buf(),
+                ShellReviewConfig::path(path),
                 crate::keybindings::file(path),
                 SendAfterTurn::path(path),
                 ProviderOverflow::path(path),
@@ -5756,6 +5805,11 @@ fn patch_locked(
     );
     let side_patches: &[SidePatch] = &[
         ("composer", Composer::path, Composer::patch),
+        (
+            "shellReview",
+            ShellReviewConfig::path,
+            ShellReviewConfig::patch,
+        ),
         ("sendAfterTurn", SendAfterTurn::path, SendAfterTurn::patch),
         (
             "autoOverflowToWallet",

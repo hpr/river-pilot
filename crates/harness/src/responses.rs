@@ -786,6 +786,22 @@ pub trait ResponsesClient: Send + Sync {
         sink: EventSink,
     ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>>;
 
+    /// A tool-free, independent request with a bounded response stream. Only
+    /// the provider's native preview implementation can bound every byte it
+    /// buffers. An unimplemented client fails closed, never accepts a verdict
+    /// from an unbounded stream.
+    fn bounded_stream<'a>(
+        &'a self,
+        _request: &'a Request,
+    ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+        Box::pin(async {
+            Err(RequestError::Terminal(
+                "this client cannot bound a one-shot response stream".into(),
+            )
+            .into())
+        })
+    }
+
     /// Whether this client omits `Request::tools` when `Request::tools_read_only`
     /// is set (for example Gemini's Interactions API).
     fn omits_tools_on_read_only(&self, _model: &str) -> bool {
@@ -3037,8 +3053,23 @@ impl HttpClient {
         input: String,
         effort: Option<&str>,
     ) -> Result<Option<String>> {
-        let effort = effort.filter(|_| supports_reasoning_effort(model));
-        let request = Request::preview(model, instructions, input, effort);
+        let request = Request::preview(
+            model,
+            instructions,
+            input,
+            effort.filter(|_| supports_reasoning_effort(model)),
+        );
+        Ok(self.preview(&request).await?.preview_text())
+    }
+
+    /// A bounded version of the caller's exact tool-free, thread-free request.
+    async fn preview(&self, request: &Request) -> Result<Completion> {
+        let mut request = request.clone();
+        request.thread = None;
+        request.tools.clear();
+        request.tools_read_only = true;
+        request.force_tools_none = true;
+        request.web_search = None;
         let mut body = request.body_for(&self.dialect);
         // Previews have no follow-up turn that could use a reasoning summary or encrypted state.
         body["include"] = json!([]);
@@ -3048,7 +3079,7 @@ impl HttpClient {
         if let Some(body) = body.as_object_mut() {
             body.remove("prompt_cache_key");
         }
-        if let Some(effort) = effort {
+        if let Some(effort) = request.effort.as_deref() {
             body["reasoning"] = json!({"effort":effort});
         }
         // A ChatGPT seat takes no output-token cap; the stream budget bounds it.
@@ -3062,7 +3093,7 @@ impl HttpClient {
         let done = self
             .stream_once(&body, &sink, Some(PREVIEW_STREAM_BYTES), None)
             .await?;
-        Ok(done.preview_text())
+        Ok(done)
     }
 
     /// The models `GET <base>/models` lists.
@@ -3394,6 +3425,13 @@ pub(crate) fn parse_frame(frame: &str) -> Result<Option<Value>, RequestError> {
 }
 
 impl ResponsesClient for HttpClient {
+    fn bounded_stream<'a>(
+        &'a self,
+        request: &'a Request,
+    ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+        Box::pin(self.preview(request))
+    }
+
     fn stream<'a>(
         &'a self,
         request: &'a Request,

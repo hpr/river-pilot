@@ -5931,6 +5931,408 @@ fn host() -> Arc<TestHost> {
     })
 }
 
+#[cfg(not(target_os = "windows"))]
+struct ShellReviewHost {
+    base: TestHost,
+    enabled: bool,
+    verdict: Option<river_pilot_harness::ShellReviewDecision>,
+    review_approve: bool,
+    hold: std::sync::atomic::AtomicBool,
+    reviews: Mutex<Vec<Value>>,
+    escalations: Mutex<Vec<(Approval, String)>>,
+    hard_refusal: Mutex<Option<String>>,
+    progress: Mutex<Vec<river_pilot_harness::ShellReviewState>>,
+    started: tokio::sync::Notify,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl ShellReviewHost {
+    fn new(
+        enabled: bool,
+        verdict: Option<river_pilot_harness::ShellReviewDecision>,
+        approve: bool,
+        review_approve: bool,
+        policy: Policy,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            base: TestHost {
+                approve,
+                approvals: Mutex::new(Vec::new()),
+                calls: Mutex::new(Vec::new()),
+                policy,
+            },
+            enabled,
+            verdict,
+            review_approve,
+            hold: std::sync::atomic::AtomicBool::new(false),
+            reviews: Mutex::new(Vec::new()),
+            escalations: Mutex::new(Vec::new()),
+            hard_refusal: Mutex::new(None),
+            progress: Mutex::new(Vec::new()),
+            started: tokio::sync::Notify::new(),
+        })
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+impl Host for ShellReviewHost {
+    fn specs(&self) -> Vec<Spec> {
+        self.base.specs()
+    }
+
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Value,
+        input_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Value>> {
+        self.base.call(name, arguments, input_id)
+    }
+
+    fn approve<'a>(&'a self, request: Approval) -> BoxFuture<'a, bool> {
+        self.base.approve(request)
+    }
+
+    fn refusal<'a>(
+        &'a self,
+        _name: &'a str,
+        _arguments: &'a Value,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move { self.hard_refusal.lock().clone() })
+    }
+
+    fn policy(&self) -> Policy {
+        self.base.policy()
+    }
+
+    fn shell_review_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn review_shell<'a>(
+        &'a self,
+        request: river_pilot_harness::ShellReviewRequest<'a>,
+    ) -> BoxFuture<'a, river_pilot_harness::ShellReviewDecision> {
+        Box::pin(async move {
+            self.reviews.lock().push(json!({
+                "name": request.name,
+                "arguments": request.arguments,
+                "cwd": request.cwd,
+                "class": format!("{:?}", request.class),
+            }));
+            self.started.notify_one();
+            if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending().await
+            } else {
+                self.verdict.clone().unwrap_or_else(|| {
+                    river_pilot_harness::ShellReviewDecision::Ask {
+                        reason: "The model did not return a usable review. Allow or decline this command yourself.".into(),
+                    }
+                })
+            }
+        })
+    }
+
+    fn approve_shell_review<'a>(
+        &'a self,
+        request: Approval,
+        reason: &'a str,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            self.escalations.lock().push((request, reason.to_owned()));
+            self.review_approve
+        })
+    }
+
+    fn review_progress(&self, progress: river_pilot_harness::ShellReviewProgress) {
+        self.progress.lock().push(progress.state);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn review_turn<F>(
+    host: &Arc<ShellReviewHost>,
+    dir: &std::path::Path,
+    command: F,
+) -> (tempfile::TempDir, Vec<Event>)
+where
+    F: FnOnce(&std::path::Path) -> String,
+{
+    let dir = tempfile::tempdir_in(dir).unwrap();
+    let command = command(dir.path());
+    let client = Scripted::new(vec![
+        vec![call(
+            "shell-review-test",
+            "bash",
+            json!({"command":command}),
+        )],
+        vec![assistant("done")],
+    ]);
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        settings(dir.path()),
+        History::default(),
+        client,
+        host.clone(),
+        tx,
+    );
+    let events = async {
+        say(&handle, "run").await;
+        drain_until(&mut events, idle).await
+    }
+    .await;
+    (dir, events)
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn shell_review_auto_allow_runs_exactly_once_with_progress() {
+    use river_pilot_harness::{ShellReviewDecision, ShellReviewState};
+    let dir = tempfile::tempdir().unwrap();
+    let host = ShellReviewHost::new(
+        true,
+        Some(ShellReviewDecision::Allow),
+        false,
+        false,
+        Policy::default(),
+    );
+    let (work, events) = review_turn(&host, dir.path(), |work| {
+        format!("printf once >> {}/marker", work.display())
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("marker")).unwrap(),
+        "once"
+    );
+    assert_eq!(host.reviews.lock().len(), 1);
+    assert_eq!(
+        host.reviews.lock()[0]["cwd"],
+        serde_json::to_value(work.path()).unwrap()
+    );
+    assert_eq!(
+        host.reviews.lock()[0]["arguments"]["command"],
+        format!("printf once >> {}/marker", work.path().display())
+    );
+    assert!(host.base.approvals.lock().is_empty());
+    assert!(host.escalations.lock().is_empty());
+    assert_eq!(
+        host.progress.lock().as_slice(),
+        &[ShellReviewState::Running, ShellReviewState::Allowed]
+    );
+    assert!(
+        outputs(&events)
+            .iter()
+            .all(|(_, output)| !output.starts_with("Error:"))
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn shell_review_allow_never_replaces_the_normal_human_policy() {
+    use river_pilot_harness::{Auto, Policy};
+    let dir = tempfile::tempdir().unwrap();
+    let policy = Policy {
+        edits: Auto::Auto,
+        shell: Auto::Ask,
+    };
+    for approve in [false, true] {
+        let host = ShellReviewHost::new(
+            true,
+            Some(river_pilot_harness::ShellReviewDecision::Allow),
+            approve,
+            false,
+            policy,
+        );
+        let (work, _) = review_turn(&host, dir.path(), |work| {
+            format!("printf ran > {}/marker", work.display())
+        })
+        .await;
+        assert_eq!(host.reviews.lock().len(), 1);
+        assert_eq!(host.base.approvals.lock().len(), 1);
+        assert!(host.escalations.lock().is_empty());
+        assert_eq!(work.path().join("marker").exists(), approve);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn shell_review_ask_blocks_until_explicit_fresh_consent() {
+    use river_pilot_harness::ShellReviewDecision;
+    let dir = tempfile::tempdir().unwrap();
+    let reason = "Deletes a shared external repository.";
+    for consent in [false, true] {
+        let host = ShellReviewHost::new(
+            true,
+            Some(ShellReviewDecision::Ask {
+                reason: reason.to_owned(),
+            }),
+            true,
+            consent,
+            Policy::default(),
+        );
+        let (work, _) = review_turn(&host, dir.path(), |work| {
+            format!("printf dangerous > {}/marker", work.display())
+        })
+        .await;
+        assert_eq!(host.base.approvals.lock().len(), 0, "Auto is not bypassed");
+        assert_eq!(host.escalations.lock().len(), 1);
+        let (approval, shown) = &host.escalations.lock()[0];
+        assert_eq!(shown, reason);
+        assert_eq!(approval.arguments, host.reviews.lock()[0]["arguments"]);
+        assert_eq!(work.path().join("marker").exists(), consent);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn every_nested_code_mode_shell_is_reviewed_before_execution() {
+    river_pilot_harness::code_mode::set_worker_program(std::path::PathBuf::from(env!(
+        "CARGO_BIN_EXE_river-pilot-code-mode-worker"
+    )));
+    let dir = tempfile::tempdir().unwrap();
+    let host = ShellReviewHost::new(
+        true,
+        Some(river_pilot_harness::ShellReviewDecision::Allow),
+        false,
+        false,
+        Policy::default(),
+    );
+    let client = Scripted::new(vec![
+        vec![call(
+            "exec",
+            "exec",
+            json!({"code":"await tools.bash({command: \"printf one >> first\"}); await tools.bash({command: \"printf two >> second\"});"}),
+        )],
+        vec![assistant("done")],
+    ]);
+    let mut cfg = settings(dir.path());
+    cfg.code_mode = true;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(cfg, History::default(), client, host.clone(), tx);
+    say(&handle, "run").await;
+    let events = drain_until(&mut events, idle).await;
+    assert_eq!(
+        host.reviews.lock().len(),
+        2,
+        "outputs: {:?}",
+        outputs(&events)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("first")).unwrap(),
+        "one"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("second")).unwrap(),
+        "two"
+    );
+    assert!(
+        outputs(&events)
+            .iter()
+            .all(|(_, output)| !output.starts_with("Error:"))
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn disabled_review_and_hard_refusals_preserve_the_old_pipeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = ShellReviewHost::new(false, None, false, false, Policy::default());
+    let (work, _) = review_turn(&host, dir.path(), |_| "printf legacy > marker".to_owned()).await;
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("marker")).unwrap(),
+        "legacy"
+    );
+    assert!(host.reviews.lock().is_empty());
+    let host = ShellReviewHost::new(
+        true,
+        Some(river_pilot_harness::ShellReviewDecision::Allow),
+        true,
+        true,
+        Policy::default(),
+    );
+    *host.hard_refusal.lock() = Some("the hard refusal wins".into());
+    let (work, events) =
+        review_turn(&host, dir.path(), |_| "printf must-not-run > marker".into()).await;
+    assert!(!work.path().join("marker").exists());
+    assert!(host.reviews.lock().is_empty());
+    assert!(host.progress.lock().is_empty());
+    assert!(host.base.approvals.lock().is_empty());
+    assert!(host.escalations.lock().is_empty());
+    assert!(
+        outputs(&events)
+            .iter()
+            .any(|(_, output)| output == "Error: the hard refusal wins")
+    );
+}
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn unusable_review_requires_fresh_human_approval_before_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    for consent in [false, true] {
+        let host = ShellReviewHost::new(true, None, true, consent, Policy::default());
+        let (work, _) = review_turn(&host, dir.path(), |_| "printf ran > marker".into()).await;
+        assert_eq!(work.path().join("marker").exists(), consent);
+        assert_eq!(host.reviews.lock().len(), 1);
+        assert!(host.base.approvals.lock().is_empty());
+        assert_eq!(host.escalations.lock().len(), 1);
+        assert_eq!(
+            host.progress.lock().as_slice(),
+            &[
+                river_pilot_harness::ShellReviewState::Running,
+                river_pilot_harness::ShellReviewState::Ask {
+                    reason: "The model did not return a usable review. Allow or decline this command yourself.".into(),
+                },
+            ]
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn cancelling_an_inflight_review_is_not_a_denial_and_never_executes() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir_in(dir.path()).unwrap();
+    let client = Scripted::new(vec![vec![call(
+        "shell-review-test",
+        "bash",
+        json!({"command": "printf ran > marker"}),
+    )]]);
+    let host = ShellReviewHost::new(true, None, true, true, Policy::default());
+    host.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        settings(work.path()),
+        History::default(),
+        client,
+        host.clone(),
+        tx,
+    );
+    say(&handle, "run").await;
+    host.started.notified().await;
+    assert!(handle.cancel("shell-review-test").is_ok());
+    let events = drain_until(&mut events, idle).await;
+    assert!(!work.path().join("marker").exists());
+    assert!(host.base.approvals.lock().is_empty());
+    assert!(host.escalations.lock().is_empty());
+    assert_eq!(
+        host.progress.lock().as_slice(),
+        &[
+            river_pilot_harness::ShellReviewState::Running,
+            river_pilot_harness::ShellReviewState::Cancelled,
+        ]
+    );
+    assert!(
+        outputs(&events)
+            .iter()
+            .any(|(_, text)| text.contains("Canceled by the user"))
+    );
+    assert!(
+        outputs(&events)
+            .iter()
+            .all(|(_, text)| !text.contains("approval"))
+    );
+}
+
 async fn say(handle: &river_pilot_harness::Handle, text: &str) {
     handle
         .send(Input::User {

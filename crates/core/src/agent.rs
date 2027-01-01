@@ -2074,6 +2074,24 @@ impl Agent {
             .is_some_and(|(handle, _)| handle.pending())
     }
 
+    pub(crate) fn shell_review_model(
+        agent: &Agent,
+        core: &Core,
+        thread_id: &str,
+    ) -> Result<(String, u64)> {
+        let thread = core.state.store.lock().thread(thread_id)?;
+        let config = core.state.config.lock().clone();
+        let shape = if let Some((_, shape)) = agent.handles.lock().get(thread_id).cloned() {
+            // A running session kept the shape it was started with, even if
+            // the default model or catalog changed after that.
+            shape
+        } else {
+            TurnShape::of(&thread, &config).with_catalog(&config, &core.state.catalog)
+        };
+        config.validate_context_window(&shape.model, thread.context_window)?;
+        Ok((shape.model, shape.window))
+    }
+
     /// For a stop whose wait for a waiting input expired: once the session has
     /// handled that input, stops the turn it began, and only that turn. It is
     /// the work this stop was for while the thread is still stopped (its
@@ -2571,6 +2589,15 @@ impl Agent {
             let mut approvals = self.approvals.lock();
             // A request that already ended is refused here, before anything is stored.
             let rule = grantable(&approvals.pending, thread_id, id)?;
+            if approvals
+                .pending
+                .get(id)
+                .is_some_and(|pending| pending.human_only)
+            {
+                anyhow::bail!(
+                    "This approval requires a fresh decision and cannot be saved as a standing grant."
+                );
+            }
             if let Some(pending) = approvals.pending.get_mut(id) {
                 pending.claim = Some(claim);
             }
@@ -2690,7 +2717,9 @@ impl Agent {
     pub fn allow_pending(&self, thread_id: &str, rule: ApprovalRule) {
         self.resolve_pending(
             true,
-            |pending| pending.thread == thread_id && pending.reason == Some(rule),
+            |pending| {
+                !pending.human_only && pending.thread == thread_id && pending.reason == Some(rule)
+            },
             |_| {},
         );
     }
@@ -2719,13 +2748,36 @@ impl Agent {
     /// allowed its rule for the rest of `thread_id`. A thread row that
     /// cannot be read allows nothing.
     pub async fn tool_approval(&self, core: &Core, thread_id: &str, request: Approval) -> bool {
+        self.tool_approval_inner(core, thread_id, request, None)
+            .await
+    }
+
+    /// A model escalation never consumes or saves a standing command grant.
+    pub async fn shell_review_approval(
+        &self,
+        core: &Core,
+        thread_id: &str,
+        request: Approval,
+        review_reason: String,
+    ) -> bool {
+        self.tool_approval_inner(core, thread_id, request, Some(&review_reason))
+            .await
+    }
+
+    async fn tool_approval_inner(
+        &self,
+        core: &Core,
+        thread_id: &str,
+        request: Approval,
+        review_reason: Option<&str>,
+    ) -> bool {
         if request.tool == crate::tools::SHARE_ARTIFACT
             && !crate::artifact_shares::has_providers_for(core)
         {
             return false;
         }
         let reason = ApprovalRule::of(request.class);
-        if granted(core, thread_id, reason) {
+        if review_reason.is_none() && granted(core, thread_id, reason) {
             return true;
         }
         let initial_epochs = self.epochs(thread_id);
@@ -2742,12 +2794,16 @@ impl Agent {
         {
             crate::artifact_shares::prepare_share_approval(core, thread_id, request.arguments).await
         } else {
-            (request.arguments, false, None, false)
+            (request.arguments, review_reason.is_some(), None, false)
         };
         let text = format!(
-            "{}\n{}",
+            "{}\n{}{}",
             request.tool,
-            serde_json::to_string_pretty(&arguments).unwrap_or_default()
+            serde_json::to_string_pretty(&arguments).unwrap_or_default(),
+            review_reason
+                .map(|reason| format!("\n\nShell review requires your approval: {reason}"))
+                .as_deref()
+                .unwrap_or("")
         );
         let required_digest = if require_digest_echo {
             share_digest.clone()
@@ -2979,6 +3035,7 @@ impl Agent {
                 initial_epochs,
                 turn_epoch,
                 turn_session,
+                human_only,
             }),
             recorded: false,
         };
@@ -3078,9 +3135,10 @@ impl Agent {
             {
                 return Ok(TxOutcome::Unavailable);
             }
-            if reason
-                .filter(|rule| rule.grantable())
-                .is_some_and(|rule| before.allowed.contains(&rule))
+            if !wait.human_only
+                && reason
+                    .filter(|rule| rule.grantable())
+                    .is_some_and(|rule| before.allowed.contains(&rule))
             {
                 return Ok(TxOutcome::Granted);
             }
@@ -3732,6 +3790,87 @@ impl RiverPilotHost {
 impl Host for RiverPilotHost {
     fn policy(&self) -> river_pilot_harness::Policy {
         self.core.state.config.lock().policy
+    }
+
+    fn shell_review_enabled(&self) -> bool {
+        self.core.state.config.lock().shell_review.enabled
+    }
+
+    fn review_shell<'a>(
+        &'a self,
+        request: river_pilot_harness::ShellReviewRequest<'a>,
+    ) -> BoxFuture<'a, river_pilot_harness::ShellReviewDecision> {
+        Box::pin(crate::shell_review::review_current_thread(
+            &self.core,
+            &self.thread_id,
+            request,
+        ))
+    }
+
+    fn approve_shell_review<'a>(
+        &'a self,
+        request: Approval,
+        reason: &'a str,
+    ) -> BoxFuture<'a, bool> {
+        let session = self.session_id();
+        self.scope_external(SESSION.scope(
+            (self.thread_id.clone(), self.epoch, session),
+            async move {
+                let Some(agent) = self.agent.upgrade() else {
+                    return false;
+                };
+                agent
+                    .shell_review_approval(&self.core, &self.thread_id, request, reason.to_owned())
+                    .await
+            },
+        ))
+    }
+
+    fn review_progress(&self, progress: river_pilot_harness::ShellReviewProgress) {
+        if !self.shell_review_enabled() {
+            return;
+        }
+        let id = format!("shell-review:{}", progress.call_id);
+        let model = self
+            .core
+            .state
+            .store
+            .lock()
+            .thread(&self.thread_id)
+            .map(|thread| {
+                if thread.model.is_empty() {
+                    self.core.state.config.lock().default_model.clone()
+                } else {
+                    thread.model
+                }
+            })
+            .unwrap_or_else(|_| "the selected model".into());
+        let (text, state) = match progress.state {
+            river_pilot_harness::ShellReviewState::Running => (
+                format!("Shell review: checking with {model}…"),
+                ItemState::Running,
+            ),
+            river_pilot_harness::ShellReviewState::Allowed => (
+                format!("Shell review ({model}): proceeding to normal shell permissions."),
+                ItemState::Complete,
+            ),
+            river_pilot_harness::ShellReviewState::Ask { reason } => (
+                format!("Shell review ({model}): your approval is required. {reason}"),
+                ItemState::Complete,
+            ),
+            river_pilot_harness::ShellReviewState::Cancelled => (
+                format!("Shell review ({model}) cancelled before the command ran."),
+                ItemState::Complete,
+            ),
+        };
+        ui_item(
+            &self.core,
+            &self.thread_id,
+            id,
+            ItemKind::Reasoning,
+            text,
+            state,
+        );
     }
 
     fn released(&self) {
@@ -7346,6 +7485,7 @@ struct ApprovalWait {
     initial_epochs: Epochs,
     turn_epoch: Option<u64>,
     turn_session: Option<u64>,
+    human_only: bool,
 }
 
 struct ApprovalGuard {

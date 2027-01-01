@@ -1022,6 +1022,44 @@ struct SingleCall {
     on_waiting_approval: Option<Box<dyn FnOnce() + Send + 'static>>,
 }
 
+/// Cancelling a pending review must not leave a synthetic row waiting forever.
+struct ShellReviewTrace {
+    host: Arc<dyn Host>,
+    progress: crate::ShellReviewProgress,
+    finished: bool,
+}
+
+impl ShellReviewTrace {
+    fn start(host: Arc<dyn Host>, call_id: String, tool: String) -> Self {
+        let progress = crate::ShellReviewProgress {
+            call_id,
+            tool,
+            state: crate::ShellReviewState::Running,
+        };
+        host.review_progress(progress.clone());
+        Self {
+            host,
+            progress,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self, state: crate::ShellReviewState) {
+        self.progress.state = state;
+        self.host.review_progress(self.progress.clone());
+        self.finished = true;
+    }
+}
+
+impl Drop for ShellReviewTrace {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.progress.state = crate::ShellReviewState::Cancelled;
+            self.host.review_progress(self.progress.clone());
+        }
+    }
+}
+
 async fn run_single_call(call: SingleCall) -> CallResolution {
     let SingleCall {
         host,
@@ -1143,21 +1181,51 @@ async fn run_single_call(call: SingleCall) -> CallResolution {
                 ..Outcome::default()
             });
         }
-        let approval = policy.needs_approval(class);
-        if approval {
-            if let Some(notify) = on_waiting_approval {
-                notify();
-            }
-            if !host
-                .approve(Approval {
-                    id: format!("approval-{}", uuid::Uuid::new_v4()),
-                    call_id: call_id.clone(),
-                    tool: name.clone(),
-                    arguments,
+        let review_reason = if matches!(&operation, Operation::Shell { .. })
+            && host.shell_review_enabled()
+        {
+            let mut trace = ShellReviewTrace::start(host.clone(), call_id.clone(), name.clone());
+            match host
+                .review_shell(crate::ShellReviewRequest {
+                    name: &name,
+                    arguments: &arguments,
+                    cwd: &cwd,
                     class,
                 })
                 .await
             {
+                crate::ShellReviewDecision::Allow => {
+                    trace.finish(crate::ShellReviewState::Allowed);
+                    None
+                }
+                crate::ShellReviewDecision::Ask { reason } => {
+                    trace.finish(crate::ShellReviewState::Ask {
+                        reason: reason.clone(),
+                    });
+                    Some(reason)
+                }
+            }
+        } else {
+            None
+        };
+        let approval = policy.needs_approval(class) || review_reason.is_some();
+        if approval {
+            if let Some(notify) = on_waiting_approval {
+                notify();
+            }
+            let request = Approval {
+                id: format!("approval-{}", uuid::Uuid::new_v4()),
+                call_id: call_id.clone(),
+                tool: name.clone(),
+                arguments,
+                class,
+            };
+            let approved = if let Some(reason) = review_reason.as_deref() {
+                host.approve_shell_review(request, reason).await
+            } else {
+                host.approve(request).await
+            };
+            if !approved {
                 return CallResolution::Halted(HaltReason::ApprovalDenied { tool: name.clone() });
             }
             if let Some(reason) = host.tool_unavailable_async(&name).await {

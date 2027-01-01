@@ -1697,6 +1697,8 @@ export interface Config {
   defaultEffort: string;
   defaultWorkspace: string;
   policy: Policy;
+  /** Host opt-in shell-command review, off before this setting exists. */
+  shellReview?: { enabled: boolean; timeoutSeconds: number };
   notifications: { onIdle: boolean; onWaiting: boolean; onFailed: boolean; sound: string };
   models: Record<string, ModelInfo>;
   /** Reviewer for `role: "reviewer"` spawns with no model: a listed model ID or nickname. */
@@ -2115,6 +2117,7 @@ export const defaultConfig: Config = {
   defaultWorkspace: '',
   defaultEffort: 'high',
   policy: { edits: 'auto', shell: 'auto' },
+  shellReview: { enabled: false, timeoutSeconds: 20 },
   notifications: { onIdle: true, onWaiting: true, onFailed: true, sound: 'Glass' },
   models: {
     'claude-*': { contextWindows: [1_000_000], windows: {} },

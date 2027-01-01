@@ -1162,6 +1162,47 @@ export function Settings({
                 <SettingsGroup title="Permissions">
                   {auto(['policy', 'edits'], config.policy.edits, 'File edits')}
                   {auto(['policy', 'shell'], config.policy.shell, 'Shell commands')}
+                  {config.shellReview &&
+                    check(
+                      ['shellReview', 'enabled'],
+                      config.shellReview.enabled,
+                      'Review shell commands with the current thread model',
+                    )}
+                  {(config.shellReview?.enabled ||
+                    edits.get('shellReview.enabled')?.value === true) && (
+                    <>
+                      <label data-search="shellReview.timeoutSeconds shell review timeout">
+                        <span>Shell review timeout (seconds)</span>
+                        <input
+                          aria-label="Shell review timeout (seconds)"
+                          type="number"
+                          min={1}
+                          max={300}
+                          step={1}
+                          inputMode="numeric"
+                          value={Number(
+                            edits.get('shellReview.timeoutSeconds')?.value ??
+                              config.shellReview?.timeoutSeconds ?? 20,
+                          )}
+                          onChange={(event) => {
+                            if (event.target.validity.valid) {
+                              void set(
+                                ['shellReview', 'timeoutSeconds'],
+                                event.target.valueAsNumber,
+                              );
+                            }
+                          }}
+                        />
+                      </label>
+                      <p className="muted">
+                        Every shell command, including a nested Code Mode command, goes to the
+                        acting thread&apos;s selected model and provider before execution. The
+                        request includes the exact arguments and working directory, not thread
+                        history. An allow still follows normal permissions. An ask, provider error,
+                        or timeout needs fresh human approval before the command can run.
+                      </p>
+                    </>
+                  )}
                 </SettingsGroup>
                 <SettingsGroup title="Messages">
                   <label data-search="sendMessage composer enter newline multiline">

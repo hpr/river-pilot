@@ -1198,8 +1198,26 @@ async fn requests_carry_the_provider_s_model_id_effort_search_and_tier_settings(
         "chat/tiered",
     )
     .await;
+    let preview = |client: RoutedClient, model: &'static str| async move {
+        // Shell review omits effort; a shared bounded request otherwise preserves it.
+        let request = Request {
+            effort: None,
+            ..request(model)
+        };
+        client.bounded_stream(&request).await.unwrap();
+    };
+    for model in ["responses/m", "messages/m", "interactions/m", "chat/m"] {
+        preview(RoutedClient::new(core.clone()), model).await;
+    }
+    preview(
+        RoutedClient::new(core.clone())
+            .with_window(1_000_000)
+            .with_thread_overflow(),
+        "chat/tiered",
+    )
+    .await;
     let posts = server.posts();
-    assert_eq!(posts.len(), 5);
+    assert_eq!(posts.len(), 10);
     let (head, body) = &posts[0];
     assert!(head.starts_with("POST /v1/responses "), "{head}");
     assert!(
@@ -1232,6 +1250,36 @@ async fn requests_carry_the_provider_s_model_id_effort_search_and_tier_settings(
     let (head, body) = &posts[4];
     assert_eq!(body["model"], "tiered-long");
     assert!(head.contains("x-context-tier: long"), "{head}");
+
+    // Some dialects omit tools entirely instead of sending an empty list.
+    let without_tools = |body: &serde_json::Value| {
+        body.get("tools")
+            .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+    };
+    for (index, path) in [
+        "POST /v1/responses ",
+        "POST /v1/messages ",
+        "POST /v1/interactions ",
+        "POST /v1/chat/completions ",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (head, body) = &posts[index + 5];
+        assert!(head.starts_with(path), "{head}");
+        assert_eq!(body["model"], "m");
+        assert!(without_tools(body), "{body}");
+        assert!(!body.to_string().contains("web_search"), "{body}");
+        assert!(!body.to_string().contains("previous_response"), "{body}");
+        assert!(!body.to_string().contains("prompt_cache_key"), "{body}");
+        assert!(!body.to_string().contains("reasoning"), "{body}");
+        assert!(!body.to_string().contains("thinking\""), "{body}");
+    }
+    let (head, body) = &posts[9];
+    assert_eq!(body["model"], "tiered-long");
+    assert!(head.contains("x-context-tier: long"), "{head}");
+    assert!(without_tools(body), "{body}");
+    assert_eq!(body["max_tokens"], json!(768));
 }
 
 /// Each Gemini model, on each preset's provider that serves Gemini, is

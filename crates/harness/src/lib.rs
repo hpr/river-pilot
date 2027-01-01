@@ -77,4 +77,7 @@ pub use responses::{
     Routing, Usage,
 };
 pub use skills::Skill;
-pub use tools::{Approval, Effect, Host, Spec};
+pub use tools::{
+    Approval, Effect, Host, ShellReviewDecision, ShellReviewProgress, ShellReviewRequest,
+    ShellReviewState, Spec,
+};

@@ -47,27 +47,48 @@ const updates = {
 const close = vi.fn();
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
+let shownConfig = defaultConfig;
+
+function renderConfig() {
+  root.render(
+    <Settings
+      config={shownConfig}
+      configPath="/fixture/config.toml"
+      updates={updates}
+      chatgpt={{ status: null, phase: null, error: '', act: vi.fn() }}
+      section="general"
+      close={close}
+      fail={vi.fn()}
+    />,
+  );
+}
 
 beforeEach(async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.mocked(backend).mockResolvedValue({ models: [], errors: [], sounds: [] });
-  vi.mocked(action).mockResolvedValue(undefined);
+  vi.mocked(action).mockImplementation(async (request) => {
+    if (request.action !== 'set_config') return;
+    const patch = request.patch as {
+      shellReview?: { enabled?: boolean; timeoutSeconds?: number };
+    };
+    if (!patch.shellReview) return;
+    // Like a host snapshot arriving after the save, preserving the old field
+    // when the next partial patch contains only the other one.
+    shownConfig = {
+      ...shownConfig,
+      shellReview: {
+        enabled: patch.shellReview.enabled ?? shownConfig.shellReview?.enabled ?? false,
+        timeoutSeconds:
+          patch.shellReview.timeoutSeconds ?? shownConfig.shellReview?.timeoutSeconds ?? 20,
+      },
+    };
+    await act(async () => renderConfig());
+  });
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
-  await act(async () =>
-    root.render(
-      <Settings
-        config={defaultConfig}
-        configPath="/fixture/config.toml"
-        updates={updates}
-        chatgpt={{ status: null, phase: null, error: '', act: vi.fn() }}
-        section="general"
-        close={close}
-        fail={vi.fn()}
-      />,
-    ),
-  );
+  shownConfig = defaultConfig;
+  await act(async () => renderConfig());
 });
 
 afterEach(async () => {
@@ -75,6 +96,53 @@ afterEach(async () => {
   container.remove();
   vi.resetAllMocks();
   vi.unstubAllGlobals();
+});
+
+it('passes host shell-review edits to the side-file config patch', async () => {
+  const query = container.querySelector<HTMLInputElement>('[aria-label="Search settings"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+      query,
+      'shellReview',
+    );
+    query.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+
+  const shellReview = container.querySelector<HTMLLabelElement>('[data-search="shellReview.enabled"]')!;
+  expect(shellReview).not.toBeNull();
+  const enabled = shellReview.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  expect(enabled.checked).toBe(false);
+  expect(container.querySelector('[aria-label="Shell review timeout (seconds)"]')).toBeNull();
+  await act(async () => enabled.click());
+  expect(action).toHaveBeenCalledWith({
+    action: 'set_config',
+    patch: { shellReview: { enabled: true } },
+  });
+
+  const timeout = container.querySelector<HTMLInputElement>(
+    '[aria-label="Shell review timeout (seconds)"]',
+  )!;
+  expect(timeout.value).toBe('20');
+  expect(timeout.min).toBe('1');
+  expect(timeout.max).toBe('300');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+      timeout,
+      '45',
+    );
+    timeout.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(action).toHaveBeenCalledWith({
+    action: 'set_config',
+    patch: { shellReview: { timeoutSeconds: 45 } },
+  });
+
+  await act(async () => enabled.click());
+  expect(action).toHaveBeenCalledWith({
+    action: 'set_config',
+    patch: { shellReview: { enabled: false } },
+  });
+  expect(container.querySelector('[aria-label="Shell review timeout (seconds)"]')).toBeNull();
 });
 
 it('saves the working folder being typed when Escape closes Settings', async () => {

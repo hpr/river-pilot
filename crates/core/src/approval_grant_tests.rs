@@ -117,6 +117,35 @@ fn allowed(core: &Core, thread: &str) -> Vec<ApprovalRule> {
     core.state.store.lock().thread(thread).unwrap().allowed
 }
 
+/// A shell-review escalation in the same running thread. The review reason
+/// makes this human-only; an existing Shell grant must not satisfy it.
+fn review_call(core: &Core, thread: &str, name: &str) -> JoinHandle<bool> {
+    let core = core.clone();
+    let thread = thread.to_owned();
+    let request = Approval {
+        id: name.to_owned(),
+        call_id: format!("call-{name}"),
+        tool: "bash".to_owned(),
+        arguments: json!({"command": "rm -rf build"}),
+        class: Class::Shell,
+    };
+    let epoch = core.state.agent.kill_epoch(&thread);
+    tokio::spawn(async move {
+        crate::agent::with_session_for_test(&thread, epoch, async {
+            core.state
+                .agent
+                .shell_review_approval(
+                    &core,
+                    &thread,
+                    request,
+                    "The command recursively deletes the build directory.".into(),
+                )
+                .await
+        })
+        .await
+    })
+}
+
 fn approve(thread: &str, request: &str, for_thread: bool) -> Action {
     Action::Approve {
         id: thread.to_owned(),
@@ -125,6 +154,81 @@ fn approve(thread: &str, request: &str, for_thread: bool) -> Action {
         answers: Default::default(),
         for_thread,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_review_escalations_require_a_fresh_human_decision_and_never_a_grant() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let thread = thread(&core, root.path())?;
+    // A grant from the ordinary shell policy does not satisfy a model escalation.
+    core.state
+        .store
+        .lock()
+        .set_allowed(&thread, ApprovalRule::Shell, true)?;
+
+    let first = review_call(&core, &thread, "review-one");
+    let request = format!("{thread}:review-one");
+    let item = asked(&core, &thread, &request).await;
+    assert!(core.state.agent.is_human_only_approval(&request));
+    assert!(
+        item["text"]
+            .as_str()
+            .unwrap()
+            .contains("The command recursively deletes the build directory."),
+        "{item}"
+    );
+    assert!(
+        dispatch(
+            &core,
+            Actor::OnBehalf {
+                agent: "chief".into(),
+                authority: Authority::ActsForUser,
+            },
+            approve(&thread, &request, false),
+        )
+        .await
+        .is_err(),
+        "a delegated actor cannot approve a model escalation"
+    );
+    assert!(
+        core.state.agent.is_human_only_approval(&request),
+        "the refused delegated action did not answer the prompt"
+    );
+    assert!(
+        dispatch(&core, Actor::User, approve(&thread, &request, true))
+            .await
+            .is_err(),
+        "the escalation cannot become a standing grant"
+    );
+    assert!(
+        core.state.agent.is_human_only_approval(&request),
+        "a refused grant did not answer the prompt"
+    );
+    dispatch(&core, Actor::User, approve(&thread, &request, false)).await?;
+    assert!(settled(first).await);
+    assert_eq!(allowed(&core, &thread), [ApprovalRule::Shell]);
+
+    // Approval is one decision for this exact request, not a reusable bypass.
+    let second = review_call(&core, &thread, "review-two");
+    let request = format!("{thread}:review-two");
+    asked(&core, &thread, &request).await;
+    dispatch(
+        &core,
+        Actor::User,
+        Action::Approve {
+            id: thread.clone(),
+            request: request.clone(),
+            allow: false,
+            answers: Default::default(),
+            for_thread: false,
+        },
+    )
+    .await?;
+    assert!(!settled(second).await);
+    assert_eq!(allowed(&core, &thread), [ApprovalRule::Shell]);
+    core.state.agent.shutdown();
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -643,12 +643,24 @@ impl InteractionsClient {
         input: String,
         effort: Option<&str>,
     ) -> Result<Option<String>> {
-        let mut body = body(&Request::preview(model, instructions, input, effort))?;
+        let request = Request::preview(model, instructions, input, effort);
+        Ok(self.preview(&request).await?.preview_text())
+    }
+
+    async fn preview(&self, request: &Request) -> Result<Completion> {
+        let mut request = request.clone();
+        request.thread = None;
+        request.tools.clear();
+        request.tools_read_only = true;
+        request.force_tools_none = true;
+        request.web_search = None;
+        let mut body = body(&request)?;
         body["generation_config"]["thinking_summaries"] = json!("none");
         body["generation_config"]["max_output_tokens"] = json!(PREVIEW_OUTPUT_TOKENS);
+        self.dialect.check_size(&body)?;
         let (sink, events) = tokio::sync::mpsc::channel(1);
         drop(events);
-        let done = self
+        Ok(self
             .stream_once(
                 &body,
                 &sink,
@@ -657,8 +669,7 @@ impl InteractionsClient {
                 Some(PREVIEW_STREAM_BYTES),
                 None,
             )
-            .await?;
-        Ok(done.preview_text())
+            .await?)
     }
 
     async fn stream_once(
@@ -870,6 +881,10 @@ impl InteractionsClient {
 }
 
 impl ResponsesClient for InteractionsClient {
+    fn bounded_stream<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<Completion>> {
+        Box::pin(self.preview(request))
+    }
+
     fn stream<'a>(
         &'a self,
         request: &'a Request,

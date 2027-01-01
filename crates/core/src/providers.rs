@@ -3250,6 +3250,7 @@ pub struct RoutedClient {
     window: u64,
     thread_id: Option<String>,
     allow_thread_overflow: bool,
+    one_shot: bool,
     probing: bool,
     cached: Mutex<Option<CachedClient>>,
     #[cfg(test)]
@@ -3305,6 +3306,7 @@ impl RoutedClient {
             window: 0,
             thread_id: None,
             allow_thread_overflow: false,
+            one_shot: false,
             probing: false,
             cached: Mutex::new(None),
             #[cfg(test)]
@@ -3588,6 +3590,28 @@ impl RoutedClient {
 }
 
 impl ResponsesClient for RoutedClient {
+    fn bounded_stream<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<Completion>> {
+        // Reuse the exact provider/model/tier and credential resolution of a
+        // conversation, but never permit overflow. A fresh routing client
+        // makes the bounded contract independent of the caller's builder.
+        let routed = RoutedClient {
+            core: self.core.clone(),
+            window: self.window,
+            thread_id: self.thread_id.clone(),
+            allow_thread_overflow: false,
+            one_shot: true,
+            probing: self.probing,
+            cached: Mutex::new(None),
+            #[cfg(test)]
+            presets_override: self.presets_override.clone(),
+        };
+        Box::pin(async move {
+            let (sink, receiver) = mpsc::channel(1);
+            drop(receiver);
+            routed.stream(request, sink).await
+        })
+    }
+
     /// Sends `request` to its model's provider: the model id that provider
     /// serves (or the context tier's `modelId`), an effort the provider
     /// takes, and hosted web search only where the provider hosts it.
@@ -3740,8 +3764,15 @@ impl ResponsesClient for RoutedClient {
                         sign_in: session.epoch(),
                     })
                 });
-                let (mut result, (emitted_output, remaining_commit)) =
-                    tokio::join!(client.stream(&routed, inner_tx), forward);
+                let (mut result, (emitted_output, remaining_commit)) = if self.one_shot {
+                    // A native bounded request publishes no intermediate events.
+                    // Drop the sender so the independent forwarding task ends
+                    // before applying the provider's result below.
+                    drop(inner_tx);
+                    (client.bounded_stream(&routed).await, forward.await)
+                } else {
+                    tokio::join!(client.stream(&routed, inner_tx), forward)
+                };
                 if let Ok(completion) = &mut result {
                     completion.account = signed_in;
                 }
