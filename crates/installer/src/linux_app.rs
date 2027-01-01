@@ -206,7 +206,7 @@ fn install_icon_with(app: &Path, home: &Path, mut index: impl FnMut(&Path)) -> R
 fn index_icons(theme: &Path) {
     #[expect(
         clippy::disallowed_methods,
-        reason = "run to completion with a timeout: gtk-update-icon-cache indexes the installed desktop icon"
+        reason = "run to completion: gtk-update-icon-cache, bounded to 30s, indexes the installed desktop icon"
     )]
     let mut indexed = Command::new("gtk-update-icon-cache");
     indexed
