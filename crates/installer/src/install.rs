@@ -1491,7 +1491,12 @@ pub(crate) fn heal_from(paths: &Paths, platform: &dyn Platform, source: &dyn Sou
     };
     let staged = match stage_from(paths, platform, source, None, mode, &mut |_| {}) {
         Ok(Outcome::Ready(staged)) => staged,
-        Ok(Outcome::Current) => return Ok(()),
+        Ok(Outcome::Current) => {
+            // An already-current build still needs the desktop repaired,
+            // including the icon cache GTK did not rebuild for its PNG.
+            platform.ensure_installer_agent(paths)?;
+            return Ok(());
+        }
         Err(error) => {
             if error.downcast_ref::<release::AccessError>()
                 == Some(&release::AccessError::RateLimited)
@@ -2897,6 +2902,74 @@ mod tests {
         enable.join().unwrap().unwrap();
         assert_eq!(*log.0.lock().unwrap(), ["removed installer", "installer"]);
         assert!(!crate::state::read(&paths).unwrap().disabled);
+    }
+
+    #[test]
+    fn current_build_heal_still_repairs_the_desktop() {
+        struct CurrentSource;
+        impl Source for CurrentSource {
+            fn pointer(&self, _channel: Channel) -> Result<release::Pointer> {
+                Ok(release::Pointer {
+                    build: BuildId::parse("261002-bbbbbbbb").unwrap(),
+                    build_timestamp: None,
+                    manifest: "repos/riverai-org/river-pilot/releases/assets/1".to_owned(),
+                    from_cdn: false,
+                    github_channel_build: None,
+                })
+            }
+            fn compare(&self, _base: &str, _head: &str) -> Result<String> {
+                unreachable!()
+            }
+            fn fetch(
+                &self,
+                _pointer: &release::Pointer,
+                _channel: Channel,
+                _downloads: &Path,
+                _report: &mut dyn FnMut(Event),
+            ) -> Result<Fetched> {
+                unreachable!()
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::app(root.path().join("home"));
+        let app = root.path().join("River Pilot.app");
+        fs_err::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs_err::write(app.join("Contents/MacOS/river-pilot"), b"app").unwrap();
+        let (record, metadata) = if cfg!(target_os = "macos") {
+            (
+                app.join("Contents/Info.plist"),
+                format!(
+                    "<key>CFBundleIdentifier</key><string>{}</string><key>RiverPilotBuildID</key><string>261002-bbbbbbbb</string>",
+                    crate::bundle::bundle_id()
+                ),
+            )
+        } else {
+            (
+                app.join(crate::bundle::LINUX_INFO),
+                format!(
+                    r#"{{"CFBundleIdentifier":"{}","RiverPilotBuildID":"261002-bbbbbbbb"}}"#,
+                    crate::bundle::bundle_id()
+                ),
+            )
+        };
+        fs_err::write(record, metadata).unwrap();
+        crate::state::write_json(
+            &paths.state(),
+            &State {
+                app: Some(app),
+                installed: Some(Build {
+                    id: BuildId::parse("261002-bbbbbbbb").unwrap(),
+                    channel: Channel::Release,
+                }),
+                channel: Some(Channel::Release),
+                ..State::default()
+            },
+        )
+        .unwrap();
+        let agents = Agents::default();
+        heal_from(&paths, &agents, &CurrentSource).unwrap();
+        assert_eq!(*agents.0.borrow(), ["installer"]);
     }
 
     /// Hourly background heal skips quietly on GitHub rate limits without
