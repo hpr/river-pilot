@@ -206,12 +206,13 @@ fn install_icon_with(app: &Path, home: &Path, mut index: impl FnMut(&Path)) -> R
 fn index_icons(theme: &Path) {
     #[expect(
         clippy::disallowed_methods,
-        reason = "run to completion: gtk-update-icon-cache indexes the installed desktop icon"
+        reason = "run to completion with a timeout: gtk-update-icon-cache indexes the installed desktop icon"
     )]
-    let indexed = Command::new("gtk-update-icon-cache")
+    let mut indexed = Command::new("gtk-update-icon-cache");
+    indexed
         .args(["--quiet", "--force", "--ignore-theme-index"])
-        .arg(theme)
-        .output();
+        .arg(theme);
+    let indexed = crate::process::finish(indexed, Duration::from_secs(30));
     match indexed {
         Ok(output) if output.status.success() => {}
         Ok(output) => warn!(
@@ -220,11 +221,14 @@ fn index_icons(theme: &Path) {
             stderr = %String::from_utf8_lossy(&output.stderr).trim(),
             "gtk-update-icon-cache failed; the desktop may keep its old River Pilot icon"
         ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
         Err(error) => warn!(
             theme = %theme.display(),
-            %error,
-            "could not run gtk-update-icon-cache; the desktop may keep its old River Pilot icon"
+            error = format!("{error:#}"),
+            "could not refresh the icon cache; the desktop may keep its old River Pilot icon"
         ),
     }
 }
