@@ -92,11 +92,8 @@ class CaptionSelectionTest {
             compose.onNodeWithText(CAPTION).assertIsDisplayed().performTouchInput {
                 longClick(durationMillis = 1500)
             }
-            onView(withContentDescription("More options"))
-                .inRoot(isPlatformPopup())
-                .check(matches(isDisplayed()))
-                .perform(click())
-            onView(withText("Copy message")).inRoot(isPlatformPopup()).check(matches(isDisplayed()))
+            onView(withContentDescription("More options")).inRoot(isPlatformPopup()).perform(click())
+            onView(withText("Copy message")).inRoot(isPlatformPopup()).perform(click())
         } finally {
             scope.cancel()
         }
