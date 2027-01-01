@@ -35,7 +35,7 @@ import {
   type NavigateOptions,
 } from './navigation';
 import { attachNavigationInputs, keyboardNavigationDirection } from './navigationInputs';
-import { attachSwipeNavigation } from './swipeNavigation';
+import { attachSwipeEvents, attachSwipeNavigation } from './swipeNavigation';
 import { attachUiZoom } from './uiZoom';
 import { replayTouchpadPinches } from './touchpadPinch';
 import { replayLinuxFileDrops } from './linuxFileDrop';
@@ -1058,6 +1058,7 @@ export function App() {
     [navigation],
   );
   useEffect(() => attachNavigationInputs(window, goHistory, config), [goHistory, config]);
+  useEffect(() => attachSwipeEvents(goHistory), [goHistory]);
   // A two-finger sideways swipe goes Back or Forward where the system "Swipe between pages"
   // setting allows it, read again whenever the window comes forward.
   const swipes = useRef(false);

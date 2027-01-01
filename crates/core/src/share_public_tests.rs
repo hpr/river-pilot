@@ -1,4 +1,12 @@
-use std::{collections::BTreeMap, net::SocketAddr, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use anyhow::Result;
 use axum::{
@@ -18,8 +26,8 @@ use crate::{
     action::{Action, Actor, dispatch},
     app::{Core, Events, Install, NoopPlatform, State as AppState},
     artifact_shares::{
-        ShareAudienceKind, ShareProvider, ShareRevoke, ShareState, ShareTargetKind, ShareUpload,
-        get_share, prepare_share_approval, recover_pending_revokes, revoke_all_shares,
+        EVENT, ShareAudienceKind, ShareProvider, ShareRevoke, ShareState, ShareTargetKind,
+        ShareUpload, get_share, prepare_share_approval, recover_pending_revokes, revoke_all_shares,
     },
     config::Config,
     loopback::Callback,
@@ -50,6 +58,18 @@ const ALL_PUBLIC_MIMES: &[&str] = &[
 struct Silent;
 impl Events for Silent {
     fn emit(&self, _: &str, _: Value) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Counts how often a window is told that links changed.
+#[derive(Default)]
+struct Heard(AtomicUsize);
+impl Events for Heard {
+    fn emit(&self, name: &str, _: Value) -> Result<()> {
+        if name == EVENT {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 }
@@ -459,9 +479,14 @@ async fn h_delete_share(
     }
     s.delete_hits += 1;
     if let Some(fail) = s.fail_revoke_status {
+        let code = if fail == StatusCode::FORBIDDEN {
+            "account_suspended"
+        } else {
+            "not_found"
+        };
         return (
             fail,
-            Json(json!({ "error": { "code": "not_found", "message": "Not found." } })),
+            Json(json!({ "error": { "code": code, "message": "Not found." } })),
         )
             .into_response();
     }
@@ -490,6 +515,8 @@ async fn h_revoke_by_source(
     (StatusCode::OK, Json(json!({ "revoked": true }))).into_response()
 }
 
+/// Signs in with the first token and renews it with the next ones. One that is `!` and an HTTP
+/// status is a refusal to renew the one before it, which then has expired.
 async fn sign_in_account_tokens(core: &Core, account: &str, tokens: Vec<String>) -> Result<()> {
     let seq = Arc::new(Mutex::new((tokens, 0usize)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -506,12 +533,18 @@ async fn sign_in_account_tokens(core: &Core, account: &str, tokens: Vec<String>)
                     let idx = g.1.min(g.0.len() - 1);
                     let tok = g.0[idx].clone();
                     g.1 += 1;
-                    Json(json!({
+                    if let Some(status) = tok.strip_prefix('!') {
+                        let status: StatusCode = status.parse().unwrap();
+                        return (status, Json(json!({ "error": "invalid_grant" })));
+                    }
+                    let is_renewed = !g.0.get(g.1).is_some_and(|next| next.starts_with('!'));
+                    let body = json!({
                         "access_token": tok,
                         "token_type": "Bearer",
                         "refresh_token": "rt-1",
-                        "expires_in": 3600,
-                    }))
+                        "expires_in": if is_renewed { 3600 } else { 1 },
+                    });
+                    (StatusCode::OK, Json(body))
                 }
             }
         }),
@@ -584,6 +617,14 @@ fn make_provider(srv: &MockPublicServer) -> Arc<PublicShareProvider> {
 }
 
 fn make_core(root: &Path, providers: Vec<Arc<dyn ShareProvider>>) -> Result<Core> {
+    make_core_telling(root, providers, Arc::new(Silent))
+}
+
+fn make_core_telling(
+    root: &Path,
+    providers: Vec<Arc<dyn ShareProvider>>,
+    events: Arc<dyn Events>,
+) -> Result<Core> {
     let install = Install {
         root: root.to_path_buf(),
         resource_dir: root.to_path_buf(),
@@ -596,7 +637,7 @@ fn make_core(root: &Path, providers: Vec<Arc<dyn ShareProvider>>) -> Result<Core
         Config::default(),
         None,
     )?);
-    let core = Core::new(state, Arc::new(Silent), Arc::new(NoopPlatform));
+    let core = Core::new(state, events, Arc::new(NoopPlatform));
     core.state.shares.set_test_providers(providers);
     Ok(core)
 }
@@ -1394,6 +1435,7 @@ async fn failures_are_told_in_plain_words() -> Result<()> {
 
     std::fs::File::create(ws.path().join("large.md"))?.set_len(50_000_001)?;
     std::fs::write(ws.path().join("tool.zip"), b"PK\x03\x04 not text")?;
+    std::fs::create_dir(ws.path().join("folder.md"))?;
     #[cfg(unix)]
     std::os::unix::fs::symlink(ws.path().join("large.md"), ws.path().join("linked.md"))?;
     let unreadable = [
@@ -1406,6 +1448,7 @@ async fn failures_are_told_in_plain_words() -> Result<()> {
             "This is too large to share. The limit is 50 MB.",
         ),
         ("tool.zip", "Public links don’t support this type of file."),
+        ("folder.md", "This file can’t be read."),
         #[cfg(unix)]
         (
             "linked.md",
@@ -1416,6 +1459,40 @@ async fn failures_are_told_in_plain_words() -> Result<()> {
         let error = wf(&core, &tid, "share_preview", target(file)).await;
         assert_eq!(format!("{:#}", error.unwrap_err()), says, "{file}");
     }
+    std::fs::File::create(ws.path().join("medium.md"))?.set_len(3_000_000)?;
+    let limits = [
+        (32_000, "32 KB"),
+        (75_500, "75.5 KB"),
+        (2_500_000, "2.5 MB"),
+    ];
+    for (max_bytes, limit) in limits {
+        srv.state.lock().max_bytes = max_bytes;
+        let error = wf(&core, &tid, "share_preview", target("medium.md")).await;
+        assert_eq!(
+            format!("{:#}", error.unwrap_err()),
+            format!("This is too large to share. The limit is {limit}.")
+        );
+    }
+    srv.state.lock().max_bytes = 50_000_000;
+    let gone = json!({ "provider": "acme-public", "targetKind": "brief", "targetRef": "gone" });
+    let error = wf(&core, &tid, "share_preview", gone).await.unwrap_err();
+    assert_eq!(format!("{error:#}"), "This item is no longer available.");
+    let error = wf(&core, &tid, "share_refresh", json!({ "id": "gone" }))
+        .await
+        .unwrap_err();
+    assert_eq!(format!("{error:#}"), "This link is no longer available.");
+    let elsewhere = create_thread(&core, "Folder gone", &ws.path().join("gone"))?;
+    let error = wf(&core, &elsewhere, "share_preview", target("rota.md")).await;
+    assert_eq!(
+        format!("{:#}", error.unwrap_err()),
+        "This thread’s folder can’t be found. It may have been moved or deleted."
+    );
+    let nowhere = target(&ws.path().join("gone/rota.md").to_string_lossy());
+    let error = wf(&core, "", "share_preview", nowhere).await.unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "This file can’t be found. It may have been moved or deleted."
+    );
 
     let failures = [
         (None, 500),
@@ -1443,6 +1520,152 @@ async fn failures_are_told_in_plain_words() -> Result<()> {
         );
     }
     Ok(())
+}
+
+async fn publish_live(core: &Core, tid: &str, file: &str) -> Result<Value> {
+    let mut input = json!({ "provider": "acme-public", "targetKind": "file", "targetRef": file });
+    input["confirmationDigest"] =
+        wf(core, tid, "share_preview", input.clone()).await?["confirmationDigest"].clone();
+    Ok(wf(core, tid, "share_create", input).await?["share"].take())
+}
+
+/// Waits for the computer to do by itself what `is_done` looks for in the list of links.
+async fn listed(core: &Core, tid: &str, is_done: impl Fn(&Value) -> bool) -> Result<Value> {
+    let input = json!({ "publicSnapshots": true, "includeRevoked": true });
+    for _ in 0..500 {
+        let share = wf(core, tid, "share_list", input.clone()).await?["shares"][0].take();
+        if is_done(&share) {
+            return Ok(share);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    anyhow::bail!("the link did not get there in time")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoke_that_needs_another_account_says_so_until_that_account_is_back() -> Result<()> {
+    let (srv, _) = start_mock_server().await?;
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    std::fs::write(ws.path().join("rota.md"), "# Lunch rota\n")?;
+    let window = Arc::new(Heard::default());
+    let core = make_core_telling(root.path(), vec![make_provider(&srv)], window.clone())?;
+    let tid = create_thread(&core, "Two accounts", ws.path())?;
+    let [creator, other] = ["u1", "u2"].map(|sub| make_jwt("https://api.acme.example", sub));
+    sign_in_account(&core, "acme", &creator).await?;
+    let live = publish_live(&core, &tid, "rota.md").await?;
+    assert_eq!(live["state"], "active");
+    assert_eq!(live.get("revokeError"), None);
+    let id = json!({ "id": live["id"] });
+
+    let told = "Sign in with the account that created this link.";
+    sign_in_account(&core, "acme", &other).await?;
+    let error = wf(&core, &tid, "share_refresh", id.clone()).await;
+    assert_eq!(format!("{:#}", error.unwrap_err()), told);
+    let stalled = wf(&core, &tid, "share_revoke", id.clone()).await?["share"].take();
+    assert_eq!(stalled["state"], "pending_revoke");
+    assert_eq!(stalled["revokeError"], told);
+    // Deleting the history revokes every link first, and stops for the same reason.
+    let error = revoke_all_shares(&core).await.unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        format!("Failed to revoke 1 shared artifact(s): {told}")
+    );
+    // Signed out, "Sign in" alone would let them pick the wrong account again.
+    let _ = core.state.sign_ins.get("acme")?.sign_out().await;
+    let stalled = wf(&core, &tid, "share_revoke", id.clone()).await?["share"].take();
+    assert_eq!(stalled["revokeError"], told);
+    assert_eq!(listed(&core, &tid, |_| true).await?["revokeError"], told);
+    assert_eq!(srv.state.lock().delete_hits, 0);
+
+    // With the right account back, a service that is down is not for the user to put right.
+    srv.state.lock().fail_revoke_status = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let heard = window.0.load(Ordering::SeqCst);
+    sign_in_account(&core, "acme", &creator).await?;
+    let retrying = listed(&core, &tid, |share| {
+        share.get("revokeError").is_none() && window.0.load(Ordering::SeqCst) > heard
+    })
+    .await?;
+    assert_eq!(retrying["state"], "pending_revoke");
+    sign_in_account(&core, "acme", &other).await?;
+    listed(&core, &tid, |share| share["revokeError"] == told).await?;
+
+    // Signing back in is all the user has to do.
+    srv.state.lock().fail_revoke_status = None;
+    sign_in_account(&core, "acme", &creator).await?;
+    let revoked = listed(&core, &tid, |share| share["state"] == "revoked").await?;
+    assert_eq!(revoked.get("revokeError"), None);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoke_says_each_reason_that_trying_again_does_not_get_past() -> Result<()> {
+    let (srv, _) = start_mock_server().await?;
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    std::fs::write(ws.path().join("rota.md"), "# Lunch rota\n")?;
+    std::fs::write(ws.path().join("menu.md"), "# Menu\n")?;
+    let core = make_core(root.path(), vec![make_provider(&srv)])?;
+    let tid = create_thread(&core, "Reasons", ws.path())?;
+    let creator = make_jwt("https://api.acme.example", "u1");
+    sign_in_account(&core, "acme", &creator).await?;
+    let id = json!({ "id": publish_live(&core, &tid, "rota.md").await?["id"] });
+    let told = "Sign in with the account that created this link.";
+
+    // A sign-in that can't be renewed now is told from one that is over.
+    let now = std::time::Duration::ZERO;
+    let soon = std::time::Duration::from_secs(5);
+    let session = core.state.sign_ins.get("acme")?;
+    session.set_refresh_timing(soon, soon, [now, now]);
+    for (renewal, says) in [
+        (
+            "!503",
+            "Couldn’t reach the sharing service. Check your connection and try again.",
+        ),
+        ("!400", told),
+    ] {
+        sign_in_account_tokens(&core, "acme", vec![creator.clone(), renewal.into()]).await?;
+        let error = wf(&core, &tid, "share_refresh", id.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{error:#}"), says, "{renewal}");
+    }
+    sign_in_account(&core, "acme", &creator).await?;
+
+    let set_record = |sql: &str| core.state.store.lock().conn.execute(sql, []).map(|_| ());
+    // The first answer can be that of a try that began before the change, so ask again.
+    let waits_for = async |says: &str| -> Result<()> {
+        for _ in 0..50 {
+            let share = wf(&core, &tid, "share_revoke", id.clone()).await?["share"].take();
+            assert_eq!(share["state"], "pending_revoke");
+            if share["revokeError"] == says {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("the revoke never said: {says}")
+    };
+    srv.state.lock().fail_revoke_status = Some(StatusCode::FORBIDDEN);
+    waits_for("Public links aren’t available for your account.").await?;
+    srv.state.lock().fail_revoke_status = None;
+    srv.state.lock().required_bearer = Some("another".into());
+    waits_for(told).await?;
+    set_record("UPDATE share_provider_state SET body = '{'")?;
+    let says = "This computer can’t read its record of public links, so it can’t create, check or revoke one.";
+    waits_for(says).await?;
+    // Nothing was uploaded, so nothing is left to revoke.
+    srv.state.lock().required_bearer = None;
+    let error = publish_live(&core, &tid, "menu.md").await.unwrap_err();
+    assert_eq!(format!("{error:#}"), says);
+    let menu = listed(&core, &tid, |share| share["title"] == "menu.md").await?;
+    assert_eq!(
+        (&menu["state"], menu.get("revokeError")),
+        (&json!("revoked"), None)
+    );
+    set_record("DELETE FROM share_provider_state")?;
+    waits_for(
+        "This computer has no record of who created this link, so it can’t check or revoke it.",
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]

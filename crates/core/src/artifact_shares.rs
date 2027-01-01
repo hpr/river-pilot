@@ -50,6 +50,10 @@ pub(crate) const PUBLIC_LINK_FIXED: &str =
     "Public links can’t be updated. Revoke this one and create a new one.";
 pub(crate) const REVIEW_AGAIN: &str =
     "Something changed since you reviewed this. Check it again before creating the link.";
+/// A thread was deleted, or one was made private, while a document was checked against them all.
+const PREPARE_AGAIN: &str = "Something changed while this was being prepared. Try again.";
+const ITEM_GONE: &str = "This item is no longer available.";
+const LINK_GONE: &str = "This link is no longer available.";
 
 /// User-facing error returned when attempting to share binary, archive, PDF, or
 /// raster image files in v1 (text-only release).
@@ -876,6 +880,19 @@ impl std::fmt::Display for PreUploadError {
 
 impl std::error::Error for PreUploadError {}
 
+/// Returned by a [`ShareProvider`] when trying again does not help by itself: why, in words
+/// for the user. A link that cannot be revoked because of it says so.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Stalled(pub &'static str);
+
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Stalled {}
+
 /// Tool operation for the built-in `share_artifact` agent tool.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1022,6 +1039,9 @@ pub struct ShareView {
     pub moderation_state: Option<ShareModerationState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_message: Option<String>,
+    /// Why a link is not revoked yet, if trying again does not help by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_error: Option<String>,
     pub updated_at: String,
 }
 
@@ -1300,6 +1320,8 @@ pub struct Shares {
     /// while a worker is already running, `dirty` is set to `true` and `wake`
     /// interrupts any backoff sleep so the retry runs immediately.
     in_flight_revokes: SharesMutex<HashMap<String, RevokeWorkerState>>,
+    /// What the last try to revoke a share came to, if it [`Stalled`].
+    stalled_revokes: SharesMutex<HashMap<String, Stalled>>,
     in_flight_moderation_polls: SharesMutex<HashSet<String>>,
     parked_revokes: SharesMutex<HashSet<String>>,
     grace_monotonic_deadlines: SharesMutex<HashMap<String, (i64, tokio::time::Instant)>>,
@@ -1339,6 +1361,7 @@ impl Default for Shares {
             live_sync_paused: SharesMutex::default(),
             source_locks: SharesMutex::default(),
             in_flight_revokes: SharesMutex::default(),
+            stalled_revokes: SharesMutex::default(),
             in_flight_moderation_polls: SharesMutex::default(),
             parked_revokes: SharesMutex::default(),
             grace_monotonic_deadlines: SharesMutex::default(),
@@ -1377,6 +1400,17 @@ impl Shares {
         if let Some(entry) = self.live_sync_retries.lock().remove(share_id) {
             entry.cancel.store(true, Ordering::Release);
         }
+    }
+
+    /// Keeps why a share cannot be revoked, or that nothing is in the way. Returns whether
+    /// that is news.
+    fn note_stalled_revoke(&self, share_id: &str, stalled: Option<Stalled>) -> bool {
+        let mut all = self.stalled_revokes.lock();
+        let before = match stalled {
+            Some(stalled) => all.insert(share_id.to_owned(), stalled),
+            None => all.remove(share_id),
+        };
+        before != stalled
     }
 
     fn clear_live_sync_paused(&self, share_id: &str) -> bool {
@@ -2103,18 +2137,31 @@ pub(crate) fn normalize_base_mime(raw: &str) -> Option<&str> {
     .then_some(base)
 }
 
-/// Says so, without the path and the system's own words, if the file is not there.
-fn moved_or_deleted(error: anyhow::Error) -> anyhow::Error {
-    if is_missing_error(&error) {
-        return anyhow!("This file can’t be found. It may have been moved or deleted.");
+/// Says that `what` is not there or cannot be read. The path and the system's own words go
+/// to the log.
+fn unreadable(what: &str, error: &anyhow::Error) -> anyhow::Error {
+    warn!(error = %format!("{error:#}"), "could not read what is to be shared");
+    if is_missing_error(error) {
+        anyhow!("{what} can’t be found. It may have been moved or deleted.")
+    } else {
+        anyhow!("{what} can’t be read.")
     }
-    error
+}
+
+fn file_changed(how: &str) -> anyhow::Error {
+    debug!(how, "a file to be shared changed while it was being read");
+    anyhow!("This file changed while it was being read. Try again.")
 }
 
 /// Names the limit, so that the user can tell how much too large it is.
 pub(crate) fn too_large_to_share(limit: usize) -> String {
-    let limit = (limit as f64 / 100_000.0).round() / 10.0;
-    format!("This is too large to share. The limit is {limit} MB.")
+    let (unit, name) = if limit < 1_000_000 {
+        (1_000.0, "KB")
+    } else {
+        (1_000_000.0, "MB")
+    };
+    let limit = (limit as f64 / unit * 10.0).round() / 10.0;
+    format!("This is too large to share. The limit is {limit} {name}.")
 }
 
 /// Validates a workspace file strictly within server-advertised [`DynamicPublishPolicy`].
@@ -2908,7 +2955,7 @@ pub(crate) fn verify_opened_handle_confinement(
     let handle_path =
         match opened_handle_real_path(file).map_err(PreflightError::SecurityOrPrivacy)? {
             OpenedHandlePath::DeletedAfterOpen => {
-                let err = anyhow!("Opened file was deleted or replaced during read");
+                let err = file_changed("deleted or replaced");
                 return Err(if is_live_or_update {
                     PreflightError::Transient(err)
                 } else {
@@ -2949,7 +2996,7 @@ pub(crate) fn verify_opened_handle_confinement(
     // Exact canonical identity LAST (now that `handle_path` is proven inside clean boundaries):
     // during live-sync/update, an in-workspace rename (e.g. Emacs `file~`) is transient churn.
     if handle_path != canonical {
-        let err = anyhow!("Opened file handle resolved outside expected canonical path");
+        let err = file_changed("moved");
         return Err(if is_live_or_update {
             PreflightError::Transient(err)
         } else {
@@ -3003,7 +3050,14 @@ fn read_verified_file(
             if expected_canonical_path.is_some() && is_missing_error(&err) {
                 PreflightError::Transient(err)
             } else {
-                PreflightError::SecurityOrPrivacy(err)
+                // Without a thread's folder, it is the one the file is in.
+                let is_own = Path::new(&expanded_target).parent() == Some(cwd_path);
+                let what = if is_own {
+                    "This file"
+                } else {
+                    "This thread’s folder"
+                };
+                PreflightError::SecurityOrPrivacy(unreadable(what, &err))
             }
         })?;
     let canonical_ws_root = river_pilot_harness::policy::workspace_root(cwd_path)
@@ -3034,7 +3088,10 @@ fn read_verified_file(
             if expected_canonical_path.is_some() && is_missing_error(&err) {
                 return Err(PreflightError::Transient(err));
             }
-            return Err(PreflightError::SecurityOrPrivacy(moved_or_deleted(err)));
+            return Err(PreflightError::SecurityOrPrivacy(unreadable(
+                "This file",
+                &err,
+            )));
         }
     };
 
@@ -3094,7 +3151,7 @@ fn read_verified_file(
             {
                 PreflightError::Transient(err)
             } else {
-                PreflightError::SecurityOrPrivacy(moved_or_deleted(err))
+                PreflightError::SecurityOrPrivacy(unreadable("This file", &err))
             }
         })?;
     let stamp_before = FileStabilityStamp::from_metadata(&metadata);
@@ -3120,10 +3177,11 @@ fn read_verified_file(
         .read_to_end(&mut bytes)
         .with_context(|| format!("Reading shared file {}", canonical.display()))
         .map_err(|err| {
+            let told = unreadable("This file", &err);
             if is_transient_io_error(&err) {
-                PreflightError::Transient(err)
+                PreflightError::Transient(told)
             } else {
-                PreflightError::SecurityOrPrivacy(err)
+                PreflightError::SecurityOrPrivacy(told)
             }
         })?;
     if bytes.len() > MAX_SHARE_BYTES {
@@ -3135,18 +3193,16 @@ fn read_verified_file(
         .metadata()
         .with_context(|| format!("Inspecting shared file {} after read", canonical.display()))
         .map_err(|err| {
+            let told = unreadable("This file", &err);
             if expected_canonical_path.is_some() || is_transient_io_error(&err) {
-                PreflightError::Transient(err)
+                PreflightError::Transient(told)
             } else {
-                PreflightError::SecurityOrPrivacy(err)
+                PreflightError::SecurityOrPrivacy(told)
             }
         })?;
     let stamp_after = FileStabilityStamp::from_metadata(&after);
     if stamp_after != stamp_before || bytes.len() as u64 != after.len() {
-        return Err(PreflightError::Transient(anyhow!(
-            "Shared file {} changed while reading; retry",
-            canonical.display()
-        )));
+        return Err(PreflightError::Transient(file_changed("edited")));
     }
 
     let filename = canonical
@@ -3347,14 +3403,14 @@ fn preflight_share_blocking(
             ShareTargetKind::Brief | ShareTargetKind::Plan => {
                 let artifact = reader.plan(target_ref).map_err(PreflightError::Transient)?;
                 if artifact.is_null() {
-                    return Err(phase1_err(format!("Artifact {target_ref} not found")));
+                    return Err(phase1_err(ITEM_GONE.into()));
                 }
                 let Some(owner_tid) = artifact["threadId"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                 else {
-                    return Err(phase1_err("Artifact is missing its owning thread".into()));
+                    return Err(phase1_err(ITEM_GONE.into()));
                 };
                 let Some(owner_thread) = reader
                     .find_thread(&owner_tid)
@@ -3386,9 +3442,7 @@ fn preflight_share_blocking(
                 }
                 let expected_kind = target_kind.as_str();
                 if artifact["kind"].as_str() != Some(expected_kind) {
-                    return Err(phase1_err(format!(
-                        "Artifact {target_ref} is not a {expected_kind}"
-                    )));
+                    return Err(phase1_err(format!("This item isn’t a {expected_kind}.")));
                 }
                 if let Some(caller_tid) = agent_caller_tid
                     && caller_tid != owner_tid
@@ -3621,9 +3675,7 @@ fn preflight_share_blocking(
         if privacy_watermark_moved_since(core, &reader, start_watermark)
             .map_err(PreflightError::Transient)?
         {
-            return Err(PreflightError::Transient(anyhow!(
-                "Thread privacy changed while preparing share; retry"
-            )));
+            return Err(PreflightError::Transient(anyhow!(PREPARE_AGAIN)));
         }
     }
 
@@ -4028,6 +4080,13 @@ fn to_share_view(
         record.url
     };
     let status_message = is_unavailable.then(|| "This link is unavailable.".to_owned());
+    let revoke_error = core
+        .state
+        .shares
+        .stalled_revokes
+        .lock()
+        .get(&record.id)
+        .map(ToString::to_string);
     ShareView {
         id: record.id,
         host: record.host,
@@ -4051,6 +4110,7 @@ fn to_share_view(
         state: record.state,
         moderation_state: record.moderation_state,
         status_message,
+        revoke_error,
         updated_at: record.updated_at,
     }
 }
@@ -4568,7 +4628,16 @@ pub(crate) async fn execute_remote_revoke_once(
         })
         .flatten();
 
-    match provider.revoke(core, req).await {
+    let answer = provider.revoke(core, req).await;
+    let stalled = answer
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref())
+        .copied();
+    if core.state.shares.note_stalled_revoke(share_id, stalled) {
+        emit_changed(core, row.thread_id.as_deref(), share_id);
+    }
+    match answer {
         Ok(()) => {
             if let Some(until) = grace_deadline
                 && call_started_instant < until
@@ -5217,7 +5286,11 @@ pub(crate) async fn revoke_all_shares(core: &Core) -> Result<()> {
                     ))
                 }
                 Ok(Ok(RevokeOutcome::RetryableError | RevokeOutcome::NeedsAnotherPass)) => {
-                    Err(anyhow!("remote revocation failed for share {id}"))
+                    let stalled = core.state.shares.stalled_revokes.lock().get(&id).copied();
+                    Err(stalled.map_or_else(
+                        || anyhow!("remote revocation failed for share {id}"),
+                        anyhow::Error::from,
+                    ))
                 }
                 Ok(Err(err)) => Err(err),
                 Err(_) => Err(anyhow!("timed out revoking share {id}")),
@@ -6673,10 +6746,10 @@ fn authorize_share_for_caller(
                 bail!("Agents may only access shares belonging to the current thread");
             };
             let Some(thread) = owner_thread else {
-                bail!("Share not found");
+                bail!(LINK_GONE);
             };
             if thread.deleted || is_thread_blocked_for_sharing(thread) {
-                bail!("Share not found");
+                bail!(LINK_GONE);
             }
             if tid != caller_thread_id {
                 bail!("Agents may only access shares belonging to the current thread");
@@ -6698,7 +6771,7 @@ async fn load_share_for_caller(
             if matches!(caller, ShareCaller::Peer { .. }) {
                 bail!("Not available on this host");
             }
-            bail!("Share not found");
+            bail!(LINK_GONE);
         };
         let owner_thread = match row.thread_id.as_deref().filter(|s| !s.is_empty()) {
             Some(tid) => reader.find_thread(tid)?,
@@ -7719,7 +7792,7 @@ pub(crate) async fn share_create_workflow(
                     bail!("This is in the trash or no longer available.");
                 }
                 if privacy_watermark_moved_since(core, store, preflight.start_watermark)? {
-                    bail!("Thread privacy changed while preparing share; retry");
+                    bail!(PREPARE_AGAIN);
                 }
                 let byo = &core.state.shares.byo;
                 byo.ensure_publish_allowed(provider.id(), byo_gen)?;
@@ -8113,7 +8186,7 @@ pub(crate) async fn share_create_workflow(
                     .remove(&record.id);
                 emit_changed(&task_core, record.thread_id.as_deref(), &record.id);
                 spawn_pending_revoke_worker(&task_core, record.id);
-                bail!("Share was revoked or thread privacy changed while publishing");
+                bail!("Something changed while the link was being created, so it won’t be kept.");
             }
 
             if record.state == ShareState::SubmittedPending {
@@ -8267,7 +8340,7 @@ pub(crate) async fn share_update_workflow(
                     "You can’t share while River Pilot is deleting its history."
                 );
                 let Some(latest) = get_share(store, id)? else {
-                    bail!("Share not found");
+                    bail!(LINK_GONE);
                 };
                 ensure!(
                     latest.state == ShareState::Active,
@@ -8290,7 +8363,7 @@ pub(crate) async fn share_update_workflow(
                     bail!("This is in the trash or no longer available.");
                 }
                 if privacy_watermark_moved_since(core, store, preflight.start_watermark)? {
-                    bail!("Thread privacy changed while preparing share update; retry");
+                    bail!(PREPARE_AGAIN);
                 }
                 let had_prior_uncertain = latest.upload_uncertain;
                 let upload_started_at_ms = monotonic_now_ms_at_least(parse_utc_ms(&latest.updated_at).unwrap_or(0));
@@ -8535,7 +8608,7 @@ pub(crate) async fn share_set_live_sync_workflow(
         let mut store = core.state.store.lock();
         store.atomically("set_share_live_sync", |store| {
             let Some(latest) = get_share(store, id)? else {
-                bail!("Share not found");
+                bail!(LINK_GONE);
             };
             ensure!(
                 latest.state == ShareState::Active,

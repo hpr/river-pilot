@@ -64,6 +64,7 @@ import {
   PublicLinkOffer,
   PublicLinkStatus,
   PublicSection,
+  revokeStall,
 } from './SharePublic';
 import type { SettingTarget } from './settingsIndex';
 
@@ -71,6 +72,7 @@ const POPOVER_EDGE = 8;
 const COPIED_RESET_MS = 2_000;
 const REVOKE_NOTE = "Stops future access immediately; already-downloaded copies aren't affected.";
 const PENDING_PUBLISH_NOTE = 'Publishing link…';
+const PUBLIC_LINKS_OFF = 'Public links aren’t available right now.';
 const PENDING_REVOKE_NOTE = 'Revoking… the link may stay reachable until this finishes.';
 const FORGET_REMOVED_PROVIDER_WARNING =
   'Remote copies may still be online and must be deleted at the provider.';
@@ -344,9 +346,11 @@ export function ShareTrigger({
           : publicShare
             ? publicShare.state === 'active'
               ? 'Public link — copy or manage'
-              : publicShare.state === 'pending_revoke'
-                ? 'Public link — being revoked'
-                : 'Public link — check status'
+              : publicShare.state !== 'pending_revoke'
+                ? 'Public link — check status'
+                : publicShare.revokeError
+                  ? 'Public link — not revoked yet'
+                  : 'Public link — being revoked'
             : `Share ${targetKind} link`;
 
   return (
@@ -495,6 +499,8 @@ export function SharePopover({
   const [signInMessage, setSignInMessage] = useState('');
   const [revoked, setRevoked] = useState<'private' | 'public'>();
   const [error, setError] = useState('');
+  /** Why no public link was created, apart from what went wrong with another link meanwhile. */
+  const [refusal, setRefusal] = useState('');
 
   const mountedRef = useRef(true);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -527,6 +533,17 @@ export function SharePopover({
     );
     focusPopup(dialog, focusable);
   }, []);
+  // However the confirmation goes, the focus it had goes with it.
+  useEffect(() => {
+    if (!isConfirmingPublic) return;
+    const dialog = popoverRef.current;
+    return () => {
+      if (document.activeElement === document.body) dialog?.focus({ preventScroll: true });
+      // Why it closed is said last, below everything else there is to share with.
+      const why = dialog?.querySelector(':scope > [role="alert"]:last-child');
+      why?.scrollIntoView?.({ block: 'nearest' });
+    };
+  }, [isConfirmingPublic]);
 
   useLayoutEffect(() => {
     const element = popoverRef.current;
@@ -774,6 +791,7 @@ export function SharePopover({
 
   const handleReviewPublic = () => {
     setError('');
+    setRefusal('');
     setRevoked(undefined);
     setIsConfirmingPublic(true);
   };
@@ -811,7 +829,10 @@ export function SharePopover({
   );
   const publicTarget = { host: scopedHost, threadId, targetKind, targetRef, cwd, title };
   // Listed by now, if only to be revoked, or no longer possible: nothing is left to confirm.
-  if (isConfirmingPublic && (publicShare || !publicProvider)) setIsConfirmingPublic(false);
+  if (isConfirmingPublic && (publicShare || !publicProvider)) {
+    setIsConfirmingPublic(false);
+    if (!publicProvider && !refusal) setRefusal(PUBLIC_LINKS_OFF);
+  }
   const canShareOtherwise = Boolean(publicShare) && !activeShare && providers.length > 0;
   /** Only the public snapshot is shown: it is all there is, or the user has not asked for more. */
   const showsOnlyPublic =
@@ -905,16 +926,11 @@ export function SharePopover({
         <PublicLinkConfirm
           provider={publicProvider}
           target={publicTarget}
-          refusal={error}
-          onRefusal={(why) => {
-            setError(why);
-            // This step may be gone by now, and the focus with it.
-            if (why) popoverRef.current?.focus({ preventScroll: true });
-          }}
+          refusal={refusal}
+          onRefusal={setRefusal}
           onClose={() => {
-            setError('');
+            setRefusal('');
             setIsConfirmingPublic(false);
-            popoverRef.current?.focus({ preventScroll: true });
           }}
         />
       ) : coldLoading ? (
@@ -1330,6 +1346,7 @@ export function SharePopover({
           <PublicLinkStatus
             key={publicShare.id}
             share={publicShare}
+            computer={remoteHostName}
             onRevoke={() => handleRevoke(publicShare)}
           >
             {urlRow(publicShare)}
@@ -1354,11 +1371,15 @@ export function SharePopover({
         />
       )}
 
-      {error && !isConfirmingPublic && (
-        <p className="share-error" role="alert">
-          {error}
-        </p>
-      )}
+      {!isConfirmingPublic &&
+        [error, publicProvider && refusal === PUBLIC_LINKS_OFF ? '' : refusal].map(
+          (why, index) =>
+            why && (
+              <p key={index} className="share-error" role="alert">
+                {why}
+              </p>
+            ),
+        )}
     </div>,
     portalTarget,
   );
@@ -1469,7 +1490,7 @@ function HostSharesBody({
                 )}
                 {revoking && (
                   <p className="share-pending-revoke-note" role="status">
-                    {PENDING_REVOKE_NOTE}
+                    {revokeStall(share, remoteComputerName) || PENDING_REVOKE_NOTE}
                   </p>
                 )}
                 {share.state === 'active' && share.liveSync && share.liveSyncError && (
@@ -1517,7 +1538,7 @@ function HostSharesBody({
                   disabled={busy}
                   onClick={() => actions.onRevoke(share)}
                 >
-                  {revoking ? 'Revoking…' : 'Revoke'}
+                  {!revoking ? 'Revoke' : share.revokeError ? 'Not revoked yet' : 'Revoking…'}
                 </button>
               </div>
             </li>

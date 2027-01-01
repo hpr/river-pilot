@@ -2697,6 +2697,8 @@ export interface ArtifactShare {
   moderationState?: 'scanning' | 'under_review' | 'published' | 'unavailable';
   /** What to say about a public snapshot that is not available. */
   statusMessage?: string;
+  /** Why a link is not revoked yet, if trying again does not help by itself. */
+  revokeError?: string;
   providerMissing?: boolean;
   /** What revoking does at its provider, if that differs from most. */
   revokeNote?: string;

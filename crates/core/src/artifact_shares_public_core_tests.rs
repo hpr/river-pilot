@@ -65,6 +65,8 @@ struct MockPublicProvider {
     policy: Mutex<DynamicPublishPolicy>,
     account_binding: Mutex<Option<String>>,
     switch_account_on_status: Mutex<Option<String>>,
+    /// A thread to make private once this step is reached.
+    make_private: Mutex<Option<(&'static str, String)>>,
     publish_mode: Mutex<MockPublishMode>,
     statuses: Mutex<BTreeMap<String, ShareRemoteStatus>>,
     publish_hits: AtomicUsize,
@@ -89,12 +91,20 @@ impl MockPublicProvider {
             }),
             account_binding: Mutex::new(Some("acme:1".to_owned())),
             switch_account_on_status: Mutex::new(None),
+            make_private: Mutex::new(None),
             publish_mode: Mutex::new(MockPublishMode::Published),
             statuses: Mutex::new(BTreeMap::new()),
             publish_hits: AtomicUsize::new(0),
             revoke_hits: AtomicUsize::new(0),
             record_remote_before_publish: Mutex::new(true),
         })
+    }
+
+    fn reach(&self, core: &Core, step: &str) {
+        if let Some((_, thread)) = self.make_private.lock().take_if(|(at, _)| *at == step) {
+            let mut store = core.state.store.lock();
+            store.set_flag(&thread, "private", true).unwrap();
+        }
     }
 }
 
@@ -123,10 +133,11 @@ impl ShareProvider for MockPublicProvider {
             supports_email_acl: false,
         }
     }
-    fn status<'a>(&'a self, _: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
+    fn status<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
         if let Some(next) = self.switch_account_on_status.lock().take() {
             *self.account_binding.lock() = Some(next);
         }
+        self.reach(core, "status");
         Box::pin(async { ShareProviderStatus::Ready })
     }
     fn is_public_snapshot_provider(&self) -> bool {
@@ -172,6 +183,7 @@ impl ShareProvider for MockPublicProvider {
                     "revoked before upload"
                 );
             }
+            self.reach(core, "publish");
             match self.publish_mode.lock().clone() {
                 MockPublishMode::Published => {
                     let url = format!("https://view.acme.example/s/{remote_id}");
@@ -1000,6 +1012,41 @@ async fn byte_bound_digest_static_snapshots_and_human_only_non_default_agent_app
     );
     assert_eq!(prov.publish_hits.load(Ordering::SeqCst), 0);
     assert_eq!(user_version(&core)?, 2);
+
+    // A thread made private meanwhile, even another one, stops it too. Before the upload the user
+    // can try again. After it, the link is taken back.
+    let other = create_thread(&core, "Elsewhere", ws.path())?;
+    let mut input =
+        json!({ "provider": "acme-public", "targetKind": "file", "targetRef": "report.md" });
+    input["confirmationDigest"] =
+        wf(&core, &tid, "share_preview", input.clone()).await?["confirmationDigest"].clone();
+    for (step, says, uploads) in [
+        (
+            "status",
+            "Something changed while this was being prepared. Try again.",
+            0,
+        ),
+        (
+            "publish",
+            "Something changed while the link was being created, so it won’t be kept.",
+            1,
+        ),
+    ] {
+        *prov.make_private.lock() = Some((step, other.clone()));
+        let error = wf(&core, &tid, "share_create", input.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{error:#}"), says);
+        assert_eq!(prov.publish_hits.swap(0, Ordering::SeqCst), uploads);
+        core.state.store.lock().set_flag(&other, "private", false)?;
+        for _ in 0..200 {
+            if user_version(&core)? == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(user_version(&core)?, 2);
+    }
 
     // Agent `share_artifact` approval card: human-only and byte-bound!
     assert!(

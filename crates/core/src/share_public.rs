@@ -35,7 +35,7 @@ use crate::{
         PUBLIC_LINK_FIXED, PUBLIC_LINKS_OFF, PreUploadError, PublicShareQuotas, REVIEW_AGAIN,
         ShareAudienceKind, ShareCapabilities, ShareError, ShareModerationState, ShareProvider,
         ShareProviderStatus, SharePublishOutcome, ShareRemoteResult, ShareRemoteStatus,
-        ShareRevoke, ShareTargetKind, ShareUpload, Shares, mutate_provider_state,
+        ShareRevoke, ShareTargetKind, ShareUpload, Shares, Stalled, mutate_provider_state,
         normalize_base_mime, too_large_to_share,
     },
     oauth::Session,
@@ -52,12 +52,17 @@ const UNREACHABLE: &str =
 /// The core revokes whatever an upload may have left (see [`PreUploadError`]).
 const UNCERTAIN_UPLOAD: &str =
     "Couldn’t confirm that the link was created. You can try again once it’s revoked.";
-const SIGN_IN: &str = "Sign in to create or manage public links.";
+const SIGN_IN: Stalled = Stalled("Sign in to create or manage public links.");
 const ACCOUNT_CHANGED: &str = "Your account changed. Try again.";
-const OTHER_ACCOUNT: &str = "Sign in with the account that created this link.";
+const OTHER_ACCOUNT: Stalled = Stalled("Sign in with the account that created this link.");
 const REVOKED_EARLY: &str = "This link was revoked before the upload finished.";
-const MISSING_LEDGER: &str =
-    "This computer has no record of who created this link, so it can’t check or revoke it.";
+const MISSING_LEDGER: Stalled = Stalled(
+    "This computer has no record of who created this link, so it can’t check or revoke it.",
+);
+const NOT_FOR_ACCOUNT: Stalled = Stalled("Public links aren’t available for your account.");
+const UNREADABLE_LEDGER: Stalled = Stalled(
+    "This computer can’t read its record of public links, so it can’t create, check or revoke one.",
+);
 
 /// Generic configuration describing one preset's public artifact sharing service.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,6 +182,7 @@ impl PublicShareProvider {
             }
             Ok(out)
         })
+        .map_err(|error| in_words(error, UNREADABLE_LEDGER))
     }
 }
 
@@ -284,7 +290,7 @@ impl ShareProvider for PublicShareProvider {
         Box::pin(async move { Some(refresh_flow(self, core, sid, rid).await) })
     }
     fn revoke<'a>(&'a self, core: &'a Core, req: ShareRevoke) -> BoxFuture<'a, Result<()>> {
-        Box::pin(revoke_flow(self, core, req))
+        Box::pin(async move { revoke_flow(self, core, req).await.map_err(name_creator) })
     }
 }
 
@@ -303,7 +309,7 @@ async fn bind_client<'a>(
     if let Some(exp) = expected {
         ensure!(format!("{}:{epoch}", p.config.account) == exp, REVIEW_AGAIN);
     }
-    let creds = SessionAuth::credentials(&session, None).await?;
+    let creds = credentials(&session, None).await?;
     ensure!(
         session.epoch() == epoch && !creds.access_token.is_empty(),
         ACCOUNT_CHANGED
@@ -315,6 +321,26 @@ async fn bind_client<'a>(
         epoch,
         creds,
         owner,
+    })
+}
+
+/// For a link that exists, not any sign-in will do: only that of the account that created it.
+fn name_creator(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref() == Some(&SIGN_IN) {
+        anyhow!(OTHER_ACCOUNT)
+    } else {
+        error
+    }
+}
+
+async fn credentials(session: &Session, rejected: Option<&str>) -> Result<SessionCredentials> {
+    let answer = SessionAuth::credentials(session, rejected).await;
+    answer.map_err(|error| {
+        if Account::ready(session) {
+            in_words(error, UNREACHABLE)
+        } else {
+            in_words(error, SIGN_IN)
+        }
     })
 }
 
@@ -383,7 +409,8 @@ async fn publish_flow(
     }
     p.mutate_ledger(core, |l| {
         l.pre_auth(&req.share_id, req.upload_started_at_ms)
-    })??;
+    })
+    .map_err(PreUploadError)??;
     let mut c = bind_client(p, core, req.expected_account_binding.as_deref())
         .await
         .map_err(PreUploadError)?;
@@ -566,17 +593,16 @@ async fn refresh_flow(
     sid: &str,
     rid: &str,
 ) -> Result<ShareRemoteStatus> {
-    ensure!(valid_hex64(rid), "Invalid public share remote ID");
     let rec = p.mutate_ledger(core, |l| {
         Ok((
             false,
             l.shares
                 .get(sid)
                 .and_then(|e| e.owner.clone())
-                .ok_or_else(|| anyhow!("{MISSING_LEDGER}")),
+                .ok_or_else(|| anyhow!(MISSING_LEDGER)),
         ))
     })??;
-    let mut c = bind_client(p, core, None).await?;
+    let mut c = bind_client(p, core, None).await.map_err(name_creator)?;
     ensure!(c.owner == rec, OTHER_ACCOUNT);
     read_status(&mut c, rid)
         .await
@@ -587,6 +613,7 @@ async fn refresh_flow(
 /// tracking is never dropped; only an explicit `share_not_found` 404 or authoritative 200
 /// JSON states are terminal.
 async fn read_status(c: &mut AuthedClient<'_>, rid: &str) -> Result<ShareRemoteStatus> {
+    ensure!(valid_hex64(rid), "Invalid public share remote ID");
     let p = c.provider;
     let url = format!("{}/{rid}", p.config.base_url);
     let (st, body) = c.send_raw(Method::GET, &url, None, 30).await?;
@@ -694,11 +721,10 @@ impl AuthedClient<'_> {
         if st != StatusCode::UNAUTHORIZED {
             return Ok((st, text));
         }
-        let refreshed =
-            SessionAuth::credentials(&self.session, Some(&self.creds.access_token)).await?;
+        let refreshed = credentials(&self.session, Some(&self.creds.access_token)).await?;
         self.check_epoch()?;
         ensure!(
-            extract_jwt_owner(&refreshed.access_token)? == self.owner,
+            extract_jwt_owner(&refreshed.access_token).is_ok_and(|owner| owner == self.owner),
             ACCOUNT_CHANGED
         );
         self.creds = refreshed;
@@ -766,7 +792,7 @@ impl Ledger {
         committed: bool,
     ) -> Result<(bool, Result<()>)> {
         let Some(e) = self.shares.get_mut(sid) else {
-            return Ok((false, Err(anyhow!("{MISSING_LEDGER}"))));
+            return Ok((false, Err(anyhow!(MISSING_LEDGER))));
         };
         if !committed && e.revoked {
             return Ok((false, pre_upload(REVOKED_EARLY)));
@@ -811,11 +837,11 @@ impl Ledger {
                     e.revoked = true;
                     Ok((dirty, Ok(None)))
                 }
-                None => Ok((false, Err(anyhow!("{MISSING_LEDGER}")))),
+                None => Ok((false, Err(anyhow!(MISSING_LEDGER)))),
             },
             // Proven pre-upload crash before `pre_auth`: fence any late publisher and settle cleanly.
             None if !has_remote => Ok((self.fenced_shares.insert(sid.to_owned()), Ok(None))),
-            None => Ok((false, Err(anyhow!("{MISSING_LEDGER}")))),
+            None => Ok((false, Err(anyhow!(MISSING_LEDGER)))),
         }
     }
 }
@@ -872,12 +898,15 @@ async fn send_once(
 
 /// Tells the user `words` in place of an error about the service or its protocol, which
 /// goes to the log. A refusal keeps its own.
-fn in_words(error: anyhow::Error, words: &'static str) -> anyhow::Error {
+fn in_words(
+    error: anyhow::Error,
+    words: impl std::fmt::Display + std::fmt::Debug + Send + Sync + 'static,
+) -> anyhow::Error {
     if error.downcast_ref::<ShareError>().is_some() {
         return error;
     }
-    warn!(error = %format!("{error:#}"), shown = words, "public share service failed");
-    anyhow!(words)
+    warn!(error = %format!("{error:#}"), shown = %words, "public share service failed");
+    anyhow::Error::msg(words)
 }
 
 async fn read_status_text(resp: reqwest::Response) -> Result<(StatusCode, String)> {
@@ -944,7 +973,7 @@ fn map_api_err(status: StatusCode, body: &str, pre_upload: bool) -> anyhow::Erro
         (422, "content_blocked" | "content_rejected") => ShareError::Unavailable.into(),
         (401, _) => anyhow!(SIGN_IN),
         (403, "account_suspended" | "standing_required") => {
-            anyhow!("Public links aren’t available for your account.")
+            anyhow!(NOT_FOR_ACCOUNT)
         }
         (451, _) => anyhow!("Public links are available only in the United States."),
         (413, _) => anyhow!("This is too large to share."),

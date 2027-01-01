@@ -682,6 +682,10 @@ fn build_window(app: &tauri::AppHandle, opening: &Opening) -> Result<tauri::Webv
         error!(error = %format!("{error:#}"), "keys pressed in a preview go unheard");
     }
     #[cfg(target_os = "macos")]
+    if let Err(error) = crate::swipe::forward(&window) {
+        error!(error = %format!("{error:#}"), "the Mac's swipe events go unheard");
+    }
+    #[cfg(target_os = "macos")]
     if river_pilot_core::agent::test_mode() {
         crate::startup::render_while_occluded(&window)?;
     }
@@ -716,6 +720,8 @@ pub(crate) fn open_window(app: &tauri::AppHandle, opening: Opening) {
 /// Lets go of what the app holds for a window that ends.
 pub(crate) fn forget_window(app: &tauri::AppHandle, label: &str) {
     crate::frame_keys::set_listener_ready(label, false);
+    #[cfg(target_os = "macos")]
+    crate::swipe::forget(app, label);
     #[cfg(target_os = "macos")]
     if let Some(edit) = app.try_state::<EditMenu>() {
         edit.forget(label);

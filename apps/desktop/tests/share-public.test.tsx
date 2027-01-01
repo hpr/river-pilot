@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ApprovalPanel } from '../src/Approval';
 import {
+  PEER_ARTIFACT_SHARES_CAPABILITY,
   resetArtifactSharesForTest,
   SHARE_PREVIEW_CAPABILITY,
   SHARES_CHANGED_EVENT,
@@ -154,6 +155,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
+  Reflect.deleteProperty(Element.prototype, 'scrollIntoView');
 });
 
 const render = (node: ReactNode) =>
@@ -178,6 +180,15 @@ const changed = (next: ArtifactShare[]) =>
     rows = next;
     mocks.listeners.get(SHARES_CHANGED_EVENT)!({ payload: { host: 'here' } });
   });
+/** The service, or the account, came or went, and the daemon says so. */
+const offered = (next: ShareProviderInfo[]) =>
+  act(async () => {
+    providers = next;
+    mocks.listeners.get(SHARES_CHANGED_EVENT)!({
+      payload: { host: 'here', providerId: PUBLIC.id },
+    });
+  });
+const alert = () => popover().querySelector('[role="alert"]')?.textContent;
 const renderTrigger = () =>
   render(
     <ShareTrigger threadId="thread-1" targetKind="brief" targetRef="brief-1" title="Lunch rota" />,
@@ -324,6 +335,196 @@ it('asks to review again when the item changed, and does not offer a retry when 
     'This link is unavailable.',
   );
   expect(popover().querySelector('[role="alert"]')).toBeNull();
+});
+
+it('tells a refusal from an earlier one, however long the links take to list', async () => {
+  answers.share_create = () => {
+    rows = [refused];
+    throw new Error('This link is unavailable.');
+  };
+  await open();
+  await click('Create public link…');
+  // The daemon lists what there is once it gets to it, not what there was when it was asked.
+  const waiting: (() => void)[] = [];
+  const list = answers.share_list;
+  answers.share_list = (input) =>
+    new Promise((resolve) => waiting.push(() => resolve(list(input))));
+  await click('Create public link');
+  while (waiting.length) await act(async () => waiting.shift()!());
+  expect(calls('share_create')).toHaveLength(1);
+  expect(popover().querySelector('h3')!.textContent).toBe('Share');
+  expect(popover().querySelector('.share-public')!.textContent).toBe(
+    'Public linkThis link is unavailable.Create new public link…',
+  );
+});
+
+it("keeps another link's failure out of the public confirmation, and shows it after", async () => {
+  let fail!: (why: Error) => void;
+  answers.share_create = () => new Promise((_, reject) => (fail = reject));
+  await open();
+  await click('Create link');
+  await click('Create public link…');
+  await act(async () => fail(new Error('Your team’s service is offline.')));
+  expect(popover().querySelector('h3')!.textContent).toBe('Create a public link?');
+  expect(popover().querySelector('[role="alert"]')).toBeNull();
+  await click('Cancel');
+  expect(popover().querySelector('[role="alert"]')!.textContent).toBe(
+    'Your team’s service is offline.',
+  );
+});
+
+it('says why the item cannot be read, and not that it is still being checked', async () => {
+  const why = 'This is too large to share. The limit is 32 KB.';
+  answers.share_preview = () => Promise.reject(new Error(why));
+  providers = [PUBLIC];
+  await open();
+  await click('Create public link…');
+  expect(popover().querySelector('.share-public-file')!.textContent).toBe('Lunch rota');
+  expect(popover().querySelector('[role="alert"]')!.textContent).toBe(why);
+  expect(button('Create public link')!.disabled).toBe(true);
+});
+
+it('says so when the service goes away during the review, until it is back', async () => {
+  const shown: (string | null)[] = [];
+  // Not in jsdom. The reason is below all the rest of Share, which can be long.
+  Element.prototype.scrollIntoView = function (this: Element) {
+    shown.push(this.textContent);
+  };
+  let fail!: (why: Error) => void;
+  answers.share_create = () => new Promise((_, reject) => (fail = reject));
+  await open();
+  await click('Create link');
+  await click('Create public link…');
+  await act(async () => fail(new Error('Your team’s service is offline.')));
+  await offered([TEAM]);
+  expect(popover().querySelector('h3')!.textContent).toBe('Share');
+  const alerts = [...popover().querySelectorAll('[role="alert"]')].map((each) => each.textContent);
+  expect(alerts).toEqual([
+    'Your team’s service is offline.',
+    'Public links aren’t available right now.',
+  ]);
+  expect(shown).toEqual(['Public links aren’t available right now.']);
+  expect(document.activeElement).toBe(popover());
+  await offered([TEAM, PUBLIC]);
+  expect(names()).toEqual(['Create link', 'Create public link…']);
+  expect(alert()).toBe('Your team’s service is offline.');
+  expect(popover().querySelectorAll('[role="alert"]')).toHaveLength(1);
+
+  // The review ends as well when an agent's link is there first, with nothing to say then or later.
+  await click('Create public link…');
+  await changed([live]);
+  await offered([TEAM]);
+  expect(popover().querySelector('.share-public-status')).not.toBeNull();
+  expect(alert()).toBeUndefined();
+});
+
+it('keeps why an upload failed when the service goes away after it, and the focus where it is', async () => {
+  answers.share_create = () => {
+    throw new Error('Couldn’t confirm that the link was created.');
+  };
+  await open();
+  await click('Create public link…');
+  await click('Create public link');
+  const composer = container.appendChild(document.createElement('input'));
+  composer.focus();
+  await offered([TEAM]);
+  expect(popover().querySelector('h3')!.textContent).toBe('Share');
+  expect(alert()).toBe('Couldn’t confirm that the link was created.');
+  expect(document.activeElement).toBe(composer);
+});
+
+it('keeps the focus in Share when a failed upload is listed after its error', async () => {
+  answers.share_create = () => {
+    throw new Error('Couldn’t confirm that the link was created.');
+  };
+  await open();
+  await click('Create public link…');
+  await click('Create public link');
+  expect(document.activeElement).toBe(button('Cancel'));
+  await changed([snapshot({ state: 'pending_revoke' })]);
+  expect(popover().querySelector('[role="alert"]')!.textContent).toBe(
+    'Couldn’t confirm that the link was created.',
+  );
+  expect(document.activeElement).toBe(popover());
+});
+
+it('says which account a revoke waits for, in Share and in Settings, until it is back', async () => {
+  const told =
+    'Sign in with the account that created this link. The link may stay reachable until it’s revoked.';
+  const stalled: ArtifactShare = {
+    ...{ ...live, state: 'pending_revoke' },
+    revokeError: 'Sign in with the account that created this link.',
+  };
+  rows = [live];
+  answers.share_revoke = () => {
+    rows = [stalled];
+    return { share: stalled };
+  };
+  await open();
+  await click('Revoke');
+  const status = () => popover().querySelector('.share-public-status')!;
+  expect(status().textContent).toBe(`Not revoked yet${told}`);
+  expect(status().querySelector('.share-spinner')).toBeNull();
+  expect(status().querySelector('.share-live-dot')!.getAttribute('data-tone')).toBe('review');
+  const tooltip = () => container.querySelector('[aria-label="Share"]')!.getAttribute('title');
+  expect(tooltip()).toBe('Public link — not revoked yet');
+
+  // The account is back, and the computer tries again by itself.
+  await changed([{ ...stalled, revokeError: undefined }]);
+  expect(tooltip()).toBe('Public link — being revoked');
+  expect(status().textContent).toBe(
+    'Revoking link…The link may stay reachable until this finishes.',
+  );
+  await changed([]);
+  expect(popover().querySelector('.share-public-status')).toBeNull();
+  expect(names()).toContain('Create public link…');
+
+  rows = [stalled];
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  resetArtifactSharesForTest();
+  await render(<ActiveSharesSettings fail={vi.fn()} />);
+  expect(container.querySelector('.share-pending-revoke-note')!.textContent).toBe(told);
+  expect(button('Not revoked yet')!.disabled).toBe(true);
+  expect(button('Revoking…')).toBeUndefined();
+});
+
+it('says on which linked computer the account to sign in with is', async () => {
+  const capabilities = [SHARE_PREVIEW_CAPABILITY, PEER_ARTIFACT_SHARES_CAPABILITY];
+  setHostsForTest({
+    self: { id: 'here', name: 'here' },
+    hosts: [
+      {
+        id: 'attic',
+        name: 'attic-pc',
+        state: 'connected',
+        daemon: { host: 'attic', capabilities },
+      },
+    ],
+    config: { defaultHost: '', hosts: [] },
+  });
+  const revokeError = 'Sign in with the account that created this link.';
+  const there = { ...live, host: 'attic', state: 'pending_revoke' as const, revokeError };
+  answers.share_list = (input) => ({ shares: input.host === 'attic' ? [there] : [] });
+  await act(async () =>
+    root.render(
+      <DaemonCapabilities value={capabilities}>
+        <ShareTrigger
+          {...{ host: 'attic', threadId: 'thread-1', targetKind: 'brief', targetRef: 'brief-1' }}
+          title="Lunch rota"
+        />
+        <ActiveSharesSettings fail={vi.fn()} />
+      </DaemonCapabilities>,
+    ),
+  );
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[aria-label="Share"]')!.click(),
+  );
+  const told = `On attic-pc: ${revokeError} The link may stay reachable until it’s revoked.`;
+  expect(popover().querySelector('.share-public-status')!.textContent).toBe(
+    `Not revoked yet${told}`,
+  );
+  expect(container.querySelector('.share-pending-revoke-note')!.textContent).toBe(told);
 });
 
 it('says why there is no link when the upload fails partway, and does not ask again by itself', async () => {

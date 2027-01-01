@@ -40,6 +40,11 @@ export const keepFocus = (event: MouseEvent) => event.preventDefault();
 
 const ONLY_THIS_VERSION = 'Only this version is shared, not later edits.';
 
+/** Why a link is not revoked yet, if it waits for the user, and on which linked computer. */
+export const revokeStall = ({ revokeError }: ArtifactShare, computer = '') =>
+  revokeError &&
+  `${computer && `On ${computer}: `}${revokeError} The link may stay reachable until it’s revoked.`;
+
 /** What is published and what that means, the same for the user's own share and an agent's. */
 export function PublicLinkFacts({
   id,
@@ -339,10 +344,13 @@ export const publicCheckLabel = (share: ArtifactShare) =>
 /** How a public snapshot stands. It has a link to copy and open only once it is published. */
 export function PublicLinkStatus({
   share,
+  computer,
   children,
   onRevoke,
 }: {
   share: ArtifactShare;
+  /** The linked computer that shared it, if it was not this one. */
+  computer: string;
   /** The link's row, shown once there is a link. */
   children: ReactNode;
   onRevoke(): void;
@@ -356,6 +364,7 @@ export function PublicLinkStatus({
   if (failure.status !== status) setFailure({ status, error: '' });
   const { error } = failure;
   const isRevoking = state === 'pending_revoke';
+  const stall = isRevoking && revokeStall(share, computer);
   const isLive = state === 'active';
   /** The status shown is only the last one known. */
   const isUncertain = Boolean(error) && !isRevoking;
@@ -374,7 +383,9 @@ export function PublicLinkStatus({
   }, [check, isRevoking]);
 
   const [label, note] = isRevoking
-    ? ['Revoking link…', 'The link may stay reachable until this finishes.']
+    ? stall
+      ? ['Not revoked yet', stall]
+      : ['Revoking link…', 'The link may stay reachable until this finishes.']
     : isUncertain
       ? ['Status unknown', error]
       : isLive
@@ -393,10 +404,10 @@ export function PublicLinkStatus({
   return (
     <>
       <div className="share-public-status" role="status">
-        {isUncertain || isLive || isReviewed ? (
+        {stall || isUncertain || isLive || isReviewed ? (
           <span
             className="share-live-dot"
-            data-tone={isUncertain ? 'unknown' : isReviewed ? 'review' : 'live'}
+            data-tone={isUncertain ? 'unknown' : stall || isReviewed ? 'review' : 'live'}
             aria-hidden="true"
           />
         ) : (

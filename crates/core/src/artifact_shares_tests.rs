@@ -8155,19 +8155,22 @@ async fn verify_opened_handle_confinement_checks_real_os_handle_path() -> Result
         ),
         "Emacs-style sibling rename inside clean workspace must return Transient during live-sync"
     );
-    assert!(matches!(
-        verify_opened_handle_confinement(
-            &emacs_handle,
-            &emacs_canon,
-            &ws_canon,
-            &ws_canon,
-            true,
-            false,
-            &protected,
-            Some(&data_root_canon),
-        ),
-        Err(PreflightError::SecurityOrPrivacy(_))
-    ));
+    let Err(PreflightError::SecurityOrPrivacy(told)) = verify_opened_handle_confinement(
+        &emacs_handle,
+        &emacs_canon,
+        &ws_canon,
+        &ws_canon,
+        true,
+        false,
+        &protected,
+        Some(&data_root_canon),
+    ) else {
+        panic!("a first publish must fail closed as SecurityOrPrivacy");
+    };
+    assert_eq!(
+        told.to_string(),
+        "This file changed while it was being read. Try again."
+    );
     drop(emacs_handle);
 
     // 6. Atomic rename-over save (unlink/replace of an open handle on Linux -> `DeletedAfterOpen`):
