@@ -439,7 +439,7 @@ jobs:
             | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Attest build provenance
-        if: needs.options.outputs.mode != 'play'
+        if: needs.options.outputs.mode != 'play' && env.RELEASE_SKIPPED != 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: ${{ runner.temp }}/android-SHA256SUMS

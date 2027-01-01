@@ -1125,6 +1125,26 @@ if [ "$mode" = validate ]; then
   exit 0
 fi
 
+# GitHub refuses POST /releases from GITHUB_TOKEN when target_commitish differs
+# from main under .github/workflows/; skip a superseded main push before its
+# first write because the newer push's run ships its changes. Once the main
+# channel is already published (auto_release=true), complete the paired
+# release-channel publish rather than silently skipping it.
+skip_if_superseded_main_push() {
+  [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${GITHUB_REF:-}" = refs/heads/main ] && [ "$auto_release" != true ] || return 0
+  local main_sha
+  retry_gh_api "$out/main-ref.json" "repos/$GITHUB_REPOSITORY/git/ref/heads/main"
+  main_sha=$(jq -er '.object.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' "$out/main-ref.json") || {
+    echo "Cannot resolve refs/heads/main to a commit SHA; refusing to skip or publish" >&2
+    exit 1
+  }
+  if [ "$main_sha" != "$RIVER_PILOT_COMMIT_SHA" ]; then
+    echo "::notice::Skipping $RIVER_PILOT_BUILD_ID ($channel): superseded by $main_sha; its changes ship with the newer run"
+    echo "RELEASE_SKIPPED=true" >> "${GITHUB_ENV:-/dev/null}"
+    exit 0
+  fi
+}
+
 if [ "$channel" = main ] || [ "$auto_release" = true ]; then
   require_forward_promotion
 else
@@ -1168,7 +1188,11 @@ if jq -e '. != null' "$out/release.json" > /dev/null; then
     echo "$tag already targets another commit; refusing to overwrite it" >&2
     exit 1
   }
+  if jq -e '.draft' "$out/release.json" > /dev/null; then
+    skip_if_superseded_main_push
+  fi
 else
+  skip_if_superseded_main_push
   create_draft_release
 fi
 build_release_id=$(jq -er '.id' "$out/release.json")

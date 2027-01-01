@@ -1002,6 +1002,132 @@ class DistributionTests(unittest.TestCase):
             f"repos/{REPO}/compare/{'c' * 40}...{SHA}" in call for call in comparisons
         )
 
+    def test_main_push_skips_when_superseded_and_publishes_when_tip(self):
+        newer = "b" * 40
+        self.seed_channel(tag="river-pilot/main")
+        self.seed_channel(tag="river-pilot/latest", seed_target=True)
+        previous = self.state()["releases"]
+
+        # Superseded push on main skips cleanly before any remote write.
+        (self.root / "github-env").write_text("")
+        result = self.publish_main(
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF="refs/heads/main",
+            MOCK_MAIN_SHA=newer,
+        )
+        assert f"superseded by {newer}; its changes ship with the newer run" in result.stdout
+        assert "RELEASE_SKIPPED=true" in (self.root / "github-env").read_text().splitlines()
+        assert self.state()["releases"] == previous
+        assert not any(
+            call[0] in ("codesign", "security") or "POST" in call
+            for call in self.state()["calls"]
+        )
+
+        # Superseded push with an existing unfinished draft skips without
+        # mutating the draft or its uploaded assets.
+        state = self.state()
+        draft_tag = f"river-pilot/main-{BUILD_ID}"
+        draft_release = {
+            "id": 777,
+            "tag_name": draft_tag,
+            "target_commitish": SHA,
+            "draft": True,
+            "prerelease": True,
+            "body": "partial",
+            "assets": [{"id": 1, "name": "River-Pilot.app.tar.gz", "state": "uploaded"}],
+        }
+        state["releases"][draft_tag] = draft_release
+        self.save(state)
+        (self.root / "github-env").write_text("")
+        calls_before = len(self.state()["calls"])
+        draft_res = self.publish_main(
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF="refs/heads/main",
+            MOCK_MAIN_SHA=newer,
+        )
+        assert f"superseded by {newer}; its changes ship with the newer run" in draft_res.stdout
+        assert "RELEASE_SKIPPED=true" in (self.root / "github-env").read_text().splitlines()
+        assert self.state()["releases"][draft_tag] == draft_release
+        assert not any(
+            call[0] in ("codesign", "security") or "POST" in call or "DELETE" in call
+            for call in self.state()["calls"][calls_before:]
+        )
+        state = self.state()
+        del state["releases"][draft_tag]
+        self.save(state)
+
+        # Errors resolving refs/heads/main fail loudly instead of silently skipping.
+        for env in (
+            {"MOCK_MAIN_SHA": "not-a-sha"},
+            {
+                "MOCK_GH_FAILURES": json.dumps(
+                    [{"match": "git/ref/heads/main", "status": 500}] * 3
+                )
+            },
+        ):
+            (self.root / "github-env").write_text("")
+            self.publish_main(
+                expected=1,
+                GITHUB_EVENT_NAME="push",
+                GITHUB_REF="refs/heads/main",
+                **env,
+            )
+            assert "RELEASE_SKIPPED=true" not in (self.root / "github-env").read_text().splitlines()
+            assert self.state()["releases"] == previous
+
+        # A push on main whose commit is still the tip publishes normally, and
+        # the paired auto-release step still creates and publishes the release
+        # channel even if a newer push (such as docs-only) lands during signing.
+        (self.root / "github-env").write_text("")
+        self.publish_main(
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF="refs/heads/main",
+            MOCK_MAIN_SHA=SHA,
+        )
+        assert "RELEASE_SKIPPED=true" not in (self.root / "github-env").read_text().splitlines()
+        assert json.loads(self.state()["releases"]["river-pilot/main"]["body"])["build_id"] == BUILD_ID
+
+        (self.root / "github-env").write_text("")
+        assert TAG not in self.state()["releases"]
+        self.publish_auto_release(MOCK_MAIN_SHA=newer)
+        assert "RELEASE_SKIPPED=true" not in (self.root / "github-env").read_text().splitlines()
+        assert not self.state()["releases"][TAG]["draft"]
+        assert json.loads(self.state()["releases"]["river-pilot/latest"]["body"])["build_id"] == BUILD_ID
+
+        # A release-* tag push is unchanged even when main has moved ahead.
+        state = self.state()
+        del state["releases"][TAG]
+        self.save(state)
+        self.run_script(
+            "scripts/release.sh",
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF="refs/tags/release-2026.11",
+            MOCK_MAIN_SHA=newer,
+        )
+        assert not self.state()["releases"][TAG]["draft"]
+
+        # Retrying an already-published release after main advances still recovers
+        # RELEASE_CHECKSUMS so provenance attestation can complete.
+        (self.root / "github-env").write_text("")
+        calls_before = len(self.state()["calls"])
+        self.publish_main(
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF="refs/heads/main",
+            MOCK_MAIN_SHA=newer,
+            APP="",
+            TAURI_SIGNING_PRIVATE_KEY="",
+        )
+        env_lines = dict(
+            line.split("=", 1)
+            for line in (self.root / "github-env").read_text().splitlines()
+            if "=" in line
+        )
+        assert env_lines.get("RELEASE_SKIPPED") != "true"
+        assert Path(env_lines["RELEASE_CHECKSUMS"]).is_file()
+        assert not any(
+            "POST" in call for call in self.state()["calls"][calls_before:]
+        )
+
     def test_main_older_rerun_skips_before_signing_or_remote_writes(self):
         self.seed_channel(tag="river-pilot/main")
         previous = self.state()["releases"]

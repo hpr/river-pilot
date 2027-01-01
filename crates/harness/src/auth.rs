@@ -591,6 +591,8 @@ pub(crate) struct ListingBody {
     pub(crate) max_request_bytes: Option<u64>,
     /// Whether `REQUEST_ENCODING_HEADER` names zstd.
     pub(crate) accepts_zstd: bool,
+    /// Whether `STATEFUL_RESPONSES_HEADER` advertises `v1`.
+    pub(crate) accepts_stateful_responses: bool,
 }
 
 /// Reads a model-listing response. Rejects non-2xx
@@ -612,6 +614,10 @@ pub(crate) async fn read_listing_body(
         .headers()
         .get(crate::responses::REQUEST_ENCODING_HEADER)
         .is_some_and(|value| value == "zstd");
+    let accepts_stateful_responses = response
+        .headers()
+        .get(crate::responses::STATEFUL_RESPONSES_HEADER)
+        .is_some_and(|value| value == "v1");
     let html_content_type = crate::responses::is_html_content_type(response.headers());
     // A body cut short, by a dropped connection or a proxy's timeout, fails
     // the listing and says so, rather than reading as an empty one.
@@ -639,6 +645,7 @@ pub(crate) async fn read_listing_body(
         text,
         max_request_bytes,
         accepts_zstd,
+        accepts_stateful_responses,
     })
 }
 
@@ -672,6 +679,7 @@ pub async fn list_models(
                 chat: crate::responses::ChatCapabilities::from_listing(model),
                 max_request_bytes: listing.max_request_bytes,
                 accepts_zstd: listing.accepts_zstd,
+                accepts_stateful_responses: listing.accepts_stateful_responses,
                 offer: offer_field
                     .and_then(|field| crate::responses::ModelOffer::from_listing(model, field)),
                 prefers_search_tool: model

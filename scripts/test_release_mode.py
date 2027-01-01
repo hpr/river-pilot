@@ -394,9 +394,13 @@ class ReleaseModeTests(unittest.TestCase):
         self.assertLess(names.index("Decode the signing keystore"), names.index("Build and sign"))
         self.assertLess(names.index("Build and sign"), names.index("Publish"))
         self.assertEqual(by_name["Remove the signing keystore"]["if"], "always()")
-        # A signed Play artifact must never advance the public GitHub release.
-        for name in ("Publish", "Attest build provenance"):
-            assert by_name[name]["if"] == "needs.options.outputs.mode != 'play'"
+        # A signed Play artifact must never advance the public GitHub release,
+        # and a superseded main push skips attestation when Publish skipped.
+        assert by_name["Publish"]["if"] == "needs.options.outputs.mode != 'play'"
+        assert (
+            by_name["Attest build provenance"]["if"]
+            == "needs.options.outputs.mode != 'play' && env.RELEASE_SKIPPED != 'true'"
+        )
         assert (
             by_name["Upload the Google Play bundle"]["if"]
             == "needs.options.outputs.mode == 'play'"
