@@ -175,8 +175,8 @@ class AppModel(
     },
     /** Platform APK verifier and PackageInstaller wrapper; tests inject a fake. */
     apkInstaller: ApkInstaller = AndroidApkInstaller(application),
-    /** Whether in-app release updates are enabled (false on debug / dev-checkout builds). */
-    updatesSupported: Boolean = !BuildConfig.DEBUG && BuildConfig.VERSION_NAME != "dev",
+    /** Play owns its updates; debug and dev-checkout builds also disable the APK updater. */
+    updatesSupported: Boolean = !BuildConfig.PLAY_DISTRIBUTION && !BuildConfig.DEBUG && BuildConfig.VERSION_NAME != "dev",
     /** Current app version code, injectable for update tests. */
     currentVersionCode: Int = BuildConfig.VERSION_CODE,
     /** Wall clock for update check throttling, injectable for deterministic tests. */

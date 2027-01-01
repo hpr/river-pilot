@@ -396,6 +396,69 @@ To build a signed APK without the workflow, set `RIVER_PILOT_ANDROID_KEYSTORE_PA
 the keystore's absolute path and the other three variables to the values above,
 then run `scripts/android-release.sh <version code>`.
 
+### Google Play
+
+Build the separate `play` variant with the same signing variables:
+
+```sh
+scripts/android-release.sh <version-code> --play
+```
+
+The upload is `build/play/river-pilot-android.aab`. The script also builds
+`build/play/river-pilot-android.apk` for the native-library, R8, notices and
+signature checks, and verifies the bundle's signature and notices. It does not
+upload or publish anything. The existing command without `--play` still builds
+the GitHub APK under `build/release/`.
+
+Google Play manages updates for this variant. Its manifest has neither
+`REQUEST_INSTALL_PACKAGES` nor the update-install receiver, and it neither
+checks GitHub for APK updates nor shows the updater controls. Pairing,
+notifications, optional usage analytics and other application behavior stay the
+same. Verify the update boundary and merged permissions with a versioned build
+so the development-build gate cannot hide a regression:
+
+```sh
+./gradlew -PriverPilot.android.version.code=1 :app:testPlayUnitTest --tests ai.river.pilot.PlayDistributionTest
+```
+
+The package stays `ai.river.pilot`. Choose a version code greater than any
+version already distributed to the same users; GitHub currently uses workflow
+run numbers. Keep the version sequence coordinated across both channels. To
+allow existing GitHub installations to update through Play, enroll Play App
+Signing with the existing app-signing key and confirm the certificate matches
+the published APK. A new app-signing key would require users to reinstall and
+is a separate migration decision. An upload key and Play's app-signing key
+serve different purposes; do not replace the existing release key merely to
+create the Play app.
+
+Before submitting, complete the Play listing and declarations using Android
+screenshots and the actual build's analytics configuration. The iOS review demo
+link is not implemented in Android: reviewers need the desktop pairing flow.
+
+Once the reviewed workflow is on the public repository's `main`, build a signed
+bundle using its existing protected signing secrets:
+
+```sh
+gh workflow run river-pilot-android.yml --repo riverai-org/river-pilot --ref main -f play_bundle=true
+```
+
+Download `river-pilot-google-play-<run-number>` from that run. This mode uploads
+an artifact without publishing a GitHub release or moving the APK update pointer.
+
+If Play asks to verify the existing package, copy its ownership snippet and
+eligible signing-certificate SHA-256 into a separate dispatch:
+
+```sh
+gh workflow run river-pilot-android.yml --repo riverai-org/river-pilot --ref main \
+  -f ownership_snippet='<snippet from Play>' -f ownership_certificate='<eligible SHA-256>'
+```
+
+Leave `release` and `play_bundle` false. Download the one-day
+`river-pilot-package-ownership` artifact and upload its inert APK in Play's
+ownership flow. It uses the existing key and does not build or publish the app.
+An existing release APK, or an APK signed with a new or debug key, does not prove
+ownership of this challenge. Keep the snippet and keys out of source control.
+
 ### Usage reporting
 
 Signed, versioned releases use the same `RIVER_PILOT_MIXPANEL_TOKEN` as iOS
