@@ -3448,44 +3448,7 @@ impl Store {
         while items.len() < 100 {
             let remaining = i64::try_from(100 - items.len()).unwrap_or(100);
             let batch = if cur_id == id {
-                let select_expr = if lean {
-                    "CASE
-                        WHEN json_valid(body)
-                          AND json_extract(body,'$.kind')='tool'
-                          AND json_type(body,'$.tool')='object'
-                          AND json_type(body,'$.tool.output')='text'
-                          AND length(CAST(json_extract(body,'$.tool.output') AS BLOB)) > 0
-                          AND coalesce(json_extract(body,'$.state'),'') NOT IN ('running','pending')
-                          AND coalesce(json_extract(body,'$.tool.name'),'') NOT IN ('create_plan','create_brief')
-                        THEN CASE
-                            WHEN json_extract(body,'$.tool.name') IN ('attach_pr','detach_pr','pr_status','watch_pr','pr_check_log','merge_pr')
-                              AND json_valid(json_extract(body,'$.tool.output'))
-                              AND coalesce(
-                                  json_extract(json_extract(body,'$.tool.output'),'$.pr.url'),
-                                  json_extract(json_extract(body,'$.tool.output'),'$.url')
-                              ) IS NOT NULL
-                            THEN json_set(
-                                json_remove(body,'$.tool.output'),
-                                '$.seq',seq,
-                                '$.text','',
-                                '$.tool.outputBytes',length(CAST(json_extract(body,'$.tool.output') AS BLOB)),
-                                '$.tool.prUrl',coalesce(
-                                    json_extract(json_extract(body,'$.tool.output'),'$.pr.url'),
-                                    json_extract(json_extract(body,'$.tool.output'),'$.url')
-                                )
-                            )
-                            ELSE json_set(
-                                json_remove(body,'$.tool.output'),
-                                '$.seq',seq,
-                                '$.text','',
-                                '$.tool.outputBytes',length(CAST(json_extract(body,'$.tool.output') AS BLOB))
-                            )
-                        END
-                        ELSE json_set(body,'$.seq',seq)
-                     END"
-                } else {
-                    "json_set(body,'$.seq',seq)"
-                };
+                let select_expr = item_select_expr(lean, ItemRowProjection::Own);
                 match upper {
                     Some(limit) => rows(
                         &self.conn,
@@ -3505,65 +3468,7 @@ impl Store {
             } else {
                 let limit = upper.unwrap_or(i64::MAX);
                 let nearer_json = serde_json::to_string(&nearer_ids)?;
-                let select_expr = if lean {
-                    "CASE
-                        WHEN json_valid(body)
-                          AND json_extract(body,'$.kind')='tool'
-                          AND json_type(body,'$.tool')='object'
-                          AND json_type(body,'$.tool.output')='text'
-                          AND length(CAST(json_extract(body,'$.tool.output') AS BLOB)) > 0
-                          AND coalesce(json_extract(body,'$.tool.name'),'') NOT IN ('create_plan','create_brief')
-                        THEN CASE
-                            WHEN json_extract(body,'$.tool.name') IN ('attach_pr','detach_pr','pr_status','watch_pr','pr_check_log','merge_pr')
-                              AND json_valid(json_extract(body,'$.tool.output'))
-                              AND coalesce(
-                                  json_extract(json_extract(body,'$.tool.output'),'$.pr.url'),
-                                  json_extract(json_extract(body,'$.tool.output'),'$.url')
-                              ) IS NOT NULL
-                            THEN json_set(
-                                json_remove(body,'$.request','$.tool.output'),
-                                '$.seq',seq,
-                                '$.text','',
-                                '$.threadId',?3,
-                                '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
-                                '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
-                                    THEN 'resolved' ELSE json_extract(body,'$.state') END,
-                                '$.tool.outputBytes',length(CAST(json_extract(body,'$.tool.output') AS BLOB)),
-                                '$.tool.prUrl',coalesce(
-                                    json_extract(json_extract(body,'$.tool.output'),'$.pr.url'),
-                                    json_extract(json_extract(body,'$.tool.output'),'$.url')
-                                )
-                            )
-                            ELSE json_set(
-                                json_remove(body,'$.request','$.tool.output'),
-                                '$.seq',seq,
-                                '$.text','',
-                                '$.threadId',?3,
-                                '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
-                                '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
-                                    THEN 'resolved' ELSE json_extract(body,'$.state') END,
-                                '$.tool.outputBytes',length(CAST(json_extract(body,'$.tool.output') AS BLOB))
-                            )
-                        END
-                        ELSE json_set(
-                            json_remove(body,'$.request'),
-                            '$.seq',seq,
-                            '$.threadId',?3,
-                            '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
-                            '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
-                                THEN 'resolved' ELSE json_extract(body,'$.state') END
-                        )
-                     END"
-                } else {
-                    "json_set(
-                        json_remove(body,'$.request'),
-                        '$.seq',seq,
-                        '$.threadId',?3,
-                        '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
-                        '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
-                            THEN 'resolved' ELSE json_extract(body,'$.state') END
-                     )"
-                };
+                let select_expr = item_select_expr(lean, ItemRowProjection::Inherited("?3"));
                 rows(
                     &self.conn,
                     &format!(
@@ -3738,12 +3643,25 @@ impl Store {
     /// stands for, read when the span opens. `before` is always null: the
     /// range says nothing of what lies before it.
     pub fn transcript_range(&self, id: &str, from: i64, through: Option<i64>) -> Result<Value> {
+        self.transcript_range_with_options(id, from, through, false)
+    }
+
+    pub(crate) fn transcript_range_with_options(
+        &self,
+        id: &str,
+        from: i64,
+        through: Option<i64>,
+        lean: bool,
+    ) -> Result<Value> {
         self.thread(id)?;
         let through = through.unwrap_or(i64::MAX);
-        let mut items = inherited_items(&self.conn, id, from, through, &[])?;
+        let mut items = inherited_items(&self.conn, id, from, through, &[], lean)?;
+        let select_expr = item_select_expr(lean, ItemRowProjection::Own);
         items.extend(rows(
             &self.conn,
-            "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 AND seq>=?2 AND seq<=?3 ORDER BY seq",
+            &format!(
+                "SELECT {select_expr} FROM items WHERE thread_id=?1 AND seq>=?2 AND seq<=?3 ORDER BY seq"
+            ),
             params![id, from, through],
         )?);
         self.live_running.resolve(Some(id), &mut items);
@@ -3757,14 +3675,24 @@ impl Store {
     /// Item `item` of thread `id` with its seq, alone, for a window that
     /// must find which of its turns holds it.
     pub fn transcript_item(&self, id: &str, item: &str) -> Result<Value> {
+        self.transcript_item_with_options(id, item, false)
+    }
+
+    pub(crate) fn transcript_item_with_options(
+        &self,
+        id: &str,
+        item: &str,
+        lean: bool,
+    ) -> Result<Value> {
         self.thread(id)?;
+        let select_expr = item_select_expr(lean, ItemRowProjection::Own);
         let mut items = rows(
             &self.conn,
-            "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 AND id=?2",
+            &format!("SELECT {select_expr} FROM items WHERE thread_id=?1 AND id=?2"),
             params![id, item],
         )?;
         if items.is_empty() {
-            items = inherited_items(&self.conn, id, i64::MIN, i64::MAX, &[item])?;
+            items = inherited_items(&self.conn, id, i64::MIN, i64::MAX, &[item], lean)?;
         }
         self.live_running.resolve(Some(id), &mut items);
         for item in &mut items {
@@ -4163,6 +4091,90 @@ impl Store {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ItemRowProjection {
+    Own,
+    Inherited(&'static str),
+}
+
+/// SQL expression selecting one transcript item row. When `lean` is `true`,
+/// completed non-document tool items with non-empty text output omit
+/// `tool.output` and duplicated `text`, carrying `tool.outputBytes` (and
+/// `tool.prUrl` when a PR tool's URL came only from its output). For
+/// [`ItemRowProjection::Inherited`], also rewrites the row as a fork-inherited
+/// item for the given SQL parameter (stripping `$.request`, setting `threadId`
+/// and `originThreadId`, and settling `running`/`pending` to `resolved`).
+fn item_select_expr(lean: bool, projection: ItemRowProjection) -> String {
+    let base = match projection {
+        ItemRowProjection::Own => "json_set(body,'$.seq',seq)".to_owned(),
+        ItemRowProjection::Inherited(thread_param) => format!(
+            "json_set(
+                json_remove(body,'$.request'),
+                '$.seq',seq,
+                '$.threadId',{thread_param},
+                '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
+                '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
+                    THEN 'resolved' ELSE json_extract(body,'$.state') END
+             )"
+        ),
+    };
+    if !lean {
+        return base;
+    }
+    let (settled, removed, extra_fields) = match projection {
+        ItemRowProjection::Own => (
+            "\n                  AND coalesce(json_extract(body,'$.state'),'') NOT IN ('running','pending')",
+            "json_remove(body,'$.tool.output')",
+            String::new(),
+        ),
+        ItemRowProjection::Inherited(thread_param) => (
+            "",
+            "json_remove(body,'$.request','$.tool.output')",
+            format!(
+                ",\n                        '$.threadId',{thread_param},\
+                 \n                        '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),\
+                 \n                        '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')\
+                 \n                            THEN 'resolved' ELSE json_extract(body,'$.state') END"
+            ),
+        ),
+    };
+    format!(
+        "CASE
+            WHEN json_valid(body)
+              AND json_extract(body,'$.kind')='tool'
+              AND json_type(body,'$.tool')='object'
+              AND json_type(body,'$.tool.output')='text'
+              AND length(CAST(json_extract(body,'$.tool.output') AS BLOB)) > 0{settled}
+              AND coalesce(json_extract(body,'$.tool.name'),'') NOT IN ('create_plan','create_brief')
+            THEN CASE
+                WHEN json_extract(body,'$.tool.name') IN ('attach_pr','detach_pr','pr_status','watch_pr','pr_check_log','merge_pr')
+                  AND json_valid(json_extract(body,'$.tool.output'))
+                  AND coalesce(
+                      json_extract(json_extract(body,'$.tool.output'),'$.pr.url'),
+                      json_extract(json_extract(body,'$.tool.output'),'$.url')
+                  ) IS NOT NULL
+                THEN json_set(
+                    {removed},
+                    '$.seq',seq,
+                    '$.text',''{extra_fields},
+                    '$.tool.outputBytes',length(CAST(json_extract(body,'$.tool.output') AS BLOB)),
+                    '$.tool.prUrl',coalesce(
+                        json_extract(json_extract(body,'$.tool.output'),'$.pr.url'),
+                        json_extract(json_extract(body,'$.tool.output'),'$.url')
+                    )
+                )
+                ELSE json_set(
+                    {removed},
+                    '$.seq',seq,
+                    '$.text',''{extra_fields},
+                    '$.tool.outputBytes',length(CAST(json_extract(body,'$.tool.output') AS BLOB))
+                )
+            END
+            ELSE {base}
+         END"
+    )
+}
+
 /// The items fork `thread` inherits from its ancestors
 /// (`fork::inherited_chain_conn`) as its transcript shows them, with their
 /// seqs: from seq `from` through `through`, and with `ids` only those. Its
@@ -4173,8 +4185,10 @@ pub(crate) fn inherited_items(
     from: i64,
     through: i64,
     ids: &[&str],
+    lean: bool,
 ) -> Result<Vec<Value>> {
     let mut items = Vec::new();
+    let select_expr = item_select_expr(lean, ItemRowProjection::Inherited("?4"));
     for (ancestor_id, upper, nearer_ids) in crate::fork::inherited_chain_conn(conn, thread)? {
         let ceiling = through.min(upper.saturating_sub(1));
         if ceiling < from {
@@ -4182,13 +4196,8 @@ pub(crate) fn inherited_items(
         }
         items.extend(rows(
             conn,
-            "SELECT json_set(
-                    json_remove(body,'$.request'),
-                    '$.seq',seq,
-                    '$.threadId',?4,
-                    '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
-                    '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
-                        THEN 'resolved' ELSE json_extract(body,'$.state') END)
+            &format!(
+                "SELECT {select_expr}
                 FROM items
                 WHERE thread_id=?1 AND seq>=?2 AND seq<=?3 AND json_valid(body)
                   AND (?6='[]' OR id IN (SELECT value FROM json_each(?6)))
@@ -4200,7 +4209,8 @@ pub(crate) fn inherited_items(
                         AND own.id=items.id
                         AND own.seq<json_extract(n.value,'$[1]')
                   )
-                ORDER BY seq",
+                ORDER BY seq"
+            ),
             params![
                 &ancestor_id,
                 from,

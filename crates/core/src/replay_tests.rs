@@ -252,6 +252,7 @@ fn requests() -> Vec<Request> {
             from: Some(1),
             through: None,
             item: None,
+            lean: false,
         },
         Request::ItemsSince {
             thread_id: "t".into(),

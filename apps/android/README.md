@@ -439,8 +439,10 @@ Reviewers can choose **Try a sample** on the welcome screen, or open
 is needed. The sample uses the regular Android screens with invented threads,
 questions, approvals, plans, briefs and pull requests. Messages, approvals,
 builds and merges only change the in-memory sample computer; they run no real
-commands. The sample never reports analytics, checks for APK updates, sends
-notifications or opens external links.
+commands. The sample never reports analytics, checks for APK updates or sends
+notifications. Links in sample content cannot open external pages. Configured
+Privacy policy and Support controls on the welcome screen and in Settings →
+About open the publisher's pages only when tapped, including in sample mode.
 
 The **Sample data** bar offers **Reset**, **Exit**, and **Connect**. Reset starts
 fresh; Exit returns to the user's existing computers; Connect opens the normal

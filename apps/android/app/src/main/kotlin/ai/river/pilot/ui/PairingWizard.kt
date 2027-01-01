@@ -1,6 +1,7 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
+import ai.river.pilot.BuildConfig
 import ai.river.pilot.R
 import ai.river.pilot.RiverPilotApplication
 import ai.river.pilot.SampleMode
@@ -452,6 +453,10 @@ private fun PairingWelcome(reducedMotion: Boolean, onNext: () -> Unit, onTrySamp
                     color = LaunchTheme.muted,
                     style = MaterialTheme.typography.bodySmall,
                 )
+            }
+            if (BuildConfig.PRIVACY_URL.isNotEmpty() || BuildConfig.SUPPORT_URL.isNotEmpty()) {
+                Spacer(Modifier.height(12.dp))
+                SettingsSection { PublisherPages() }
             }
         },
     )

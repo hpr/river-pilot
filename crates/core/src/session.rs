@@ -76,6 +76,8 @@ pub enum Request {
         through: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         item: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lean: bool,
     },
     /// A replica catching up on one thread: every item appended after
     /// `after_seq`, plus the current body of each item in `refresh`, which
@@ -3768,6 +3770,7 @@ async fn run_in_session(
             from,
             through,
             item,
+            lean,
         } => {
             require_peer_thread_allowed(core, &actor, &policy, &thread_id)?;
             let core = core.clone();
@@ -3792,8 +3795,12 @@ async fn run_in_session(
                     policy.require_thread_flags(&actor, &thread.flags)?;
                 }
                 match (from, item) {
-                    (Some(from), None) => store.transcript_range(&thread_id, from, through),
-                    (None, Some(item)) => store.transcript_item(&thread_id, &item),
+                    (Some(from), None) => {
+                        store.transcript_range_with_options(&thread_id, from, through, lean)
+                    }
+                    (None, Some(item)) => {
+                        store.transcript_item_with_options(&thread_id, &item, lean)
+                    }
                     _ => bail!("transcript_range names from or item, one of them"),
                 }
             })

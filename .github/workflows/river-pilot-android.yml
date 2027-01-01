@@ -5,6 +5,8 @@ on:
   # releases on every push to main, a release-* tag, or a release dispatch.
   # A main-only Play bundle dispatch uploads an AAB artifact without publishing;
   # a package-ownership dispatch builds only an inert signed proof APK.
+  # Signed APKs and Play bundles need explicit publisher pages: the public
+  # checkout omits the private App Store metadata used by the local fallback.
   push:
     branches: [main]
     tags: ['release-*']
@@ -400,6 +402,8 @@ jobs:
       - name: Build and sign
         id: build
         env:
+          RIVER_PILOT_PRIVACY_URL: ${{ vars.RIVER_PILOT_PRIVACY_URL }}
+          RIVER_PILOT_SUPPORT_URL: ${{ vars.RIVER_PILOT_SUPPORT_URL }}
           RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
           RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD }}
           RIVER_PILOT_ANDROID_KEY_ALIAS: ${{ secrets.RIVER_PILOT_ANDROID_KEY_ALIAS }}
@@ -409,6 +413,8 @@ jobs:
           PLAY_BUNDLE: ${{ needs.options.outputs.mode == 'play' }}
         run: |
           set -euo pipefail
+          : "${RIVER_PILOT_PRIVACY_URL:?Set the privacy URL release variable}"
+          : "${RIVER_PILOT_SUPPORT_URL:?Set the support URL release variable}"
           args=("$GITHUB_RUN_NUMBER")
           if [ "$PLAY_BUNDLE" = true ]; then args+=(--play); fi
           apps/android/scripts/android-release.sh "${args[@]}" | tee "$RUNNER_TEMP/release.log"
