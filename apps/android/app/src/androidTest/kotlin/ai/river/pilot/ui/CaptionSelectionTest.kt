@@ -7,6 +7,8 @@ import ai.river.pilot.kit.RelayClient
 import ai.river.pilot.kit.ThreadStore
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.os.SystemClock
+import android.view.View
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -17,11 +19,17 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.NoMatchingRootException
+import androidx.test.espresso.NoMatchingViewException
+import androidx.test.espresso.UiController
+import androidx.test.espresso.ViewAction
+import androidx.test.espresso.ViewInteraction
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.RootMatchers.isPlatformPopup
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.isEnabled
+import androidx.test.espresso.matcher.ViewMatchers.isRoot
 import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -29,6 +37,7 @@ import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import org.hamcrest.Matcher
 import org.junit.After
 import org.junit.Rule
 import org.junit.Test
@@ -83,22 +92,52 @@ class CaptionSelectionTest {
                 .performTouchInput { longClick(durationMillis = 1500) }
             compose.waitForIdle()
             // The native selection toolbar is not a Compose semantics node on this API level.
-            onView(withText("Copy"))
-                .inRoot(isPlatformPopup())
-                .check(matches(isDisplayed()))
-                .check(matches(isEnabled()))
-                .perform(click())
+            awaitNativePopupItem(withText("Copy")).check(matches(isEnabled())).perform(click())
             compose.onNodeWithContentDescription("Close image preview").performClick()
             compose.onNodeWithText(CAPTION).assertIsDisplayed().performTouchInput {
                 longClick(durationMillis = 1500)
             }
-            onView(withContentDescription("More options"))
-                .inRoot(isPlatformPopup())
-                .perform(click())
-            onView(withText("Copy message")).inRoot(isPlatformPopup()).perform(click())
+            awaitNativePopupItem(withContentDescription("More options")).perform(click())
+            awaitNativePopupItem(withText("Copy message")).perform(click())
         } finally {
             scope.cancel()
         }
+    }
+
+    private fun awaitNativePopupItem(matcher: Matcher<View>): ViewInteraction {
+        // Popup layout and entry transitions can outlive Espresso's idle signal. Yield to the
+        // real UI queue while polling for visibility; click() alone does not retry that condition.
+        val deadline = SystemClock.uptimeMillis() + POPUP_TIMEOUT_MILLIS
+        var lastFailure: Throwable? = null
+        while (SystemClock.uptimeMillis() < deadline) {
+            try {
+                val item = onView(matcher).inRoot(isPlatformPopup())
+                item.check(matches(isDisplayed()))
+                return item
+            } catch (failure: AssertionError) {
+                lastFailure = failure
+            } catch (failure: NoMatchingViewException) {
+                lastFailure = failure
+            } catch (failure: NoMatchingRootException) {
+                lastFailure = failure
+            }
+            onView(isRoot())
+                .perform(
+                    object : ViewAction {
+                        override fun getDescription() = "advance the UI queue for a native popup"
+
+                        override fun getConstraints(): Matcher<View> = isRoot()
+
+                        override fun perform(uiController: UiController, view: View) {
+                            uiController.loopMainThreadUntilIdle()
+                            if (SystemClock.uptimeMillis() < deadline) {
+                                uiController.loopMainThreadForAtLeast(FRAME_MILLIS)
+                            }
+                        }
+                    }
+                )
+        }
+        throw AssertionError("Native popup item did not become visible", lastFailure)
     }
 
     private fun syntheticPicture(): ByteArray {
@@ -114,5 +153,7 @@ class CaptionSelectionTest {
     private companion object {
         const val CAPTION = "Caption for selection in the real message"
         const val PICTURE_LABEL = "Synthetic chart caption"
+        const val POPUP_TIMEOUT_MILLIS = 10_000L
+        const val FRAME_MILLIS = 16L
     }
 }
