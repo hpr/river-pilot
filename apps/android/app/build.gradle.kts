@@ -60,6 +60,7 @@ android {
         targetSdk = 36
         versionCode = releaseVersionCode ?: 1
         versionName = releaseVersionCode?.toString() ?: "dev"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("boolean", "PLAY_DISTRIBUTION", "false")
         buildConfigField("String", "USAGE_TOKEN", "\"\"")
         buildConfigField("String", "PRIVACY_URL", publisherPage("RIVER_PILOT_PRIVACY_URL", "privacy_url.txt"))
@@ -167,6 +168,12 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.compose.ui.test.junit4)
+    androidTestImplementation(libs.junit)
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     "labImplementation"(libs.androidx.compose.ui.tooling)
     "labImplementation"(libs.androidx.compose.ui.tooling.preview)

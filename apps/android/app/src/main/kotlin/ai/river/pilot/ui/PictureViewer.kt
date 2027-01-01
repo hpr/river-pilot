@@ -24,6 +24,9 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.contextmenu.provider.LocalTextContextMenuDropdownProvider
+import androidx.compose.foundation.text.contextmenu.provider.LocalTextContextMenuToolbarProvider
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -148,15 +151,25 @@ internal fun PictureViewer(
                             },
                             color = Color.White,
                         )
-                    Text(
-                        label,
-                        Modifier.background(Color.Black.copy(alpha = .6f), CircleShape)
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    // Selection owners and context-menu providers can be inherited from the
+                    // message in the activity. Use owners on this dialog's own layout root:
+                    // Compose cannot compare text coordinates across the two roots.
+                    CompositionLocalProvider(
+                        LocalTextContextMenuDropdownProvider provides null,
+                        LocalTextContextMenuToolbarProvider provides null,
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                label,
+                                Modifier.background(Color.Black.copy(alpha = .6f), CircleShape)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
         }
