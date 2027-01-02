@@ -6894,7 +6894,8 @@ body,
 .status-bar-section {
   display: contents;
 }
-/* Each clips its own label, not the box around a button, so keyboard focus rings stay whole. */
+/* Flexible labels clip without clipping their buttons, keeping keyboard focus rings whole.
+   The usage anchor instead clips WebKit's residual button padding, so the chip's ring is inset. */
 .status-bar-section > .copy-value,
 .status-bar > .setup,
 .status-bar-section > .backend,
