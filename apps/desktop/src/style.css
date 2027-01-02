@@ -7215,10 +7215,34 @@ body,
   position: relative;
   flex: none;
   display: inline-flex;
+  min-width: 0;
+  /* WebKit gives the button a padding-sized minimum even when its content
+     width shrinks to zero. Clip that whole box to the flexible anchor too. */
+  overflow: hidden;
+}
+@container status-bar (max-width: 800px) {
+  .status-bar .usage-limits-anchor {
+    /* Give complete usage readings priority over secondary status labels. */
+    min-width: min-content;
+  }
+  .status-bar .usage-limits-micro-bar {
+    display: none;
+  }
+}
+@container status-bar (max-width: 700px) {
+  .status-bar .usage-limits-pill-item .usage-limits-key,
+  .status-bar .usage-limits-sep {
+    display: none;
+  }
 }
 .usage-limits-chip {
   display: inline-flex;
   align-items: center;
+  /* Keep overflowing details inside the allocation shared with the other
+     status controls. The portalled popover is not clipped by this chip. */
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   gap: 6px;
   border: 0;
   background: transparent;
