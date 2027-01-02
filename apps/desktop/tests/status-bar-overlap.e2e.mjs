@@ -168,6 +168,12 @@ function measure() {
         }
       }
     }
+    const updateControls = [
+      ...document.querySelectorAll('.status-update .update-step, .status-update button'),
+    ].map((element) => {
+      const bounds = rect(element);
+      return { ...bounds, painted: painted(element, bounds) };
+    });
     return {
       viewport: {
         innerWidth,
@@ -183,6 +189,7 @@ function measure() {
       updateWrapper: rect(document.querySelector('.status-bar .status-updates')),
       update: rect(document.querySelector('.status-bar .status-update')),
       updateState: document.querySelector('.status-bar .status-update')?.dataset.state,
+      updateControls,
       percentages,
       collisions: pairs,
       neighbors: all,
@@ -229,7 +236,7 @@ describe('status-bar usage bounds', () => {
         if (input === url('restart_drain')) return response(fixture.turns);
         if (input === url('restart_turns')) return response(fixture.turns);
         if (input === url('release_restart')) return response(null);
-        if (input === url('update_install')) return response(null);
+        if (input === url('install_update')) return response(null);
         if (input === url('backend')) {
           const { method } = JSON.parse(options.body);
           if (method === 'provider_limits' || method === 'refresh_provider_limits') {
@@ -322,6 +329,16 @@ describe('status-bar usage bounds', () => {
             samples.push({ nativeWidth: native.width, ...sample });
             assert.equal(sample.updateState, state);
             assert.equal(sample.percentages.length, 2, 'Both synthetic readings must be present');
+            assert.equal(sample.updateControls.length, state === 'waiting' ? 3 : 1);
+            for (const control of sample.updateControls) {
+              const label = control.text.trim() || 'Cancel restart';
+              for (const dimension of ['width', 'height']) {
+                assert.ok(
+                  Math.abs(control.painted[dimension] - control[dimension]) <= 0.01,
+                  `${label} has clipped ${dimension}: ${JSON.stringify(control)}`,
+                );
+              }
+            }
             for (const percent of sample.percentages) {
               assert.ok(
                 Math.abs(percent.painted.width - percent.width) <= 0.01,

@@ -7253,6 +7253,9 @@ body,
   border-radius: 4px;
   line-height: 1.4;
 }
+.usage-limits-chip:focus-visible {
+  outline-offset: -2px;
+}
 .usage-limits-chip:hover,
 .usage-limits-chip[aria-expanded='true'] {
   color: var(--text);
